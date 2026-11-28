@@ -29,9 +29,9 @@ pub enum Command {
     /// Start a turn with this user text (`session/prompt`), optionally with
     /// file attachments (absolute paths preferred).  While a turn is running,
     /// the owner's prompt goes into it, for the agent to read at its next step,
-    /// when the harness can take one ([`Reply::Steering`]); otherwise, and for
-    /// another agent's, it is queued ([`Reply::Queued`]) and starts when the
-    /// turn ends.  `steer` instead cancels the running turn and starts this.
+    /// when the harness can take one ([`Reply::Steering`]). Slash commands,
+    /// other agents' messages, and prompts the harness cannot steer wait for
+    /// the next turn ([`Reply::Queued`]).  `steer` instead cancels the running turn and starts this.
     Prompt {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -61,6 +61,8 @@ pub enum Command {
     Answer { item_id: String, option_id: String },
     /// Report the session's state.
     Status,
+    /// Read the current session command catalog.
+    Commands,
     /// End the session and exit the host.
     Stop,
 }
@@ -87,9 +89,18 @@ pub enum Reply {
         #[serde(default)]
         queued: usize,
     },
+    Commands { commands: Vec<SlashCommand> },
     Error {
         message: String,
     },
+}
+
+/// A command advertised by the running harness.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlashCommand {
+    pub name: String,
+    pub description: String,
+    pub hint: Option<String>,
 }
 
 /// Send one command and wait for its reply (blocking, [`TIMEOUT`]).

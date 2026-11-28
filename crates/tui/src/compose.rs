@@ -63,6 +63,7 @@ pub fn run_compose(deps: Deps, thread_id: &str, fit: &dyn Fn(u16, u16), on_quest
             while let Ok(hint) = updates.try_recv() { v.update_hint = hint; }
             let size = terminal.size()?;
             v.set_composer_width(size.width);
+            v.refresh_slash(deps.store);
             let want = desired_height(&v, size.width);
             if let Some(ask) = pane.next(want, size.height, Instant::now()) {
                 fit(ask, size.height);
@@ -73,6 +74,7 @@ pub fn run_compose(deps: Deps, thread_id: &str, fit: &dyn Fn(u16, u16), on_quest
                 crate::util::log_key(&ev);
                 match ev {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        v.refresh_slash(deps.store);
                         let action = v.handle_compose_key(key);
                         match carry_out(&deps, thread_id, &mut v, action, toggle_log) {
                             Next::Wait => {}

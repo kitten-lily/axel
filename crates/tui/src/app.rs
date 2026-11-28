@@ -306,7 +306,10 @@ impl<'a> App<'a> {
                 self.on_inbox(action)
             }
             Screen::Thread(_) => {
-                let action = self.thread.as_mut().map(|t| t.handle_key(key)).unwrap_or(ThreadAction::Back);
+                let action = self.thread.as_mut().map(|thread| {
+                    thread.refresh_slash(self.deps.store);
+                    thread.handle_key(key)
+                }).unwrap_or(ThreadAction::Back);
                 self.on_thread(action)
             }
             Screen::Threads => {
@@ -606,6 +609,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, deps: &Deps, owner_pk: &s
         app.launcher.prompt_width = view::launcher_view::prompt_width(size.width);
         if let Some(thread) = app.thread.as_mut() {
             thread.set_composer_width(size.width);
+            thread.refresh_slash(app.deps.store);
         }
         app.dashboard.compact =
             view::dashboard_view::mode_for(ratatui::layout::Rect::new(0, 0, size.width, size.height))

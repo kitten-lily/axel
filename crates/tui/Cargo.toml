@@ -6,6 +6,7 @@ license.workspace = true
 description = "ratatui launcher and inbox for Axel"
 
 [dependencies]
+axel-acp.workspace = true
 axel-i18n.workspace = true
 axel-rex.workspace = true
 base64.workspace = true

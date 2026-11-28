@@ -172,12 +172,32 @@ impl TextInput {
         if self.chars.get(at) != Some(&'@') {
             return;
         }
-        self.save(Edit::Other);
         let mut end = at + 1;
         while end < self.chars.len() && is_name_char(self.chars[end]) {
             end += 1;
         }
-        let mut with: Vec<char> = std::iter::once('@').chain(name.chars()).collect();
+        self.complete_token(at, end, '@', name);
+    }
+
+    pub(crate) fn slash_at_cursor(&self) -> Option<(usize, usize, String)> {
+        let mut at = self.chars.iter().position(|c| !c.is_whitespace())?;
+        if self.chars[at] == '@' {
+            let after_mention = self.chars[at..].iter().position(|c| c.is_whitespace())? + at;
+            at = self.chars[after_mention..].iter().position(|c| !c.is_whitespace())? + after_mention;
+        }
+        if self.chars[at] != '/' {
+            return None;
+        }
+        let end = self.chars[at..].iter().position(|c| c.is_whitespace()).map_or(self.chars.len(), |n| at + n);
+        if self.cursor <= at || self.cursor > end {
+            return None;
+        }
+        Some((at, end, self.chars[at + 1..self.cursor].iter().collect()))
+    }
+
+    pub(crate) fn complete_token(&mut self, at: usize, end: usize, prefix: char, name: &str) {
+        self.save(Edit::Other);
+        let mut with: Vec<char> = std::iter::once(prefix).chain(name.chars()).collect();
         let spaced = self.chars.get(end).is_some_and(|c| c.is_whitespace());
         if !spaced {
             with.push(' ');

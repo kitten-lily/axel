@@ -305,6 +305,7 @@ name = "axel-tui"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "axel-acp",
  "axel-config",
  "axel-i18n",
  "axel-identity",

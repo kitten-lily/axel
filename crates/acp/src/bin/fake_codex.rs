@@ -61,6 +61,12 @@ fn main() {
                 { "id": "gpt-big", "displayName": "GPT Big", "description": "smart", "hidden": false, "isDefault": false },
                 { "id": "gpt-hidden", "displayName": "Hidden", "description": "", "hidden": true, "isDefault": false }
             ] })),
+            "review/start" => {
+                turns += 1;
+                let turn = format!("turn-{turns}");
+                reply(json!({ "turn": { "id": turn, "status": "inProgress", "items": [] } }));
+                note("turn/completed", json!({ "threadId": THREAD, "turn": { "id": turn, "status": "completed" } }));
+            }
             "turn/start" => {
                 turns += 1;
                 let turn = format!("turn-{turns}");
