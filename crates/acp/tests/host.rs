@@ -1622,3 +1622,45 @@ fn slash_commands_wait_and_keep_unseen_context_for_the_next_prompt() {
         host.join().unwrap().unwrap();
     }
 }
+
+#[test]
+fn a_permission_stays_answerable_when_its_status_cannot_be_recorded() {
+    // The host can write the pending item, but not the session's status (as
+    // when a newer axel migrated the database under it). The agent must
+    // still wait for the owner's answer, and get it.
+    let f = fixture(RuntimeMode::Supervised, fake_harness(), Some("hello"));
+    f.store
+        .connection()
+        .execute_batch(
+            "CREATE TRIGGER no_status_insert BEFORE INSERT ON status BEGIN SELECT RAISE(ABORT, 'status unavailable'); END;
+             CREATE TRIGGER no_status_update BEFORE UPDATE ON status BEGIN SELECT RAISE(ABORT, 'status unavailable'); END;",
+        )
+        .unwrap();
+    let host = spawn_host(&f);
+    let sock = f.cfg.socket_path.clone();
+    wait_until("pending permission", Duration::from_secs(20), || !f.store.pending_items(Some(&f.thread_id)).unwrap().is_empty());
+    let perm = f.store.pending_items(Some(&f.thread_id)).unwrap().remove(0);
+    assert!(f.pane.text().contains("status unavailable"), "{}", f.pane.text());
+    send_ok(&sock, Command::Answer { item_id: perm.id.clone(), option_id: "allow".into() });
+    wait_until("turn 1 recorded", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 1);
+    assert_eq!(f.store.turns(&f.thread_id).unwrap()[0].summary.stop_reason, "end_turn");
+    assert_eq!(item_of(&f, &perm.id).unwrap().status, Some(ItemStatus::Allowed));
+    send_ok(&sock, Command::Stop);
+    host.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_host_refuses_new_turns_once_a_newer_axel_upgraded_the_database() {
+    let f = fixture(RuntimeMode::Autopilot, fake_harness(), Some("go"));
+    let host = spawn_host(&f);
+    let sock = f.cfg.socket_path.clone();
+    wait_until("turn 1 recorded", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 1);
+    f.store.connection().pragma_update(None, "user_version", axel_store::SCHEMA_VERSION + 1).unwrap();
+    let reply = socket::send(&sock, &Command::Prompt { text: "again".into(), attachments: vec![], steer: false, from: None }).unwrap();
+    let Reply::Error { message } = reply else { panic!("expected an error, got {reply:?}") };
+    assert!(message.contains("restart this session"), "{message}");
+    assert_eq!(f.store.turns(&f.thread_id).unwrap().len(), 1, "no second turn started");
+    f.store.connection().pragma_update(None, "user_version", axel_store::SCHEMA_VERSION).unwrap();
+    send_ok(&sock, Command::Stop);
+    host.join().unwrap().unwrap();
+}
