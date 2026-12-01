@@ -28,6 +28,7 @@ mod thread;
 mod ui;
 mod undo;
 mod usage;
+mod window_owner;
 mod update;
 mod mcp;
 
