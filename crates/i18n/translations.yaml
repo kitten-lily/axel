@@ -1896,3 +1896,11 @@
   zh-Hans: "话题控制需要 Rex"
 "that isn't something the controls offer":
   zh-Hans: "控制面板里没有这个操作"
+"commands":
+  zh-Hans: "命令"
+"complete":
+  zh-Hans: "补全"
+"slash commands run after the current turn":
+  zh-Hans: "斜杠命令会在当前轮次结束后运行"
+"this command cannot take attachments":
+  zh-Hans: "此命令不能带附件"
