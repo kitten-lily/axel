@@ -135,7 +135,7 @@ impl PaneDisplay for TerminalPanes {
     fn run(&self, thread_id: &str, pane: Pane) -> Result<()> {
         match pane {
             Pane::Conversation => super::ui::run_stream(thread_id),
-            Pane::Composer => super::ui::run_compose(thread_id),
+            Pane::Composer => super::ui::run_compose(thread_id, None),
             Pane::Activity => super::ui::run_inline(Some(crate::cli::ScreenArg::Usage), Some(thread_id.to_string())),
             Pane::Controls => super::manage::run(thread_id),
         }
