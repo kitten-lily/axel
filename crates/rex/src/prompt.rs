@@ -291,12 +291,26 @@ pub fn reload() -> Result<(), crate::Error> {
     Err(crate::Error::Rex { method: "config reload".into(), stderr })
 }
 
-/// Whether `dir` holds this version of the module, required from `init.lua`.
-/// Where it points and its PATH may differ: `axel rex setup` refreshes those.
-pub fn is_current(dir: &Path) -> bool {
+/// Whether `dir` holds a module that needn't be replaced, required from
+/// `init.lua`.  Given `axel` (an axel you started), it must be this version
+/// running that binary.  Without (a background caller, possibly an older
+/// axel still running), this version or a newer one will do: it mustn't point
+/// the palette back at itself, nor downgrade it.  Its PATH may differ either
+/// way (shells differ; `axel rex setup` refreshes it).
+pub fn is_current(dir: &Path, axel: Option<&str>) -> bool {
     let module = std::fs::read_to_string(dir.join(MODULE_FILE)).unwrap_or_default();
     let init = std::fs::read_to_string(dir.join("init.lua")).unwrap_or_default();
-    module.contains(&format!("local MODULE_VERSION = {MODULE_VERSION}\n")) && init.contains(FENCE_BEGIN)
+    let Some(declared) = declared_version(&module) else { return false };
+    let is_module_current = match axel {
+        Some(axel) => declared == MODULE_VERSION && module.contains(&format!("local AXEL = [==[{axel}]==]\n")),
+        None => declared >= MODULE_VERSION,
+    };
+    is_module_current && init.contains(FENCE_BEGIN)
+}
+
+/// The `MODULE_VERSION` a module's source declares.
+fn declared_version(module: &str) -> Option<u32> {
+    module.lines().find_map(|l| l.strip_prefix("local MODULE_VERSION = ")?.trim().parse().ok())
 }
 
 /// `init` with Axel's fenced `require` at its end, once.
@@ -447,6 +461,32 @@ mod tests {
     }
 
     #[test]
+    fn a_module_for_another_axel_is_not_current() {
+        let dir = std::env::temp_dir().join(format!("axel-rex-current-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir); // A leftover from a crashed run; absent is fine.
+        install(&dir, &module_source("/mise/installs/axel/0.3.163/axel", "/usr/bin")).unwrap();
+        assert!(is_current(&dir, Some("/mise/installs/axel/0.3.163/axel")));
+        assert!(!is_current(&dir, Some("/mise/installs/axel/0.3.164/axel")), "an upgrade rewrites it");
+        // A background ensure (an old composer's `thread ask`) checks the version only.
+        assert!(is_current(&dir, None), "an older axel running on doesn't write its path back");
+        install(&dir, &module_source("/mise/installs/axel/0.3.163/axel", "/other/bin")).unwrap();
+        assert!(is_current(&dir, Some("/mise/installs/axel/0.3.163/axel")), "PATH alone doesn't count");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_older_axel_leaves_a_newer_module_alone() {
+        let dir = std::env::temp_dir().join(format!("axel-rex-newer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir); // A leftover from a crashed run; absent is fine.
+        let declared = format!("local MODULE_VERSION = {MODULE_VERSION}\n");
+        let newer = module_source("/mise/installs/axel/9.9.9/axel", "/usr/bin").replace(&declared, &format!("local MODULE_VERSION = {}\n", MODULE_VERSION + 1));
+        install(&dir, &newer).unwrap();
+        assert!(is_current(&dir, None), "a background ensure from an older axel doesn't downgrade it");
+        assert!(!is_current(&dir, Some("/mise/installs/axel/9.9.9/axel")), "an axel you start installs its own");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn install_and_remove_round_trip_in_a_directory() {
         let dir = std::env::temp_dir().join(format!("axel-rex-prompt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir); // A leftover from a crashed run; absent is fine.
@@ -455,12 +495,12 @@ mod tests {
         let source = module_source("/opt/axel/bin/axel", "/usr/bin:/bin");
         let first = install(&dir, &source).unwrap();
         assert!(first.needs_reload());
-        assert!(is_current(&dir));
+        assert!(is_current(&dir, Some("/opt/axel/bin/axel")));
         assert!(!install(&dir, &source).unwrap().needs_reload(), "a second install is a no-op");
         let moved = module_source("/elsewhere/axel", "/usr/bin:/bin");
         assert!(install(&dir, &moved).unwrap().is_module_written, "a new path rewrites the module");
         assert!(remove(&dir).unwrap());
-        assert!(!is_current(&dir));
+        assert!(!is_current(&dir, None));
         assert_eq!(std::fs::read_to_string(dir.join("init.lua")).unwrap(), "-- mine\n");
         assert!(!remove(&dir).unwrap(), "nothing left to remove");
         std::fs::remove_dir_all(&dir).unwrap();

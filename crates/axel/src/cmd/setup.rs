@@ -200,7 +200,7 @@ fn report_quick(machine: &Machine, harness: &Harness) {
     }
     if machine.rex {
         // Agents' questions reach every Rex app through a module in Rex's config.
-        if let Err(e) = super::ui::ensure_rex_module() {
+        if let Err(e) = super::ui::ensure_rex_module(true) {
             warn("Rex", t!("agents' questions will show in a pane: {error}", error = format!("{e:#}")));
         }
     } else {
@@ -326,7 +326,7 @@ fn check_machine(machine: &Machine) -> bool {
     check(machine.rex, "Rex", rex_detail);
     if machine.rex {
         // Agents' questions reach every Rex app through a module in Rex's config.
-        match super::ui::ensure_rex_module() {
+        match super::ui::ensure_rex_module(true) {
             Ok(()) => check(true, t!("Rex questions"), t!("on every Rex app, Mac and iPhone").into()),
             Err(e) => check(false, t!("Rex questions"), dim(&t!("in a pane: {error}", error = format!("{e:#}")))),
         }
