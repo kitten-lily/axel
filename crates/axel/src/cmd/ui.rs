@@ -82,6 +82,11 @@ pub fn open_launcher() -> Result<()> {
         return Ok(());
     }
 
+    // The palette runs the axel you last started: after an upgrade, point it
+    // here. Best effort; Rex reads the file again when it next starts.
+    if let Err(error) = ensure_rex_module(true) {
+        eprintln!("axel: {error:#}");
+    }
     let exe = std::env::current_exe().context(t!("locating the axel binary"))?;
     let exe = exe.to_string_lossy().into_owned();
     let cwd = std::env::current_dir().ok();
@@ -1097,7 +1102,7 @@ fn open_question(rex: &axel_rex::Rex, thread_id: &str, item_id: &str) {
 pub fn run_ask(thread_id: &str, item_id: &str) -> Result<()> {
     let ctx = Ctx::open()?;
     let rex = ctx.rex.as_ref().context(t!("questions through Rex need Rex"))?;
-    if let Err(error) = ensure_rex_module() {
+    if let Err(error) = ensure_rex_module(false) {
         eprintln!("axel: {error:#}");
         open_question_pane(rex, thread_id, item_id);
         return Ok(());
@@ -1119,10 +1124,14 @@ pub fn run_ask(thread_id: &str, item_id: &str) -> Result<()> {
 }
 
 /// Install or update `axel.lua` in Rex's configuration, reloading Rex when
-/// it changed. Cheap when it is current: two file reads.
-pub(super) fn ensure_rex_module() -> Result<()> {
+/// it changed. Cheap when it is current: two file reads.  `select_this_axel`
+/// also points the palette at this binary (you started it: after an
+/// upgrade, this is the axel you want); background callers leave that alone,
+/// as they may be an older axel still running.
+pub(super) fn ensure_rex_module(select_this_axel: bool) -> Result<()> {
     let dir = axel_rex::prompt::config_dir().context(t!("no Rex configuration directory: HOME is not set"))?;
-    if axel_rex::prompt::is_current(&dir) {
+    let program = select_this_axel.then(rex_module_program);
+    if axel_rex::prompt::is_current(&dir, program.as_deref()) {
         return Ok(());
     }
     let installed = axel_rex::prompt::install(&dir, &rex_module_source())
@@ -1133,18 +1142,23 @@ pub(super) fn ensure_rex_module() -> Result<()> {
     Ok(())
 }
 
-/// The module for this `axel`: by the name it has on PATH when that is this
-/// binary, so a reinstall that relinks it keeps working; else this binary.
+/// The module for this `axel` ([`rex_module_program`]) and this PATH.
 fn rex_module_source() -> String {
+    let program = rex_module_program();
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into());
+    axel_rex::prompt::module_source(&program, &path)
+}
+
+/// The `axel` the palette runs: this binary, by its name on PATH when that
+/// resolves to it (a reinstall that relinks it keeps working).
+fn rex_module_program() -> String {
     let exe = std::env::current_exe().ok();
     let same = |p: &std::path::Path| exe.as_ref().is_some_and(|e| std::fs::canonicalize(p).ok() == std::fs::canonicalize(e).ok());
-    let program = launch::which("axel")
+    launch::which("axel")
         .filter(|p| same(p))
         .or(exe)
         .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "axel".into());
-    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into());
-    axel_rex::prompt::module_source(&program, &path)
+        .unwrap_or_else(|| "axel".into())
 }
 
 /// `axel rex setup [--remove]`.

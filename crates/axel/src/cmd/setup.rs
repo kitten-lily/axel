@@ -188,7 +188,7 @@ fn check_machine() -> bool {
     );
     if rex {
         // Agents' questions reach every Rex app through a module in Rex's config.
-        match super::ui::ensure_rex_module() {
+        match super::ui::ensure_rex_module(true) {
             Ok(()) => check(true, t!("Rex questions"), t!("on every Rex app, Mac and iPhone").into()),
             Err(e) => check(false, t!("Rex questions"), dim(&t!("in a pane: {error}", error = format!("{e:#}")))),
         }
