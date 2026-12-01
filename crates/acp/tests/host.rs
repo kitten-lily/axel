@@ -1269,6 +1269,7 @@ fn the_owner_message_is_visible_while_the_before_checkpoint_is_still_running() {
     git(&["init", "--quiet"]);
     git(&["config", "user.name", "Test"]);
     git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "commit.gpgsign", "false"]);
     std::fs::write(f.cfg.cwd.join(".gitattributes"), "*.slow filter=axel-test\n").unwrap();
     git(&["add", "."]);
     git(&["commit", "--quiet", "-m", "base"]);

@@ -361,7 +361,7 @@ mod tests {
             g(&["init", "-q", "-b", "main"]);
         }
         g(&["add", "-A"]);
-        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "c", "--allow-empty"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qm", "c", "--allow-empty"]);
         let bare = root.join("remote").join(owner).join(format!("{repo}.git"));
         if !bare.exists() {
             fs::create_dir_all(bare.parent().unwrap()).unwrap();
