@@ -86,8 +86,12 @@ pub fn open_launcher() -> Result<()> {
     let exe = exe.to_string_lossy().into_owned();
     let cwd = std::env::current_dir().ok();
     // A window still called "Window 7ca9480b" takes the project's name.
-    if let Some(name) = cwd.as_deref().and_then(project_label) {
-        name_own_window(&rex, &name, &[]);
+    if let Some(name) = cwd.as_deref().and_then(project_label)
+        && let Ok(Some(window)) = window_of_block(&rex, &rex.env().block)
+        && let Some(label) = window_label(&rex, &window)
+        && launcher_may_name_window(&window, &label, super::window_owner::owner(&super::window_owner::dir(), &window).is_some())
+    {
+        name_window(&rex, &window, &name, &|_| false);
     }
     let mut env: Vec<(String, String)> = passthrough_env();
     // The pane `axel` was typed in: a thread docked from the launcher takes its place.
@@ -830,6 +834,8 @@ fn open_split_tab(ctx: &Ctx, thread_id: &str) -> Result<()> {
     let label = axel_tui::util::ellipsize(&thread.title, 40);
     let width = window_columns(rex, &rex.env().block);
     let w = rex.new_window_stacked(&label, ("thread", &stream), (COMPOSE_LABEL, &compose), usage_beside(&usage, width).as_ref(), 0.8, None, &passthrough_env(), true)?;
+    // Best effort: without the record, a rename of this tab still follows the old rule.
+    super::window_owner::record(&super::window_owner::dir(), &w.window_id, &thread.id).ok();
     if let [stream, compose, rest @ ..] = &w.block_ids[..] {
         settle_thread_row(rex, stream, compose, rest.first().map(String::as_str), None, width, display.panes().composer_rows());
     }
@@ -855,9 +861,11 @@ pub fn run_stream(thread_id: &str) -> Result<()> {
 /// Rename the thread when its window is renamed in Rex.  The window took the
 /// thread's title when the thread docked; a name typed over it is a name for
 /// the thread, so a watcher on `rex events` writes it back as the title (and
-/// onto this pane's label).  Rex's placeholder, the title itself and the
-/// title as Axel shortens it for the tab don't count, so Axel's own labelling
-/// never renames anything.  Best effort: no Rex, no window, no watcher.
+/// onto this pane's label).  Only the thread the window was last named after
+/// follows (another thread's stream may still sit in the window), and Rex's
+/// defaults, the title itself and the title as Axel shortens it for the tab
+/// don't count, so Axel's own labelling never renames anything.  Best effort:
+/// no Rex, no window, no watcher.
 fn follow_window_label(ctx: &Ctx, rex: &axel_rex::Rex, thread_id: &str) {
     let Ok(Some(window)) = window_of_block(rex, &rex.env().block) else { return };
     let Ok(owner) = ctx.owner() else { return };
@@ -871,10 +879,12 @@ fn follow_window_label(ctx: &Ctx, rex: &axel_rex::Rex, thread_id: &str) {
         use std::io::BufRead;
         let rex = axel_rex::Rex::new(env);
         let Ok(store) = axel_store::Store::open_default() else { return };
+        let owners = super::window_owner::dir();
         for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
             let Some(label) = window_label_event(&line, &window) else { continue };
             let Ok(Some(t)) = store.get_thread(&thread_id) else { continue };
-            if !label_renames_thread(&label, &window, &t.title) {
+            let named_after = super::window_owner::owner(&owners, &window);
+            if !label_renames_thread(&label, &window, &thread_id, &t.title, named_after.as_deref()) {
                 continue;
             }
             if store.update_thread(&owner, &thread_id, Some(&label), None).is_ok() {
@@ -904,11 +914,18 @@ pub(crate) fn window_label_event(line: &str, window_id: &str) -> Option<String> 
     payload.get("label").and_then(|l| l.as_str()).map(str::to_string)
 }
 
-/// A label someone gave the window, rather than Rex's placeholder or the
-/// thread's own title (whole, or shortened for the tab as Axel sets it).
-pub(crate) fn label_renames_thread(label: &str, window_id: &str, title: &str) -> bool {
+/// Whether `label`, just given to `window_id`, renames `thread_id` (titled
+/// `title`): the window was last named after this thread (`owner`; a window
+/// Axel has no record of counts as this thread's), and the label is one
+/// someone gave it, rather than Rex's default or the thread's own title
+/// (whole, or shortened for the tab as Axel sets it).
+pub(crate) fn label_renames_thread(label: &str, window_id: &str, thread_id: &str, title: &str, owner: Option<&str>) -> bool {
     let label = label.trim();
-    !label.is_empty() && !is_placeholder_window_label(window_id, label) && label != title.trim() && label != axel_tui::util::ellipsize(title, 40)
+    owner.is_none_or(|o| o == thread_id)
+        && !label.is_empty()
+        && !is_default_window_label(window_id, label)
+        && label != title.trim()
+        && label != axel_tui::util::ellipsize(title, 40)
 }
 
 /// `axel thread compose`: the bottom pane.  Leaving it closes its window, so
@@ -1632,38 +1649,74 @@ fn project_label(dir: &std::path::Path) -> Option<String> {
     dir.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty())
 }
 
-/// Rex's placeholder for a window nobody named: `Window` and the id's last 8 characters.
-fn is_placeholder_window_label(window_id: &str, label: &str) -> bool {
+/// A label nobody chose: Rex's placeholder (`Window` and the id's last 8
+/// characters), or `Shell`, Rex Rune's name for a new shell tab, which it
+/// replaces on screen with the focused terminal's title.
+fn is_default_window_label(window_id: &str, label: &str) -> bool {
     let tail: String = window_id.chars().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect();
-    label.trim().is_empty() || label == format!("Window {tail}")
+    let label = label.trim();
+    label.is_empty() || label == "Shell" || label == format!("Window {tail}")
 }
 
-/// Name the window this pane is in, unless someone named it: only Rex's
-/// placeholder, or one of the names in `ours` (names Axel gave it), is replaced.
-fn name_own_window(rex: &axel_rex::Rex, name: &str, ours: &[&str]) {
-    let Ok(Some(window)) = window_of_block(rex, &rex.env().block) else { return };
-    let Ok(view) = rex.view() else { return };
+/// Whether the launcher may give the window labelled `label` the project's
+/// name: only Rex's placeholder, and only when no thread was named on it.  A
+/// `Shell` tab or a recorded one may hold a thread whose stream watches the
+/// label, and would take the project's name for a rename of the thread.
+fn launcher_may_name_window(window_id: &str, label: &str, has_owner: bool) -> bool {
+    !has_owner && label.trim() != "Shell" && is_default_window_label(window_id, label)
+}
+
+/// Whether a window labelled `label` should be renamed `name`: only when
+/// nobody chose its label (Rex's default) or Axel gave it (`ours`).
+fn should_rename_window(window_id: &str, label: &str, name: &str, ours: &dyn Fn(&str) -> bool) -> bool {
+    label != name && (is_default_window_label(window_id, label) || ours(label))
+}
+
+/// `window_id`'s label in Rex's view, `""` when it has none.
+fn window_label(rex: &axel_rex::Rex, window_id: &str) -> Option<String> {
+    let view = rex.view().ok()?;
     let label = view
         .get("windows")
         .and_then(|w| w.as_array())
         .into_iter()
         .flatten()
-        .find(|w| w.get("window_id").and_then(|i| i.as_str()) == Some(window.as_str()))
+        .find(|w| w.get("window_id").and_then(|i| i.as_str()) == Some(window_id))
         .and_then(|w| w.get("label").and_then(|l| l.as_str()))
         .unwrap_or("")
         .to_string();
-    if label != name && (is_placeholder_window_label(&window, &label) || ours.contains(&label.as_str())) {
-        rex.set_window_label(&window, name).ok();
+    Some(label)
+}
+
+/// Name `window_id` `name`, unless someone named it (see [`should_rename_window`]).
+fn name_window(rex: &axel_rex::Rex, window_id: &str, name: &str, ours: &dyn Fn(&str) -> bool) {
+    let Some(label) = window_label(rex, window_id) else { return };
+    if should_rename_window(window_id, &label, name, ours) {
+        rex.set_window_label(window_id, name).ok();
     }
 }
 
-/// Once a thread runs in this window, the window takes its title (replacing
-/// the project name the launcher gave it).
+/// Once a thread runs in this window, the window takes its title, replacing
+/// the project name the launcher gave it or the title of the thread it was
+/// named after before (a tab switched to another thread).  The window is
+/// recorded as this thread's first, so the other thread's stream, still
+/// watching the window, doesn't take the new label for a rename.
 fn name_window_after_thread(ctx: &Ctx, rex: &axel_rex::Rex, thread_id: &str) {
     let Ok(Some(t)) = ctx.store.get_thread(thread_id) else { return };
+    let Ok(Some(window)) = window_of_block(rex, &rex.env().block) else { return };
     let title = axel_tui::util::ellipsize(&t.title, 40);
     let project = std::env::current_dir().ok().as_deref().and_then(project_label);
-    name_own_window(rex, &title, project.as_deref().into_iter().collect::<Vec<_>>().as_slice());
+    let dir = super::window_owner::dir();
+    let before = super::window_owner::owner(&dir, &window)
+        .filter(|o| o != thread_id)
+        .and_then(|o| ctx.store.get_thread(&o).ok().flatten())
+        .map(|o| o.title);
+    let ours = |l: &str| {
+        Some(l) == project.as_deref() || before.as_deref().is_some_and(|b| l == b.trim() || l == axel_tui::util::ellipsize(b, 40))
+    };
+    if super::window_owner::record(&dir, &window, thread_id).is_err() {
+        return;
+    }
+    name_window(rex, &window, &title, &ours);
 }
 
 /// A pane showing a thread view is labelled with the thread's title.
@@ -1846,11 +1899,44 @@ mod window_name_tests {
     #[test]
     fn only_rex_placeholder_names_count_as_unnamed() {
         let id = "window:01a192a4-39aa-7971-9146-3a8b7ca9480b";
-        assert!(is_placeholder_window_label(id, "Window 7ca9480b"));
-        assert!(is_placeholder_window_label(id, ""));
-        assert!(!is_placeholder_window_label(id, "Window 1b574bf3"), "another window's placeholder is a name");
-        assert!(!is_placeholder_window_label(id, "api work"));
+        assert!(is_default_window_label(id, "Window 7ca9480b"));
+        assert!(is_default_window_label(id, ""));
+        assert!(!is_default_window_label(id, "Window 1b574bf3"), "another window's placeholder is a name");
+        assert!(!is_default_window_label(id, "api work"));
         assert_eq!(project_label(std::path::Path::new("/Users/ludo/Coding/axel")).as_deref(), Some("axel"));
+    }
+
+    #[test]
+    fn shell_is_a_default_window_label() {
+        let id = "window:01a192a4-39aa-7971-9146-3a8b7ca9480b";
+        assert!(is_default_window_label(id, "Shell"));
+        assert!(!is_default_window_label(id, "Shell work"), "only the exact default");
+    }
+
+    #[test]
+    fn a_tab_showing_one_thread_takes_the_next_threads_title() {
+        let id = "window:01a192a4-39aa-7971-9146-3a8b7ca9480b";
+        let a = "add retries to the webhook sender, then ask @opus for a review";
+        let a_tab = axel_tui::util::ellipsize(a, 40);
+        let owners = |l: &str| l == a_tab || l == a; // the recorded owner is A
+        assert!(should_rename_window(id, &a_tab, "fix flaky login", &owners));
+        assert!(should_rename_window(id, "Shell", "fix flaky login", &owners));
+        assert!(!should_rename_window(id, "fix flaky login", "fix flaky login", &owners), "already named");
+    }
+
+    #[test]
+    fn the_launcher_names_only_windows_no_thread_may_be_watching() {
+        let id = "window:01a192a4-39aa-7971-9146-3a8b7ca9480b";
+        assert!(launcher_may_name_window(id, "Window 7ca9480b", false));
+        assert!(!launcher_may_name_window(id, "Shell", false), "a Shell tab may hold a thread docked before");
+        assert!(!launcher_may_name_window(id, "Window 7ca9480b", true), "a thread was named on it");
+    }
+
+    #[test]
+    fn a_typed_window_name_is_kept() {
+        let id = "window:01a192a4-39aa-7971-9146-3a8b7ca9480b";
+        // `api work` may be some other thread's title, but not this window's owner's.
+        assert!(!should_rename_window(id, "api work", "fix flaky login", &|l| l == "first thread"));
     }
 
     #[test]
@@ -1866,11 +1952,33 @@ mod window_name_tests {
         assert_eq!(window_label_event(other, w), None);
         assert_eq!(window_label_event("not json", w), None);
 
+    }
+
+    #[test]
+    fn default_labels_never_rename_a_thread() {
+        let w = "window:01a1acec-19d4-704a-b377-cae3ed3ac66d";
         let title = "add retries to the webhook sender, then ask @opus for a review";
-        assert!(label_renames_thread("webhook retries", w, title));
-        assert!(!label_renames_thread(title, w, title), "the title itself");
-        assert!(!label_renames_thread(&axel_tui::util::ellipsize(title, 40), w, title), "the title as Axel puts it on the tab");
-        assert!(!label_renames_thread("Window ed3ac66d", w, title), "Rex's placeholder");
-        assert!(!label_renames_thread("  ", w, title));
+        let me = Some("thread-a");
+        assert!(label_renames_thread("webhook retries", w, "thread-a", title, me));
+        assert!(!label_renames_thread(title, w, "thread-a", title, me), "the title itself");
+        assert!(!label_renames_thread(&axel_tui::util::ellipsize(title, 40), w, "thread-a", title, me), "the title as Axel puts it on the tab");
+        assert!(!label_renames_thread("Window ed3ac66d", w, "thread-a", title, me), "Rex's placeholder");
+        assert!(!label_renames_thread("Shell", w, "thread-a", title, me));
+        assert!(!label_renames_thread("  ", w, "thread-a", title, me));
+    }
+
+    #[test]
+    fn only_the_windows_owner_follows_a_rename() {
+        let w = "window:01a1acec-19d4-704a-b377-cae3ed3ac66d";
+        // B docked over A (even with the same title): A's watcher sees B's name, then a typed one.
+        assert!(!label_renames_thread("same title", w, "thread-a", "same title", Some("thread-b")));
+        assert!(!label_renames_thread("renamed", w, "thread-a", "same title", Some("thread-b")));
+        assert!(label_renames_thread("renamed", w, "thread-b", "same title", Some("thread-b")));
+    }
+
+    #[test]
+    fn an_unrecorded_window_keeps_todays_rule() {
+        let w = "window:01a1acec-19d4-704a-b377-cae3ed3ac66d";
+        assert!(label_renames_thread("renamed", w, "thread-a", "old title", None));
     }
 }
