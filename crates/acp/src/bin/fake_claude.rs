@@ -140,6 +140,7 @@ fn main() {
                 }
             }
             Some("user") => {
+                log(&json!({ "user": msg["message"] }));
                 let text = msg["message"]["content"][0]["text"].as_str().unwrap_or("").to_string();
                 send(json!({ "type": "system", "subtype": "init", "session_id": session }));
                 if replays {

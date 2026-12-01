@@ -266,6 +266,7 @@ pub struct ThreadView {
     pub update_hint: Option<String>,
     /// Agent suggestions for the `@name` being typed in the composer.
     pub mention: crate::mention::MentionMenu,
+    pub(crate) slash: crate::slash::SlashMenu,
 }
 
 impl ThreadView {
@@ -296,6 +297,7 @@ impl ThreadView {
             compose_only: false,
             update_hint: None,
             mention: crate::mention::MentionMenu::default(),
+            slash: crate::slash::SlashMenu::default(),
         };
         v.cursor = v.rows().len().saturating_sub(1);
         v
@@ -656,6 +658,12 @@ impl ThreadView {
             self.composer.clear();
             return ThreadAction::None;
         }
+        if self.focus == Focus::Composer
+            && self.slash.handle_key(key, &mut self.composer)
+        {
+            self.hist_pos = None;
+            return ThreadAction::None;
+        }
         // An `@name` being typed: its suggestions take ↑↓, Tab, Enter and Esc.
         if self.focus == Focus::Composer {
             let names = self.mention_names();
@@ -787,6 +795,24 @@ impl ThreadView {
             return Vec::new();
         }
         self.mention.options(&self.composer, &self.mention_names())
+    }
+
+    pub(crate) fn refresh_slash(&mut self, store: &axel_store::Store) {
+        let text = self.composer.text();
+        let target = || match dispatch(&text, &self.data) {
+            Dispatch::Prompt { session_id, .. } => Some(session_id),
+            _ => None,
+        };
+        let session = if self.focus != Focus::Composer {
+            None
+        } else if let Some(editing) = &self.editing {
+            self.data.items.iter().find(|item| &item.id == editing)
+                .filter(|item| !text.trim_start().starts_with('@') || target().as_ref() == Some(&item.session_id))
+                .map(|item| item.session_id.clone())
+        } else {
+            target()
+        };
+        self.slash.refresh(store, session, self.composer.slash_at_cursor().is_some());
     }
 
     /// Who the composer's text would reach (see [`target_label`]).
@@ -1266,11 +1292,17 @@ impl ThreadView {
 
     pub fn help(&self) -> Vec<(&'static str, &'static str)> {
         match self.focus {
+            Focus::Composer if self.slash.row_count(&self.composer) > 0 => vec![("↑↓", t!("pick")), ("Tab", t!("complete")), ("Esc", t!("dismiss"))],
             Focus::Composer if !self.mention_options().is_empty() => vec![("↑↓", t!("pick")), ("Tab", t!("mention")), ("Esc", t!("dismiss"))],
             Focus::Composer => {
                 let queued = !self.queued().is_empty();
+                let slash = self.slash.can_open(&self.composer);
                 if self.editing.is_some() {
-                    return vec![("Enter", t!("save edit")), ("Esc", t!("cancel edit")), ("⇧Enter", t!("new line"))];
+                    let mut keys = vec![("Enter", t!("save edit")), ("Esc", t!("cancel edit")), ("⇧Enter", t!("new line"))];
+                    if slash {
+                        keys.insert(1, ("Tab", t!("commands")));
+                    }
+                    return keys;
                 }
                 let enter = if self.awaiting_answer() {
                     t!("decline & redirect")
@@ -1304,7 +1336,9 @@ impl ThreadView {
                 if !self.compose_only {
                     v.push(("PgUp", t!("scroll")));
                 }
-                if !self.attachments.is_empty() {
+                if slash {
+                    v.insert(1, ("Tab", t!("commands")));
+                } else if !self.attachments.is_empty() {
                     v.push(("Tab", t!("attachments")));
                 } else if queued {
                     v.push(("Tab", t!("queue")));

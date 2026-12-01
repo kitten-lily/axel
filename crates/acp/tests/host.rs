@@ -1531,3 +1531,94 @@ fn a_harness_that_is_not_antigravity_is_never_asked_for_its_usage() {
     assert!(!log.exists());
     assert!(f.store.plan_limits().unwrap().iter().all(|l| !l.harness.as_str().starts_with("agy ")));
 }
+
+#[test]
+fn slash_commands_wait_and_keep_unseen_context_for_the_next_prompt() {
+    const CHILD_FLAG: &str = "AXEL_TEST_SLASH_CHILD";
+    // Isolate adapter overrides from other host tests running in parallel.
+    if std::env::var_os(CHILD_FLAG).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "slash_commands_wait_and_keep_unseen_context_for_the_next_prompt", "--nocapture"])
+            .env(CHILD_FLAG, "1")
+            .env("AXEL_ACP_CLAUDE", env!("CARGO_BIN_EXE_claude_acp"))
+            .env("AXEL_ACP_CODEX", env!("CARGO_BIN_EXE_codex_acp"))
+            .output().unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+
+    for harness in [Harness::Claude, Harness::Codex] {
+        let is_codex = harness == Harness::Codex;
+        let (f, adapter_log) = if is_codex {
+            let mut f = fixture(RuntimeMode::Autopilot, harness.clone(), Some("sleep"));
+            let log = f._dir.path().join("codex.jsonl");
+            f.cfg.env = vec![
+                ("CODEX_EXECUTABLE".into(), env!("CARGO_BIN_EXE_fake_codex").into()),
+                ("FAKE_CODEX_LOG".into(), log.display().to_string()),
+            ];
+            (f, log)
+        } else {
+            let (mut f, log) = claude_fixture(Some("work"));
+            f.cfg.harness = harness.clone();
+            (f, log)
+        };
+        f.store.insert_agent(&axel_store::NewAgent {
+            pubkey: f.cfg.agent_pubkey.clone(),
+            name: "atlas".into(),
+            harness,
+            ..Default::default()
+        }).unwrap();
+        let host = spawn_host(&f);
+        let sock = &f.cfg.socket_path;
+        running_turn(sock, 1);
+        let (name, command) = if is_codex {
+            ("review", "@Atlas /review focus on parsing")
+        } else {
+            ("compact", "@Atlas /compact keep the conclusion")
+        };
+        wait_until("slash command catalog", Duration::from_secs(5), || {
+            matches!(socket::send(sock, &Command::Commands), Ok(Reply::Commands { commands })
+                if commands.iter().any(|entry| entry.name == name && entry.hint.is_some()))
+        });
+        let prompt = |text: &str, attachments| Command::Prompt { text: text.into(), attachments, steer: false, from: None };
+        if is_codex {
+            assert!(matches!(socket::send(sock, &prompt(command, vec!["notes.txt".into()])),
+                Ok(Reply::Error { message }) if message.contains("attachments")));
+        }
+        let Reply::Queued { item_id } = socket::send(sock, &prompt(command, vec![])).unwrap() else {
+            panic!("command must wait for its own turn");
+        };
+        assert!(matches!(socket::send(sock, &Command::Steer { item_id }), Ok(Reply::Error { .. })));
+        send_ok(sock, Command::Note {
+            text: "Unseen context for the next ordinary prompt.".into(),
+            from: socket::Sender::new("PKnova", "nova"),
+        });
+        if is_codex {
+            send_ok(sock, Command::Cancel);
+        } else {
+            assert!(matches!(socket::send(sock, &prompt("fold", vec![])), Ok(Reply::Steering { .. })));
+        }
+        wait_until("command turn finished", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 2);
+        assert!(user_texts(&f).iter().any(|(text, _)| text == command));
+        let log = std::fs::read_to_string(&f.cfg.log_path).unwrap();
+        let wire_body = if is_codex { "/review focus on parsing" } else { "/compact keep the conclusion" };
+        assert!(log.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()).any(|frame| {
+            frame["dir"] == "out" && frame["frame"]["method"] == "session/prompt"
+                && frame["frame"]["params"]["prompt"][0]["text"] == wire_body
+        }), "{log}");
+        assert!(!log.contains("Unseen context for the next ordinary prompt."), "{log}");
+        if is_codex {
+            let adapter_log = std::fs::read_to_string(adapter_log).unwrap();
+            assert!(adapter_log.contains(r#""method":"review/start""#), "{adapter_log}");
+            assert!(adapter_log.contains(r#""instructions":"focus on parsing""#), "{adapter_log}");
+        } else {
+            let adapter_log = std::fs::read_to_string(adapter_log).unwrap();
+            assert!(adapter_log.contains(r#""text":"/compact keep the conclusion""#), "{adapter_log}");
+        }
+        send_ok(sock, prompt("continue normally", vec![]));
+        wait_until("ordinary turn finished", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 3);
+        assert!(std::fs::read_to_string(&f.cfg.log_path).unwrap().contains("Unseen context for the next ordinary prompt."));
+        send_ok(sock, Command::Stop);
+        host.join().unwrap().unwrap();
+    }
+}

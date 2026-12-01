@@ -12,6 +12,7 @@ use std::path::PathBuf;
 mod app;
 pub mod attach;
 mod compose;
+mod slash;
 mod stream;
 mod updates;
 pub use updates::start as start_update_check;

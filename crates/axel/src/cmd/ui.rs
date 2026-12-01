@@ -1521,7 +1521,7 @@ pub(super) fn send_to_session(ctx: &Ctx, session_id: &str, cmd: SendCommand) -> 
         Ok(axel_acp::socket::Reply::Ok) => SendReply::Ok,
         Ok(axel_acp::socket::Reply::Queued { item_id }) => SendReply::Queued { item_id },
         Ok(axel_acp::socket::Reply::Steering { item_id }) => SendReply::Steering { item_id },
-        Ok(axel_acp::socket::Reply::Status { .. }) => SendReply::Ok,
+        Ok(axel_acp::socket::Reply::Status { .. } | axel_acp::socket::Reply::Commands { .. }) => SendReply::Ok,
         Ok(axel_acp::socket::Reply::Error { message }) => SendReply::Error { message },
         Err(e) => SendReply::Error { message: t!("host unreachable: {error}", error = e) },
     })

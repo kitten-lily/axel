@@ -30,7 +30,7 @@ use crate::usage::{AgyWindow, TurnUsage, agy_limits};
 use crate::attach::{self, PromptCaps};
 use crate::log::FrameLog;
 use crate::policy::{self, Decision, ToolKind};
-use crate::socket::{Command, Reply, Sender};
+use crate::socket::{self, Command, Reply, Sender};
 use crate::transport;
 
 /// Everything `run_host` needs to know about the session it hosts.
@@ -702,6 +702,7 @@ struct Host<W: Write> {
     adapter: Vec<String>,
     native_session_id: Option<acp::SessionId>,
     prompt_caps: PromptCaps,
+    commands: Vec<socket::SlashCommand>,
     state: SessionState,
     turn: i64,
     turn_started: Instant,
@@ -781,6 +782,7 @@ impl<W: Write> Host<W> {
             adapter,
             native_session_id: None,
             prompt_caps: PromptCaps::default(),
+            commands: Vec::new(),
             state: SessionState::Starting,
             turn: 0,
             turn_started: Instant::now(),
@@ -1343,8 +1345,40 @@ impl<W: Write> Host<W> {
                 },
                 Action::None,
             ),
+            Command::Commands => (Reply::Commands { commands: self.commands.clone() }, Action::None),
             Command::Stop => (Reply::Ok, Action::Stop),
         }
+    }
+
+    fn command_body<'a>(&self, text: &'a str, from: Option<&Sender>) -> Option<&'a str> {
+        if from.is_some() || self.commands.is_empty() {
+            return None;
+        }
+        let text = text.trim();
+        let body = if let Some(mention) = text.strip_prefix('@') {
+            let (target, rest) = mention.split_once(char::is_whitespace)?;
+            let body = rest.trim_start();
+            if !body.starts_with('/') {
+                return None;
+            }
+            let name = target.split('@').next()?;
+            let agent = self.store.agent_by_pubkey(&self.cfg.agent_pubkey).ok()??;
+            if !agent.name.eq_ignore_ascii_case(name) {
+                return None;
+            }
+            body
+        } else {
+            text
+        };
+        let token = body.split_whitespace().next()?.strip_prefix('/')?;
+        self.commands.iter().any(|cmd| cmd.name == token).then_some(body)
+    }
+
+    fn command_rejects_files(&self, body: Option<&str>, files: &[PathBuf]) -> bool {
+        !files.is_empty()
+            && self.cfg.harness == Harness::Codex
+            && matches!(body.and_then(|text| text.split_whitespace().next()),
+                Some("/compact" | "/review" | "/review-branch" | "/review-commit" | "/init"))
     }
 
     /// A prompt: it starts a turn, goes into the running one, or waits.
@@ -1360,12 +1394,16 @@ impl<W: Write> Host<W> {
         if text.trim().is_empty() && attachments.is_empty() {
             return (error_reply("empty prompt"), Action::None);
         }
+        let command = self.command_body(&text, from.as_ref());
+        if self.command_rejects_files(command, &attachments) {
+            return (error_reply(t!("this command cannot take attachments")), Action::None);
+        }
         if !in_turn {
             return (Reply::Ok, Action::StartPrompt(text, attachments, from));
         }
-        // The owner's message goes into the running turn. Another
-        // agent's waits for its own turn, so its answer goes back to it.
-        if !steer && self.can_steer && from.is_none() {
+        // Ordinary owner prompts can steer. Commands and agent messages
+        // need their own turn.
+        if !steer && self.can_steer && from.is_none() && command.is_none() {
             return match self.record_steer(text, attachments) {
                 Ok(item_id) => (Reply::Steering { item_id: item_id.clone() }, Action::Steer(item_id)),
                 Err(e) => (error_reply(format!("store: {e}")), Action::None),
@@ -1403,6 +1441,14 @@ impl<W: Write> Host<W> {
         let Some(pos) = self.queue.iter().position(|q| q.item_id == item_id) else {
             return (error_reply("that message is no longer queued"), Action::None);
         };
+        let queued = &self.queue[pos];
+        let command = self.command_body(&queued.text, queued.from.as_ref());
+        if self.command_rejects_files(command, &queued.files) {
+            return (error_reply(t!("this command cannot take attachments")), Action::None);
+        }
+        if in_turn && command.is_some() {
+            return (error_reply(t!("slash commands run after the current turn")), Action::None);
+        }
         if !in_turn {
             let (text, files, from) = self.take_queued(Some(pos)).expect("position checked");
             return (Reply::Ok, Action::StartPrompt(text, files, from));
@@ -1441,10 +1487,14 @@ impl<W: Write> Host<W> {
         if text.trim().is_empty() {
             return error_reply("empty message: remove it instead");
         }
-        let Some(q) = self.queue.iter_mut().find(|q| q.item_id == item_id) else {
+        let Some(pos) = self.queue.iter().position(|q| q.item_id == item_id) else {
             return error_reply("the agent has read that message already");
         };
-        q.text = text.clone();
+        let queued = &self.queue[pos];
+        if self.command_rejects_files(self.command_body(&text, queued.from.as_ref()), &queued.files) {
+            return error_reply(t!("this command cannot take attachments"));
+        }
+        self.queue[pos].text = text.clone();
         self.patch_item(item_id, json!({ "text": text }));
         self.dim(&t!("edited {item}", item = item_id));
         Reply::Ok
@@ -1552,6 +1602,13 @@ impl<W: Write> Host<W> {
         if edit.as_deref().is_some_and(|t| t.trim().is_empty()) {
             return Reply::Error { message: "empty message: remove it instead".into() };
         }
+        let command = edit.as_deref().and_then(|text| self.command_body(text, None));
+        let queue_edit = command.is_some();
+        if let Some(q) = self.steering.iter().find(|q| q.item_id == item_id)
+            && self.command_rejects_files(command, &q.files)
+        {
+            return error_reply(t!("this command cannot take attachments"));
+        }
         let Some(sid) = self.native_session_id.clone() else {
             return Reply::Error { message: "no session".into() };
         };
@@ -1572,7 +1629,11 @@ impl<W: Write> Host<W> {
                 }
                 self.patch_item(item_id, json!({ "text": text }));
                 self.dim(&t!("edited {item}", item = item_id));
-                self.send_steer(cx, item_id).await;
+                if queue_edit {
+                    self.unsteer_to_queue(item_id, false);
+                } else {
+                    self.send_steer(cx, item_id).await;
+                }
             }
             None => {
                 self.steering.retain(|q| q.item_id != item_id);
@@ -1685,11 +1746,15 @@ impl<W: Write> Host<W> {
         }
     }
 
-    /// Pop a queued prompt (the first, or the one at `pos`) and drop its
-    /// placeholder item: `start_turn` records the message again at its real
-    /// place in the timeline.
+    /// Pop the first runnable queued prompt or the one validated by
+    /// `on_steer`. A catalog update can make an older queued item invalid;
+    /// keep it available for editing while other items run.
+    /// `start_turn` records the message at its real place in the timeline.
     fn take_queued(&mut self, pos: Option<usize>) -> Option<(String, Vec<PathBuf>, Option<Sender>)> {
-        let q = self.queue.remove(pos.unwrap_or(0))?;
+        let pos = pos.or_else(|| self.queue.iter().position(|q| {
+            !self.command_rejects_files(self.command_body(&q.text, q.from.as_ref()), &q.files)
+        }))?;
+        let q = self.queue.remove(pos)?;
         if let Err(e) = self.store.delete_item(&q.item_id) {
             self.store_failed(&e);
         }
@@ -1817,10 +1882,16 @@ impl<W: Write> Host<W> {
         }
         // The thread shows the message as written; the agent also reads who
         // wrote it, and first what it missed on the thread.
-        let framed = from.as_ref().map_or_else(|| text.clone(), |f| f.frame(&text));
-        let catch_up = self.catch_up();
-        self.seen_through = Some(chrono::Utc::now().timestamp_millis());
-        let wire_text = crate::catchup::prepend(catch_up.as_deref(), &framed);
+        let wire_text = if let Some(command) = self.command_body(&text, from.as_ref()) {
+            // The harness needs the leading slash. Leave catch-up unread for
+            // the next ordinary prompt.
+            command.to_string()
+        } else {
+            let framed = from.as_ref().map_or_else(|| text.clone(), |f| f.frame(&text));
+            let catch_up = self.catch_up();
+            self.seen_through = Some(chrono::Utc::now().timestamp_millis());
+            crate::catchup::prepend(catch_up.as_deref(), &framed)
+        };
         self.reset_turn_tallies();
         self.announce_turn_start(&text);
         // Still before session/prompt, so the agent's first edit cannot enter
@@ -2062,6 +2133,19 @@ impl<W: Write> Host<W> {
             acp::SessionUpdate::ToolCallUpdate(upd) => self.on_tool_call_update(&upd),
             acp::SessionUpdate::CurrentModeUpdate(m) => {
                 self.dim(&t!("· agent mode is now {mode}", mode = m.current_mode_id));
+                Ok(())
+            }
+            acp::SessionUpdate::AvailableCommandsUpdate(update)
+                if matches!(self.cfg.harness, Harness::Claude | Harness::Codex) =>
+            {
+                self.commands = update.available_commands.into_iter().map(|command| socket::SlashCommand {
+                    name: command.name,
+                    description: command.description,
+                    hint: command.input.and_then(|input| match input {
+                        acp::AvailableCommandInput::Unstructured(input) => Some(input.hint),
+                        _ => None,
+                    }),
+                }).collect();
                 Ok(())
             }
             acp::SessionUpdate::Plan(plan) => self.on_plan(&plan),
