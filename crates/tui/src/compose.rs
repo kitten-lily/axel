@@ -26,6 +26,17 @@ const POLL: Duration = Duration::from_millis(60);
 const REFRESH: Duration = Duration::from_millis(300);
 const RETRY_FIT: Duration = Duration::from_millis(400);
 
+/// How the composer view ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposeExit {
+    /// Esc left the view after editor and modal handling.
+    Back,
+    /// The user explicitly quit.
+    Quit,
+    /// The thread settled, was archived, or was deleted.
+    ThreadClosed,
+}
+
 /// Run the composer for `thread_id` until Esc (empty composer) or Ctrl+C.
 ///
 /// `fit(rows_wanted, rows_now)` is called at start, on resize, and whenever
@@ -34,7 +45,7 @@ const RETRY_FIT: Duration = Duration::from_millis(400);
 /// `on_question(item_id)` is called once for each question an agent asks
 /// (an `AskUserQuestion` waiting for you), so it can be put in front of you.
 /// `toggle_log(session_id)` shows or minimizes that session's log pane (^L).
-pub fn run_compose(deps: Deps, thread_id: &str, fit: &dyn Fn(u16, u16), on_question: &dyn Fn(&str), toggle_log: &dyn Fn(&str)) -> Result<()> {
+pub fn run_compose(deps: Deps, thread_id: &str, fit: &dyn Fn(u16, u16), on_question: &dyn Fn(&str), toggle_log: &dyn Fn(&str)) -> Result<ComposeExit> {
     let owner_pk = glue::owner_pubkey(deps.keystore)?;
     let data = glue::load_thread(deps.store, &owner_pk, thread_id, now_secs())?;
     let mut v = ThreadView::new(thread_id, data);
@@ -54,7 +65,8 @@ pub fn run_compose(deps: Deps, thread_id: &str, fit: &dyn Fn(u16, u16), on_quest
     let _ = execute!(stdout(), EnableBracketedPaste);
     // Tell Shift+Enter (a line break) apart from Enter (send).
     let keys = crate::util::enhance_keys();
-    let result = (|| -> Result<()> {
+    let mut pending_close = None;
+    let result = (|| -> Result<ComposeExit> {
         let mut last = Instant::now();
         // Keep the pane as tall as the composer wants (see `PaneFit`).
         let mut pane = PaneFit::default();
@@ -67,21 +79,35 @@ pub fn run_compose(deps: Deps, thread_id: &str, fit: &dyn Fn(u16, u16), on_quest
             if let Some(ask) = pane.next(want, size.height, Instant::now()) {
                 fit(ask, size.height);
             }
-            terminal.draw(|f| render(f, &v))?;
+            terminal.draw(|f| {
+                render(f, &v);
+                if pending_close.is_some() {
+                    crate::util::draw_close_confirmation(f, t!("Close thread view?"));
+                }
+            })?;
             if event::poll(POLL)? {
                 let ev = event::read()?;
                 crate::util::log_key(&ev);
                 match ev {
+                    Event::Key(key) if pending_close.is_some() => {
+                        if let Some(confirmed) = crate::util::close_confirmation_key(key) {
+                            let exit = pending_close.take();
+                            if let (true, Some(exit)) = (confirmed, exit) {
+                                return Ok(exit);
+                            }
+                        }
+                    }
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
                         let action = v.handle_compose_key(key);
                         match carry_out(&deps, thread_id, &mut v, action, toggle_log) {
                             Next::Wait => {}
                             // What was sent shows sooner.
                             Next::Refresh => last = Instant::now() - REFRESH,
-                            Next::Quit => return Ok(()),
+                            Next::Exit(exit) if key.kind == KeyEventKind::Press => pending_close = Some(exit),
+                            Next::Exit(_) => {}
                         }
                     }
-                    Event::Paste(text) => v.handle_paste(&text),
+                    Event::Paste(text) if pending_close.is_none() => v.handle_paste(&text),
                     _ => {}
                 }
             }
@@ -97,7 +123,7 @@ pub fn run_compose(deps: Deps, thread_id: &str, fit: &dyn Fn(u16, u16), on_quest
                 // Settled (or archived, deleted) elsewhere, e.g. from the
                 // dashboard: the thread's window goes, as when you leave it.
                 if watch.closed(thread_state(&deps, thread_id)) {
-                    return Ok(());
+                    return Ok(ComposeExit::ThreadClosed);
                 }
                 last = Instant::now();
             }
@@ -116,7 +142,7 @@ enum Next {
     Wait,
     /// Something was sent: read the thread again now.
     Refresh,
-    Quit,
+    Exit(ComposeExit),
 }
 
 /// Carry out what a key asked for.
@@ -124,7 +150,8 @@ fn carry_out(deps: &Deps, thread_id: &str, v: &mut ThreadView, action: ThreadAct
     match action {
         ThreadAction::None => {}
         ThreadAction::OpenLog(session_id) => toggle_log(&session_id),
-        ThreadAction::Quit | ThreadAction::Back => return Next::Quit,
+        ThreadAction::Back => return Next::Exit(ComposeExit::Back),
+        ThreadAction::Quit => return Next::Exit(ComposeExit::Quit),
         ThreadAction::Send { session_id, cmd } => {
             let reply = (deps.send)(&session_id, cmd).map_err(|e| format!("{e:#}"));
             v.on_reply(reply);
@@ -481,6 +508,22 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn composer_distinguishes_back_from_quit() {
+        let store = axel_store::Store::open_memory().unwrap();
+        let keystore = axel_identity::Keystore::open_at(Default::default(), false).unwrap();
+        let deps = Deps {
+            store: &store, keystore: &keystore, cwd: Default::default(), harnesses: vec![],
+            send: &|_, _| unreachable!(), summon: &|_, _, _, _| unreachable!(),
+            runtime_label: &|_| unreachable!(), open_thread: None, focus_peer: None,
+            fit_prompt: None, manage_thread: None, open_controls: None, open_terminal: None,
+        };
+        let mut view = ThreadView::new("T1", fixtures::data());
+        for (action, exit) in [(ThreadAction::Back, ComposeExit::Back), (ThreadAction::Quit, ComposeExit::Quit)] {
+            assert_eq!(carry_out(&deps, "T1", &mut view, action, &|_| {}), Next::Exit(exit));
+        }
     }
 
     #[test]

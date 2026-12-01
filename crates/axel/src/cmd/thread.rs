@@ -27,10 +27,10 @@ pub fn run(cmd: ThreadCommand) -> Result<()> {
             drop(ctx);
             super::ui::run_stream(&t.id)
         }
-        ThreadCommand::Compose { thread } => {
+        ThreadCommand::Compose { thread, return_dashboard } => {
             let t = resolve(&ctx, &thread)?;
             drop(ctx);
-            super::ui::run_compose(&t.id)
+            super::ui::run_compose(&t.id, return_dashboard.as_deref())
         }
         ThreadCommand::Tools { thread, fold } => {
             drop(ctx);

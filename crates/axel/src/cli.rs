@@ -585,7 +585,7 @@ pub enum ThreadCommand {
     /// The conversation as plain terminal output, following new items (the top pane of `split`).
     Stream { thread: String },
     /// Only the composer: prompt, queue, approvals, mode (the bottom pane of `split`).
-    Compose { thread: String },
+    Compose { thread: String, #[arg(long, hide = true)] return_dashboard: Option<String> },
     /// One question an agent asked, to answer (the floating pane the composer opens).
     #[command(hide = true)]
     Answer { thread: String, item: String },

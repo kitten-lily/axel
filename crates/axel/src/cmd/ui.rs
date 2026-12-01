@@ -216,14 +216,12 @@ pub fn run_inline(screen: Option<ScreenArg>, thread: Option<String>) -> Result<(
     // the conversation above, the composer below, and the launcher closes.
     // Elsewhere it opens as its own tab.
     let open_thread = |tid: &str| -> Result<()> {
-        if let Some(rex) = &ctx.rex
-            && layer_of_block(rex, &rex.env().block)?.is_some()
-        {
-            return dock_thread(&ctx, rex, tid);
+        let rex = ctx.rex.as_ref().context(t!("not inside Rex"))?;
+        let block = &rex.env().block;
+        if let Some((window, Some(_))) = locate_block(rex, block)? {
+            return dock_thread(&ctx, rex, tid, Some(&window));
         }
-        open_split_tab(&ctx, tid)?;
-        close_own_layer(&ctx);
-        Ok(())
+        open_split_tab(&ctx, tid, Some(block))
     };
     let open_thread_ref: Option<&axel_tui::OpenThreadFn> = if ctx.rex.is_some() { Some(&open_thread) } else { None };
     // The prompt and the recent threads under it hand focus to each other.
@@ -379,7 +377,7 @@ fn launch_from_launcher(ctx: &Ctx, req: axel_tui::LaunchRequest) -> Result<()> {
                     rex.resize_layer(&layer, DASHBOARD_BOUNDS).ok();
                 }
                 rex.set_block_label(&block, &label).ok();
-                name_window_after_thread(ctx, rex, &thread_id);
+                name_window_after_thread(ctx, rex, &thread_id, &[]);
             }
             launch::exec_inline(spec)
         }
@@ -393,10 +391,10 @@ fn open_thread_here(ctx: &Ctx, thread_id: &str) -> Result<()> {
     if let Some(rex) = &ctx.rex {
         let block = rex.env().block.clone();
         if let Ok(Some(_)) = layer_of_block(rex, &block) {
-            return dock_thread(ctx, rex, thread_id);
+            return dock_thread(ctx, rex, thread_id, None);
         }
         label_block_with_thread(ctx, rex, &block, thread_id);
-        name_window_after_thread(ctx, rex, thread_id);
+        name_window_after_thread(ctx, rex, thread_id, &[]);
         return split_here(rex, thread_id, Display::chosen());
     }
     let exe = std::env::current_exe()?;
@@ -514,7 +512,7 @@ pub fn open_split(thread_id: &str) -> Result<()> {
         drop(ctx);
         return run_inline(Some(ScreenArg::Thread), Some(thread_id.to_string()));
     }
-    open_split_tab(&ctx, thread_id)
+    open_split_tab(&ctx, thread_id, None)
 }
 
 /// `axel thread open` inside Rex: this pane becomes the conversation, with
@@ -532,11 +530,17 @@ pub fn open_here(thread_id: &str) -> Result<()> {
 }
 
 /// The commands of a thread view's three panes in `display`.
-fn thread_panes(display: Display, thread_id: &str) -> ThreadPaneCommands {
+fn thread_panes(display: Display, thread_id: &str, return_dashboard: Option<&str>) -> ThreadPaneCommands {
     let panes = display.panes();
+    let mut compose = panes.command(thread_id, Pane::Composer);
+    if let Some(target) = return_dashboard
+        && display == Display::Terminal
+    {
+        compose.extend(["--return-dashboard".into(), target.into()]);
+    }
     ThreadPaneCommands {
         stream: panes.command(thread_id, Pane::Conversation),
-        compose: panes.command(thread_id, Pane::Composer),
+        compose,
         usage: panes.command(thread_id, Pane::Activity),
     }
 }
@@ -551,7 +555,7 @@ struct ThreadPaneCommands {
 /// stream the conversation here until the composer closes this pane.
 fn split_here(rex: &axel_rex::Rex, thread_id: &str, display: Display) -> Result<()> {
     let me = rex.env().block.clone();
-    let panes = thread_panes(display, thread_id);
+    let panes = thread_panes(display, thread_id, None);
     let mut env = passthrough_env();
     env.push(("AXEL_STREAM_BLOCK".into(), me.clone()));
     let size = rex.terminal_size(&me).ok();
@@ -626,11 +630,11 @@ fn composer_below(view: &serde_json::Value, stream: &str) -> Option<String> {
 /// window, still running, and comes back when the composer closes.  When the
 /// shell is busy (or unknown), the thread docks as a column on the right.
 /// Then Axel's floating panes close, this one last (which ends this process).
-pub(super) fn dock_thread(ctx: &Ctx, rex: &axel_rex::Rex, thread_id: &str) -> Result<()> {
+fn dock_thread(ctx: &Ctx, rex: &axel_rex::Rex, thread_id: &str, return_dashboard: Option<&str>) -> Result<()> {
     let me = rex.env().block.clone();
     let thread = ctx.store.get_thread(thread_id)?.with_context(|| t!("no thread {id}", id = thread_id))?;
     let display = Display::chosen();
-    let ThreadPaneCommands { stream, compose, usage } = thread_panes(display, &thread.id);
+    let ThreadPaneCommands { stream, compose, usage } = thread_panes(display, &thread.id, return_dashboard);
     let title = axel_tui::util::ellipsize(&thread.title, 48);
     let cwd = std::env::current_dir().ok();
     let mut env = passthrough_env();
@@ -650,12 +654,14 @@ pub(super) fn dock_thread(ctx: &Ctx, rex: &axel_rex::Rex, thread_id: &str) -> Re
         ids
     } else {
         // A window with nothing tiled in it: open the thread in its own tab.
-        open_split_tab(ctx, thread_id)?;
+        open_split_tab(ctx, thread_id, return_dashboard)?;
         close_axel_layers(ctx, rex);
         return Ok(());
     };
     let _ = rex.api_call("session.focus_block", serde_json::json!({ "block_id": ids[1] }));
-    name_window_after_thread(ctx, rex, thread_id);
+    // Rex Rune uses "Shell" for a default tab. Rex reports the same label
+    // if the user typed it, so the docking path treats both as eligible.
+    name_window_after_thread(ctx, rex, thread_id, &["Shell"]);
     close_axel_layers(ctx, rex);
     Ok(())
 }
@@ -669,6 +675,7 @@ pub(super) fn relaunch_thread_panes(ctx: &Ctx, thread_id: &str) -> Result<bool> 
     let out = std::process::Command::new("ps").args(["-eo", "pid,command"]).output().context(t!("listing processes"))?;
     let mut composers: Vec<i32> = Vec::new();
     let mut origin: Option<String> = None;
+    let mut return_dashboard = None;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         if !is_composer_of(line, thread_id) {
             continue;
@@ -683,6 +690,9 @@ pub(super) fn relaunch_thread_panes(ctx: &Ctx, thread_id: &str) -> Result<bool> 
         }
         if let Some(pid) = line.split_whitespace().next().and_then(|p| p.parse::<i32>().ok()) {
             composers.push(pid);
+            if let Some(target) = line.split_whitespace().skip_while(|word| *word != "--return-dashboard").nth(1) {
+                return_dashboard = Some(target.to_string());
+            }
         }
     }
     if composers.is_empty() {
@@ -703,7 +713,7 @@ pub(super) fn relaunch_thread_panes(ctx: &Ctx, thread_id: &str) -> Result<bool> 
         unsafe { std::env::set_var(ORIGIN_BLOCK_ENV, o) };
     }
     std::thread::sleep(std::time::Duration::from_millis(300));
-    dock_thread(ctx, rex, thread_id)?;
+    dock_thread(ctx, rex, thread_id, return_dashboard.as_deref())?;
     Ok(true)
 }
 
@@ -814,11 +824,11 @@ fn find_split(node: &serde_json::Value, want: &dyn Fn(&str, &str) -> bool) -> Op
 }
 
 /// A new Rex tab with the stream above and the composer below; the composer gets focus.
-fn open_split_tab(ctx: &Ctx, thread_id: &str) -> Result<()> {
+fn open_split_tab(ctx: &Ctx, thread_id: &str, return_dashboard: Option<&str>) -> Result<()> {
     let rex = ctx.rex.as_ref().context(t!("not inside Rex"))?;
     let thread = ctx.store.get_thread(thread_id)?.with_context(|| t!("no thread {id}", id = thread_id))?;
     let display = Display::chosen();
-    let ThreadPaneCommands { stream, compose, usage } = thread_panes(display, &thread.id);
+    let ThreadPaneCommands { stream, compose, usage } = thread_panes(display, &thread.id, return_dashboard);
     let label = axel_tui::util::ellipsize(&thread.title, 40);
     let width = window_columns(rex, &rex.env().block);
     let w = rex.new_window_stacked(&label, ("thread", &stream), (COMPOSE_LABEL, &compose), usage_beside(&usage, width).as_ref(), 0.8, None, &passthrough_env(), true)?;
@@ -905,11 +915,15 @@ pub(crate) fn label_renames_thread(label: &str, window_id: &str, title: &str) ->
 
 /// `axel thread compose`: the bottom pane.  Leaving it closes its window, so
 /// the stream above goes with it.
-pub fn run_compose(thread_id: &str) -> Result<()> {
+pub fn run_compose(thread_id: &str, return_dashboard: Option<&str>) -> Result<()> {
     let ctx = Ctx::open()?;
     // After a Rex restart this pane is the thread's composer again; it finds
     // its stream as the pane above, as it does without `$AXEL_STREAM_BLOCK`.
-    super::resume::come_back_as(&["thread", "compose", thread_id], std::env::current_dir().ok().as_deref());
+    let mut args = vec!["thread", "compose", thread_id];
+    if let Some(target) = return_dashboard {
+        args.extend(["--return-dashboard", target]);
+    }
+    super::resume::come_back_as(&args, std::env::current_dir().ok().as_deref());
     // Rex's palette reaches this thread through the composer's own connection.
     super::rex_link::spawn(thread_id.to_string());
     let cwd = std::env::current_dir().context(t!("reading the current directory"))?;
@@ -937,14 +951,13 @@ pub fn run_compose(thread_id: &str) -> Result<()> {
         }
     };
     let origin = std::env::var(ORIGIN_BLOCK_ENV).ok().filter(|o| !o.is_empty());
-    let leave = move |rex: &axel_rex::Rex, stream: Option<&str>| undock(rex, stream, usage.as_deref(), origin.as_deref());
     // Closing the pane (its × in Rex) hangs us up, about a second before we're
     // killed: leave right away, from a thread of our own.
     // Rex's address for this pane is taken now: once the pane is closing,
     // Rex no longer says which session its block belongs to.
     if let Some(env) = ctx.rex.as_ref().map(|r| r.env().clone()) {
-        let (leave, stream) = (leave.clone(), stream.clone());
-        on_hangup(move || leave(&axel_rex::Rex::new(env), stream.as_deref()));
+        let (stream, usage, origin) = (stream.clone(), usage.clone(), origin.clone());
+        on_hangup(move || undock(&axel_rex::Rex::new(env), stream.as_deref(), usage.as_deref(), origin.as_deref()));
     }
     // A question an agent asks you floats in front of the thread, centered.
     let ask = |item_id: &str| {
@@ -966,9 +979,37 @@ pub fn run_compose(thread_id: &str) -> Result<()> {
     // come back.
     super::resume::forget();
     if let Some(rex) = &ctx.rex {
-        leave(rex, stream.as_deref());
+        undock(rex, stream.as_deref(), usage.as_deref(), origin.as_deref());
+        if matches!(res, Ok(axel_tui::ComposeExit::Back))
+            && let Some(target) = return_dashboard
+            && let Err(err) = reopen_dashboard(rex, target, origin.as_deref())
+        {
+            eprintln!("axel: {err:#}");
+        }
     }
-    res
+    res.map(|_| ())
+}
+
+fn reopen_dashboard(rex: &axel_rex::Rex, target: &str, origin: Option<&str>) -> Result<()> {
+    if target.starts_with("block:") {
+        if let Some(window) = window_of_block(rex, target)? {
+            rex.focus_window(&window)?;
+            rex.api_call("session.focus_block", serde_json::json!({ "block_id": target }))?;
+        }
+        return Ok(());
+    }
+
+    let exe = std::env::current_exe().context(t!("locating the axel binary"))?;
+    let command = vec![exe.to_string_lossy().into_owned(), "ui".into(), "--screen".into(), "dashboard".into()];
+    let cwd = std::env::current_dir().ok();
+    let mut env = passthrough_env();
+    if let Some(origin) = origin {
+        env.push((ORIGIN_BLOCK_ENV.into(), origin.into()));
+    }
+    let mut args = axel_rex::payload::new_layer_with_focus("axel", DASHBOARD_BOUNDS, &command, cwd.as_deref(), &env, true)?;
+    args["window_id"] = serde_json::json!(target);
+    rex.api_call("session.new_layer", args)?;
+    Ok(())
 }
 
 /// The panes a composer (text or web) belongs with: the conversation above
@@ -1645,11 +1686,13 @@ fn name_own_window(rex: &axel_rex::Rex, name: &str, ours: &[&str]) {
 
 /// Once a thread runs in this window, the window takes its title (replacing
 /// the project name the launcher gave it).
-fn name_window_after_thread(ctx: &Ctx, rex: &axel_rex::Rex, thread_id: &str) {
+fn name_window_after_thread(ctx: &Ctx, rex: &axel_rex::Rex, thread_id: &str, additional_defaults: &[&str]) {
     let Ok(Some(t)) = ctx.store.get_thread(thread_id) else { return };
     let title = axel_tui::util::ellipsize(&t.title, 40);
     let project = std::env::current_dir().ok().as_deref().and_then(project_label);
-    name_own_window(rex, &title, project.as_deref().into_iter().collect::<Vec<_>>().as_slice());
+    let mut ours = additional_defaults.to_vec();
+    ours.extend(project.as_deref());
+    name_own_window(rex, &title, &ours);
 }
 
 /// A pane showing a thread view is labelled with the thread's title.

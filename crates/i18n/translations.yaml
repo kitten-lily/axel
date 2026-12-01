@@ -1896,3 +1896,11 @@
   zh-Hans: "话题控制需要 Rex"
 "that isn't something the controls offer":
   zh-Hans: "控制面板里没有这个操作"
+
+
+"Close thread view?":
+  zh-Hans: "关闭话题视图？"
+"Close dashboard?":
+  zh-Hans: "关闭仪表盘？"
+"{question}  y: close · Esc: cancel":
+  zh-Hans: "{question}  y：关闭 · Esc：取消"

@@ -297,7 +297,11 @@ fn the_thread_views_panes_come_back_as_they_are() {
     home.ok(&["agent", "new", "opal", "claude"]);
     home.command(&["thread", "new", "fix it", "--agent", "opal", "--scratch", "--runtime", "pane"]).stdin(Stdio::null()).output().unwrap();
     let thread = sessions(&home).pop().unwrap().thread_id;
-    for pane in [vec!["thread", "stream", thread.as_str()], vec!["ui", "--screen", "usage", "--thread", thread.as_str()]] {
+    for pane in [
+        vec!["thread", "stream", thread.as_str()],
+        vec!["ui", "--screen", "usage", "--thread", thread.as_str()],
+        vec!["thread", "compose", thread.as_str(), "--return-dashboard", "window:dashboard"],
+    ] {
         let out = in_terminal_until(home.command(&pane), TOKEN, "\x1b\\");
         let sent = reports(&out, TOKEN);
         assert!(sent.iter().any(|(argv, _)| ends_with(argv, &pane)), "{pane:?}: {sent:?}");

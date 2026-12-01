@@ -89,6 +89,7 @@ struct App<'a> {
     /// Settling the prompt pane on the rows it needs (see [`App::settle_prompt`]).
     prompt_fit: Option<PromptFit>,
     last_refresh: Instant,
+    confirm_close: bool,
 }
 
 impl<'a> App<'a> {
@@ -116,6 +117,7 @@ impl<'a> App<'a> {
             prompt_size: None,
             prompt_fit: None,
             last_refresh: Instant::now(),
+            confirm_close: false,
         };
         app.open(initial);
         app
@@ -263,11 +265,28 @@ impl<'a> App<'a> {
                 }
             }
         }
+        if self.confirm_close {
+            let question = if matches!(self.screen, Screen::Thread(_)) {
+                t!("Close thread view?")
+            } else {
+                t!("Close dashboard?")
+            };
+            crate::util::draw_close_confirmation(frame, question);
+        }
     }
 
     /// Returns `Some(outcome)` when the UI should exit.
     fn handle(&mut self, ev: Event) -> Option<Outcome> {
         crate::util::log_key(&ev);
+        if self.confirm_close {
+            if let Event::Key(key) = ev
+                && let Some(confirmed) = crate::util::close_confirmation_key(key)
+            {
+                self.confirm_close = false;
+                return confirmed.then_some(Outcome::Quit);
+            }
+            return None;
+        }
         match ev {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.handle_key(key),
             Event::FocusGained => {
@@ -289,7 +308,7 @@ impl<'a> App<'a> {
 
     /// A key, to the screen that has it.
     fn handle_key(&mut self, key: KeyEvent) -> Option<Outcome> {
-        match &self.screen {
+        let outcome = match &self.screen {
             Screen::Dashboard => {
                 let action = self.dashboard.handle_key(key, now_secs());
                 self.on_dashboard(action)
@@ -316,7 +335,14 @@ impl<'a> App<'a> {
             }
             // Nothing to pick: Esc or q closes it.
             Screen::Usage(_) => matches!(key.code, KeyCode::Esc | KeyCode::Char('q')).then_some(Outcome::Quit),
+        };
+        if matches!(outcome, Some(Outcome::Quit))
+            && matches!(self.screen, Screen::Dashboard | Screen::Thread(_) | Screen::Threads)
+        {
+            self.confirm_close = key.kind == KeyEventKind::Press;
+            return None;
         }
+        outcome
     }
 
     /// The wheel: scrolls the thread, moves the selection in lists.
@@ -631,6 +657,28 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, deps: &Deps, owner_pk: &s
 #[cfg(test)]
 mod prompt_fit_tests {
     use super::*;
+
+    #[test]
+    fn dashboard_close_requires_confirmation_and_ctrl_c_can_cancel() {
+        let store = axel_store::Store::open_memory().unwrap();
+        let keystore = axel_identity::Keystore::open_at(Default::default(), false).unwrap();
+        let deps = Deps {
+            store: &store, keystore: &keystore, cwd: Default::default(), harnesses: vec![],
+            send: &|_, _| unreachable!(), summon: &|_, _, _, _| unreachable!(),
+            runtime_label: &|_| unreachable!(), open_thread: None, focus_peer: None,
+            fit_prompt: None, manage_thread: None, open_controls: None, open_terminal: None,
+        };
+        let mut app = App::new(&deps, "owner", Screen::Dashboard);
+        let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let ctrl_c = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let yes = Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(app.handle(esc.clone()).is_none());
+        assert!(app.confirm_close);
+        assert!(app.handle(ctrl_c).is_none());
+        assert!(!app.confirm_close);
+        assert!(app.handle(esc).is_none());
+        assert!(matches!(app.handle(yes), Some(Outcome::Quit)));
+    }
 
     #[test]
     fn what_the_chrome_costs_carries_over_to_the_next_ask() {

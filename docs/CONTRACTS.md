@@ -500,6 +500,11 @@ pub struct Deps<'a> { pub store: &'a axel_store::Store, pub keystore: &'a axel_i
 // model rows (AgentRow, DashAgentRow, ThreadRow, StatusRow, NewAgentSpec) carry axel_store's Harness / RuntimeMode / AgentColor / StatusState, never their strings;
 // theme::agent_color(Option<AgentColor>), theme::state_color(StatusState) and model::state_glyph(StatusState) match on the enums.
 pub fn run(deps: Deps, initial: Screen) -> anyhow::Result<Outcome>;   // owns the terminal (raw mode + alt screen), restores on exit/panic
+/// Back is Esc after editor/modal handling. Quit is q or Ctrl+C on an empty composer.
+/// ThreadClosed is a watcher exit after settle, archive or deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposeExit { Back, Quit, ThreadClosed }
+pub fn run_compose(deps: Deps, thread_id: &str, fit: &dyn Fn(u16, u16), on_question: &dyn Fn(&str), toggle_log: &dyn Fn(&str)) -> anyhow::Result<ComposeExit>;
 pub enum StreamInput { Text(String), Controls /* ^D */, Terminal /* ^T */ }
 pub type AskFn<'a> = dyn Fn(&axel_rex::prompt::Pick, &dyn Fn() -> bool /* stop waiting */) -> anyhow::Result<axel_rex::prompt::Answer> + 'a;
 pub enum RexQuestion { Answered, Left, Unreachable(String) }

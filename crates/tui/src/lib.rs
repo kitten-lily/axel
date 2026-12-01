@@ -32,7 +32,7 @@ pub mod tools;
 pub mod util;
 pub mod view;
 
-pub use compose::{run_answer, run_compose};
+pub use compose::{ComposeExit, run_answer, run_compose};
 pub use rex_question::{AskFn, RexQuestion, run_rex_question};
 
 /// How tall the launcher's prompt pane should be.

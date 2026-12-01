@@ -595,3 +595,30 @@ mod tests {
         assert_eq!(super::hyperlink("axel://x", "5 tool calls"), "\x1b]8;;axel://x\x1b\\5 tool calls\x1b]8;;\x1b\\");
     }
 }
+
+
+/// Read an explicit decision while the close confirmation is active.
+pub(crate) fn close_confirmation_key(key: crossterm::event::KeyEvent) -> Option<bool> {
+    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+    if key.kind != KeyEventKind::Press {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char('y') if key.modifiers.is_empty() => Some(true),
+        KeyCode::Esc | KeyCode::Char('n') => Some(false),
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Some(false),
+        _ => None,
+    }
+}
+
+pub(crate) fn draw_close_confirmation(frame: &mut ratatui::Frame, question: &str) {
+    use ratatui::{layout::Rect, widgets::{Clear, Paragraph}};
+    let area = frame.area();
+    if area.height == 0 {
+        return;
+    }
+    let row = Rect { y: area.bottom() - 1, height: 1, ..area };
+    frame.render_widget(Clear, row);
+    let prompt = axel_i18n::t!("{question}  y: close · Esc: cancel", question = question);
+    frame.render_widget(Paragraph::new(prompt), row);
+}
