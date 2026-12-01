@@ -2299,3 +2299,6 @@
   zh-Hans: "· 第 {turn} 轮结束后仍在后台工作"
 "· background work after turn {turn} finished":
   zh-Hans: "· 第 {turn} 轮之后的后台工作已完成"
+
+"a newer axel upgraded the database (schema {found}, this host knows {known}): restart this session":
+  zh-Hans: "更新版本的 axel 已升级数据库（架构 {found}，此主机只支持 {known}）：请重启此会话"
