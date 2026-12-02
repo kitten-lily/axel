@@ -184,9 +184,10 @@ impl Store {
     pub fn touch_agent(&self, pk: &str) -> Result<(), Error>; pub fn set_agent_profile(&self, pk: &str, skills: Option<&[String]>, prompt: Option<&str>, color: Option<AgentColor>) -> Result<(), Error>;   // each Some replaces; "" clears the prompt
     pub fn set_agent_effort(&self, pk: &str, effort: Option<Effort>) -> Result<(), Error>;   // None: the harness's own default; sessions started afterwards see it
     pub fn known_identity_name(&self, pubkey: &str) -> Result<Option<String>, Error>;   // agent name, or participant display if known
-    pub fn set_plan_limit(&self, harness: &Harness, window: LimitWindow, used_pct: f64, resets_at: Option<i64>) -> Result<(), Error>;   // replaces that window's row; used_pct clamped to 0–100
-    pub fn clear_plan_limit(&self, harness: &Harness, window: LimitWindow) -> Result<(), Error>;   // the plan no longer has that window (Antigravity's `disabled`)
-    pub fn plan_limits(&self) -> Result<Vec<PlanLimit>, Error>;   // by harness, then 5h, wk, mo
+    pub fn set_plan_limit(&self, harness: &Harness, account: &str, window: LimitWindow, used_pct: f64, resets_at: Option<i64>) -> Result<(), Error>;   // replaces that window's row; used_pct clamped to 0–100; account "": the harness's one account
+    pub fn clear_plan_limit(&self, harness: &Harness, account: &str, window: LimitWindow) -> Result<(), Error>;   // the plan no longer has that window (Antigravity's `disabled`)
+    pub fn set_plan_account(&self, harness: &Harness, agent: &str, account: &str) -> Result<(), Error>;   // the agent reports for that account now; an account left with no agent has its windows forgotten
+    pub fn plan_limits(&self) -> Result<Vec<PlanLimit>, Error>;   // by harness, then account, then 5h, wk, mo
 }
 
 pub struct Appended { pub inserted: bool, pub projected: bool, pub rejected_reason: Option<String> }
@@ -225,7 +226,7 @@ pub struct Usage { pub session_id: String, pub input_tokens: i64, pub output_tok
 #[derive(Default)] pub struct UsageDelta { .. as before .. }
 pub struct UsageSample { pub session_id: String, pub at: i64, pub input_tokens: i64, pub output_tokens: i64 }
 pub enum LimitWindow { FiveHour, Week, Month }   // "five_hour", "week", "month"; short(): 5h, wk, mo
-pub struct PlanLimit { pub harness: Harness, pub window: LimitWindow, pub used_pct: f64 /* 0–100 */, pub resets_at: Option<i64>, pub updated_at: i64 }   // local-only: the account signed in here
+pub struct PlanLimit { pub harness: Harness, pub account: String /* "": the one account */, pub agents: Vec<String> /* pubkeys reporting for it, sorted */, pub window: LimitWindow, pub used_pct: f64 /* 0–100 */, pub resets_at: Option<i64>, pub updated_at: i64 }   // local-only: an account signed in here
 pub struct ThreadSummary { pub thread: Thread, pub projects: Vec<ThreadProject>, pub participants: Vec<Participant>, pub sessions_total: i64, pub sessions_live: Vec<Session> /* non-ended */, pub agents: Vec<String>, pub environments: Vec<String /*labels*/>, pub usage: Usage, pub live: Option<Status> /* most urgent: blocked > error > working > done > idle */ }
 #[derive(Default)] pub struct ThreadFilter { pub states: Option<Vec<ThreadState>>, pub agent_pubkey: Option<String>, pub participant: Option<String>, pub repo_key: Option<String>, pub limit: Option<usize> }
 #[derive(Default)] pub struct SessionFilter { pub thread_id: Option<String>, pub agent_pubkey: Option<String>, pub environment_id: Option<String>, pub states: Option<Vec<SessionState>>, pub limit: Option<usize> }
@@ -249,12 +250,19 @@ what the job carries (`None` clears it), even when the host already knows the ag
 predates the field ignores it, and a job without it, or with anything there that is not a level
 the host knows, reads as no effort).
 
-Plan limits (`plan_limits`, local-only, keyed `(harness, window)`) hold each plan window as a
-harness last reported it. Claude and Codex rows are keyed by their builtin harness. Harnesses with
+Plan limits (`plan_limits`, local-only, keyed `(harness, account, window)`, schema v17) hold each
+plan window as a harness last reported it. Claude and Codex rows are keyed by their builtin
+harness. Agents of one harness may sign in to different subscriptions, so each row also names the
+account (`HostConfig::plan_account`): for Claude, `accountUuid/organizationUuid` from the
+agent's Claude state file (its `--claude-config-dir`, else `~/.claude.json`), else that config
+directory, else `""`; `""` for every other harness. `plan_accounts` (local-only, keyed
+`(harness, agent)`) records the account each agent last reported for; an account no agent reports
+for any more is forgotten. With more than one account for a harness, the dashboard names each by
+its agents (`claude · adora`); with one, by the harness alone. Harnesses with
 a plan-limits command (`Harness::plan_limits_command`, currently Antigravity) report independent
 quota buckets, so each bucket is a plan of its own, keyed `Harness::Custom("<prefix> <bucket>")`:
 `agy gemini` for "Gemini Models", `agy claude/gpt` for "Claude and GPT models" (lower case, without
-"models", "and" as `/`). The key is also the label the dashboard shows; no schema change. A window
+"models", "and" as `/`). The key is also the label the dashboard shows; buckets use account `""`. A window
 reported as `disabled` is cleared.
 
 Authorization in `append`: kind 100 → always (signer becomes owner). Other thread kinds → signer is a participant of `t`, or an agent whose `agents.auth_tag` owner is a participant, or (kinds 20/21/110–112) signer is one of this replica's own agents. Non-thread kinds (notes etc. without `t`) → always. Rejected envelopes are kept with `rejected_reason` and re-tried by `rebuild_projections`.
@@ -560,7 +568,7 @@ its start.
 // Adapter resolution (overridable by env AXEL_ACP_<HARNESS>=<command line>)
 pub fn adapter_command(harness: &axel_store::Harness) -> Vec<String>;  // claude → [axel, "claude-acp"], codex → [axel, "codex-acp"], custom "goose" → ["goose","acp"], Custom(cmd) → split(cmd)
 
-pub struct HostConfig { pub session_id: String, pub thread_id: String, pub agent_pubkey: String, pub cwd: PathBuf, pub harness: Harness, pub runtime_mode: RuntimeMode, pub disallowed_tools: Vec<String>, pub log_path: PathBuf, pub socket_path: PathBuf, pub env: Vec<(String,String)>, pub initial_prompt: Option<String>, pub resume_native_id: Option<String>, pub effort: Option<axel_store::Effort> }
+pub struct HostConfig { pub session_id: String, pub thread_id: String, pub agent_pubkey: String, pub cwd: PathBuf, pub harness: Harness, pub runtime_mode: RuntimeMode, pub disallowed_tools: Vec<String>, pub log_path: PathBuf, pub socket_path: PathBuf, pub env: Vec<(String,String)>, pub initial_prompt: Option<String>, pub resume_native_id: Option<String>, pub effort: Option<axel_store::Effort>, pub plan_account: String /* plan limits' account, see Plan limits */ }
 pub async fn run_host(cfg: HostConfig, store: axel_store::Store, signer: axel_identity::Keypair, out: impl std::io::Write + Send) -> anyhow::Result<()>;
 //   - spawns adapter, initialize (clientCapabilities fs read/write = true, terminal = false), session/new {cwd, mcpServers: []} (or session/load when resume_native_id and agent supports loadSession)
 //   - stores native session id via store.update_session(harness_session_id)

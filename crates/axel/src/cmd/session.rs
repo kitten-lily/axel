@@ -251,9 +251,12 @@ fn host(session_id: &str) -> Result<()> {
         .unwrap_or_default();
     let disallowed: Vec<String> = Vec::new();
 
-    if let Some(profile) = ClaudeProfile::load(&agent.pubkey)? {
+    let profile = ClaudeProfile::load(&agent.pubkey)?;
+    if let Some(profile) = &profile {
         profile.configure_host()?;
     }
+    // Agents signed in to different Claude subscriptions keep separate limits.
+    let plan_account = if agent.harness == axel_store::Harness::Claude { ClaudeProfile::plan_account(profile.as_ref()) } else { String::new() };
     let env = harness_env(&thread.id, &session.id, &agent);
 
     let roster = super::team::roster(&ctx.store, &agent.profile_id)?;
@@ -284,6 +287,7 @@ fn host(session_id: &str) -> Result<()> {
         // The agent's reasoning effort; the host applies it per harness and
         // warns where it cannot.
         effort: agent.effort,
+        plan_account,
     };
     std::fs::create_dir_all(cfg.socket_path.parent().expect("socket_path joins onto the run directory"))?;
     std::fs::create_dir_all(cfg.log_path.parent().expect("log_path joins onto the logs directory"))?;

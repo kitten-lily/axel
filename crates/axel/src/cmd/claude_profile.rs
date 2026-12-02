@@ -57,6 +57,24 @@ impl ClaudeProfile {
         }
     }
 
+    /// Every config directory an agent here has selected.
+    pub fn directories() -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(crate::paths::home().join("claude-profiles")) else {
+            return Vec::new();
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|e| serde_json::from_slice::<Self>(&std::fs::read(e.path()).ok()?).ok())
+            .filter_map(|p| match p {
+                Self::Directory(dir) => Some(dir),
+                Self::Default => None,
+            })
+            .collect();
+        dirs.sort();
+        dirs.dedup();
+        dirs
+    }
+
     pub fn save(&self, agent: &str) -> Result<()> {
         let path = Self::path(agent)?;
         let dir = path.parent().context(t!("missing Claude profile directory"))?;
@@ -109,6 +127,23 @@ impl ClaudeProfile {
         Ok(())
     }
 
+    /// Which Claude account `profile` (`None`: Claude's own default) signs in
+    /// to, as the key its plan limits are kept under: the account and
+    /// organization from its state file, so two config directories signed in
+    /// to one account share their limits. Without a login there (an API key),
+    /// the config directory, or `""` for the default.
+    pub fn plan_account(profile: Option<&Self>) -> String {
+        let state = match profile {
+            Some(p) => p.state_path(),
+            None => super::launch::default_claude_state_path(),
+        };
+        let login = state.ok().and_then(|path| std::fs::read(path).ok()).and_then(|bytes| account_of(&bytes));
+        login.unwrap_or_else(|| match profile {
+            Some(Self::Directory(path)) => path.to_string_lossy().into_owned(),
+            _ => String::new(),
+        })
+    }
+
     pub fn overrides(&self, key: &str) -> bool {
         key == CONFIG_DIR || AUTH_OVERRIDES.contains(&key)
     }
@@ -134,10 +169,30 @@ impl ClaudeProfile {
     }
 }
 
+/// `oauthAccount`'s account and organization in Claude Code's state file.
+fn account_of(state: &[u8]) -> Option<String> {
+    let root: serde_json::Value = serde_json::from_slice(state).ok()?;
+    let login = root.get("oauthAccount")?;
+    let account = login.get("accountUuid")?.as_str().filter(|s| !s.is_empty())?;
+    let org = login.get("organizationUuid").and_then(|o| o.as_str()).unwrap_or("");
+    Some(format!("{account}/{org}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn a_profiles_plan_account_is_its_login_else_its_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = ClaudeProfile::Directory(root.path().to_path_buf());
+        assert_eq!(ClaudeProfile::plan_account(Some(&profile)), root.path().to_str().unwrap(), "no state file: the directory");
+        std::fs::write(root.path().join(".claude.json"), r#"{"oauthAccount":{"accountUuid":"a1","organizationUuid":"o1"}}"#).unwrap();
+        assert_eq!(ClaudeProfile::plan_account(Some(&profile)), "a1/o1");
+        std::fs::write(root.path().join(".claude.json"), r#"{"primaryApiKey":"x"}"#).unwrap();
+        assert_eq!(ClaudeProfile::plan_account(Some(&profile)), root.path().to_str().unwrap(), "an API key: the directory");
+    }
 
     #[test]
     fn a_profile_selects_its_directory_and_ignores_inherited_auth_overrides() {

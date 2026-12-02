@@ -664,18 +664,27 @@ impl Store {
         Ok(out)
     }
 
-    /// Every plan window a harness reported, by harness then window.
+    /// Every plan window a harness reported, by harness, then account, then
+    /// window, each with the agents that report for its account.
     pub fn plan_limits(&self) -> Result<Vec<PlanLimit>, Error> {
-        let mut st = self.conn.prepare("SELECT harness, window, used_pct, resets_at, updated_at FROM plan_limits ORDER BY harness, window")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+        let mut st = self.conn.prepare(
+            "SELECT l.harness, l.account, l.window, l.used_pct, l.resets_at, l.updated_at,
+                    (SELECT group_concat(a.agent_pubkey, ' ') FROM plan_accounts a WHERE a.harness = l.harness AND a.account = l.account)
+             FROM plan_limits l",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get::<_, Option<String>>(6)?))
+        })?;
         let mut out = Vec::new();
         for row in rows {
-            let (harness, window, used_pct, resets_at, updated_at) = row?;
+            let (harness, account, window, used_pct, resets_at, updated_at, agents) = row?;
             // A window this build doesn't know is skipped, not an error.
             let Ok(window) = window.parse::<LimitWindow>() else { continue };
-            out.push(PlanLimit { harness: Harness::parse(&harness), window, used_pct, resets_at, updated_at });
+            let mut agents: Vec<String> = agents.unwrap_or_default().split_whitespace().map(String::from).collect();
+            agents.sort();
+            out.push(PlanLimit { harness: Harness::parse(&harness), account, agents, window, used_pct, resets_at, updated_at });
         }
-        out.sort_by_key(|l| (l.harness.to_string(), LimitWindow::ALL.iter().position(|w| *w == l.window)));
+        out.sort_by_key(|l| (l.harness.to_string(), l.account.clone(), LimitWindow::ALL.iter().position(|w| *w == l.window)));
         Ok(out)
     }
 

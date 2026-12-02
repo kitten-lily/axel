@@ -76,6 +76,10 @@ pub struct HostConfig {
     /// The agent's reasoning effort, applied once the session exists (or, for
     /// Axel's own adapters, as it is created). `None` sends nothing.
     pub effort: Option<axel_store::Effort>,
+    /// Which of the harness's accounts this session's plan limits belong to
+    /// (`""`: the harness's one account). Two agents of one harness signed in
+    /// to different subscriptions report separate limits.
+    pub plan_account: String,
 }
 
 /// A stdio MCP server for `session/new` / `session/load`.
@@ -1677,10 +1681,16 @@ impl<W: Write> Host<W> {
                 }
             }
             "_axel/limits" => {
-                for l in crate::usage::limits_from_params(params) {
-                    if let Err(e) = self.store.set_plan_limit(&self.cfg.harness, l.window, l.used_pct, l.resets_at) {
-                        self.store_failed(&e);
-                    }
+                let limits = crate::usage::limits_from_params(params);
+                if limits.is_empty() {
+                    return;
+                }
+                let (harness, account) = (&self.cfg.harness, self.cfg.plan_account.as_str());
+                let stored = self.store.set_plan_account(harness, &self.cfg.agent_pubkey, account).and_then(|()| {
+                    limits.iter().try_for_each(|l| self.store.set_plan_limit(harness, account, l.window, l.used_pct, l.resets_at))
+                });
+                if let Err(e) = stored {
+                    self.store_failed(&e);
                 }
             }
             "_axel/unsteered" => {
@@ -1730,8 +1740,9 @@ impl<W: Write> Host<W> {
         };
         for w in windows {
             let stored = match w.used_pct {
-                Some(used) => self.store.set_plan_limit(&w.plan, w.window, used, w.resets_at),
-                None => self.store.clear_plan_limit(&w.plan, w.window),
+                // Each bucket is a plan of its own, with the one account.
+                Some(used) => self.store.set_plan_limit(&w.plan, "", w.window, used, w.resets_at),
+                None => self.store.clear_plan_limit(&w.plan, "", w.window),
             };
             if let Err(e) = stored {
                 self.store_failed(&e);
