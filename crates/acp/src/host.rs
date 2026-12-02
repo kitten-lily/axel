@@ -1394,6 +1394,16 @@ impl<W: Write> Host<W> {
         if text.trim().is_empty() && attachments.is_empty() {
             return (error_reply("empty prompt"), Action::None);
         }
+        // A newer axel migrated the database after this host opened it: its
+        // writes now fail (and a permission it can't record strands). Say so
+        // instead of starting a turn that half works.
+        if let Ok(found) = self.store.schema_version()
+            && found > axel_store::SCHEMA_VERSION
+        {
+            let message = t!("a newer axel upgraded the database (schema {found}, this host knows {known}): restart this session", found = found, known = axel_store::SCHEMA_VERSION).to_string();
+            self.line(RED, "✖", &message);
+            return (error_reply(message), Action::None);
+        }
         let command = self.command_body(&text, from.as_ref());
         if self.command_rejects_files(command, &attachments) {
             return (error_reply(t!("this command cannot take attachments")), Action::None);
@@ -2482,31 +2492,36 @@ impl<W: Write> Host<W> {
             Some(call.permission_ref()),
             json!({ "title": call.title, "kind": call.kind.as_str(), "raw_input": truncate_json(&call.raw_input, RAW_LIMIT_BYTES), "options": opts, "multi_select": multiple.map(|(min,max)|json!({"min":min,"max":max})) }),
         )?;
+        // The pending item is on the thread: park the reply with it now, so
+        // the owner's answer always reaches the agent. A failure below must
+        // not drop it (that answers `cancelled` and strands the item).
+        let (label, title, summary) = (call.label(), call.title.clone(), input_summary(&call.raw_input));
+        self.pending.insert(item.id, PendingPermission { reply, title: call.title, options, multiple });
+        self.line(MAGENTA, "?", &t!("permission: {tool}", tool = label));
         let who = std::env::var("AXEL_AGENT_NAME").unwrap_or_else(|_| "agent".into());
-        let title = &call.title;
-        self.notify(&if question { t!("{who} asks: {title}", who = who, title = title) } else { t!("{who} needs permission: {title}", who = who, title = title) });
-        self.set_state(SessionState::Blocked)?;
+        self.notify(&if question { t!("{who} asks: {title}", who = who, title = &title) } else { t!("{who} needs permission: {title}", who = who, title = &title) });
+        if let Err(e) = self.set_state(SessionState::Blocked) {
+            self.store_failed(&e);
+        }
         let (osc_kind, blocked_kind) = if question {
             (axel_rex::osc::Kind::Question, BlockedKind::Question)
         } else {
             (axel_rex::osc::Kind::Permission, BlockedKind::Permission)
         };
-        self.program_status(axel_rex::osc::State::Blocked, Some(osc_kind), title);
-        let summary = input_summary(&call.raw_input);
-        self.store.record_status(
+        self.program_status(axel_rex::osc::State::Blocked, Some(osc_kind), &title);
+        if let Err(e) = self.store.record_status(
             &self.signer,
             &self.cfg.session_id,
             &StatusReport {
                 state: StatusState::Blocked,
                 kind: Some(blocked_kind),
-                title: Some(title.clone()),
+                title: Some(title),
                 msg: (!summary.is_empty()).then_some(summary),
                 progress: None,
             },
-        )?;
-        let label = call.label();
-        self.pending.insert(item.id, PendingPermission { reply, title: call.title, options, multiple });
-        self.line(MAGENTA, "?", &t!("permission: {tool}", tool = label));
+        ) {
+            self.store_failed(&e);
+        }
         Ok(())
     }
 
@@ -2528,13 +2543,18 @@ impl<W: Write> Host<W> {
             (false, true) => ItemStatus::Allowed,
             (false, false) => ItemStatus::Denied,
         };
-        self.store
-            .update_item(item_id, Some(status), Some(json!({ "answer": option_id })))?;
+        // The agent has its answer: what follows is bookkeeping, and a store
+        // failure in it must not tell the owner the answer didn't go through.
+        if let Err(e) = self.store.update_item(item_id, Some(status), Some(json!({ "answer": option_id }))) {
+            self.store_failed(&e);
+        }
         if self.pending.is_empty() {
-            self.set_state(SessionState::Running)?;
+            if let Err(e) = self.set_state(SessionState::Running) {
+                self.store_failed(&e);
+            }
             let prompt = head(&self.turn_user_text, 200);
             self.program_status(axel_rex::osc::State::Working, None, &prompt);
-            self.store.record_status(
+            if let Err(e) = self.store.record_status(
                 &self.signer,
                 &self.cfg.session_id,
                 &StatusReport {
@@ -2542,7 +2562,9 @@ impl<W: Write> Host<W> {
                     title: Some(format!("turn {}", self.turn)),
                     ..Default::default()
                 },
-            )?;
+            ) {
+                self.store_failed(&e);
+            }
         }
         if allowed {
             self.line(GREEN, "✓", &t!("allowed: {tool}", tool = p.title));

@@ -1912,3 +1912,5 @@
   zh-Hans: "斜杠命令会在当前轮次结束后运行"
 "this command cannot take attachments":
   zh-Hans: "此命令不能带附件"
+"a newer axel upgraded the database (schema {found}, this host knows {known}): restart this session":
+  zh-Hans: "更新版本的 axel 已升级数据库（架构 {found}，此主机只支持 {known}）：请重启此会话"
