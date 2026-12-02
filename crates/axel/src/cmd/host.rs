@@ -623,7 +623,7 @@ fn place_binary(target: &str) -> Result<String> {
 
 /// Copy this binary to `~/.local/bin/axel` on `target`.
 fn copy_binary(target: &str) -> Result<()> {
-    let exe = std::fs::read(std::env::current_exe()?)?;
+    let exe = std::fs::read(axel_acp::self_exe()?)?;
     ssh(
         target,
         "mkdir -p .local/bin && cat > .local/bin/axel.new && chmod +x .local/bin/axel.new && mv .local/bin/axel.new .local/bin/axel",
@@ -1096,7 +1096,7 @@ impl Drop for FollowLock {
 
 /// Start a background follower for `host` (no-op when one runs).
 pub fn ensure_follower(host: &Environment) {
-    let Ok(exe) = std::env::current_exe() else { return };
+    let Ok(exe) = axel_acp::self_exe() else { return };
     let log = paths::home().join("logs").join(format!("sync-{}.log", host.label));
     // Without a log file the follower still runs, its output dropped.
     let _ = std::fs::create_dir_all(log.parent().expect("joined onto the logs directory above"));

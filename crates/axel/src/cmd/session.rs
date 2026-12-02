@@ -277,7 +277,7 @@ fn host(session_id: &str) -> Result<()> {
         initial_prompt,
         initial_attachments,
         initial_from: prompt_sender(&ctx),
-        reply_with: std::env::current_exe().ok(),
+        reply_with: axel_acp::self_exe().ok(),
         resume_native_id: session.harness_session_id.clone(),
         session_meta: meta,
         // The workspace profile's model wins over the agent's, as for pane sessions.

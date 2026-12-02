@@ -472,7 +472,7 @@ fn push_session_env(
         spec.env.push(("AXEL_DISALLOWED_TOOLS".into(), profile.disallowed_tools.join(",")));
     }
     // Without our own path, hooks fall back to `axel` on PATH.
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = axel_acp::self_exe() {
         spec.env.push(("AXEL_BIN".into(), exe.to_string_lossy().into_owned()));
     }
     // Rex panes we create run with `shell: none`: no login PATH. Resolve the
@@ -510,7 +510,7 @@ fn start_managed(
         &session.id,
         &SessionUpdate { state: Some(SessionState::Starting), harness_session_id: resume, ..Default::default() },
     )?;
-    let axel = std::env::current_exe().context(t!("locating the axel binary"))?.to_string_lossy().into_owned();
+    let axel = axel_acp::self_exe().context(t!("locating the axel binary"))?.to_string_lossy().into_owned();
     let mut host_spec = cfg_launch::LaunchSpec { program: axel, args: vec!["session".into(), "host".into(), session.id.clone()], env: vec![] };
     for (k, v) in spec.env.iter().filter(|(k, _)| host_keeps_env(k)) {
         host_spec.env.push((k.clone(), v.clone()));
@@ -983,7 +983,7 @@ pub const MCP_SERVER: &str = "axel";
 pub const MCP_ALLOW: &str = "mcp__axel";
 
 fn axel_exe() -> String {
-    std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "axel".into())
+    axel_acp::self_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "axel".into())
 }
 
 /// `axel mcp` for a managed session (ACP `mcpServers`), with the identity and
