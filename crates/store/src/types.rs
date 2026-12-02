@@ -1128,10 +1128,14 @@ impl LimitWindow {
 }
 
 /// How much of a plan window a harness's account has used, as it last said.
-/// Local-only: it describes the account signed in on this machine.
+/// Local-only: it describes an account signed in on this machine.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PlanLimit {
     pub harness: Harness,
+    /// Which of the harness's accounts: `""` when there is just the one.
+    pub account: String,
+    /// The agents that last reported for this account (public keys, sorted).
+    pub agents: Vec<String>,
     pub window: LimitWindow,
     /// 0–100.
     pub used_pct: f64,

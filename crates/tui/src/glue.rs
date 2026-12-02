@@ -866,17 +866,37 @@ pub fn load_usage(store: &Store, now: i64, thread: Option<&str>) -> Result<crate
         let title = store.get_thread(&w.key).map_err(se)?.map(|t| t.title).unwrap_or_else(|| w.key.chars().take(8).collect());
         data.threads.push(ThreadSpend { title, last_day: w.last_day, total: w.total });
     }
-    for l in store.plan_limits().map_err(se)? {
+    let limits = store.plan_limits().map_err(se)?;
+    // A harness with accounts on more than one subscription names each by
+    // the agents that use it ("claude · adora"); with one, by the harness.
+    let mut accounts: HashMap<String, std::collections::BTreeSet<&str>> = HashMap::new();
+    for l in &limits {
+        accounts.entry(l.harness.to_string()).or_default().insert(&l.account);
+    }
+    let mut plan = None;
+    for l in &limits {
         let harness = l.harness.to_string();
         let row = crate::model::LimitRow {
             window: l.window,
             used_pct: if l.resets_at.is_some_and(|r| r <= now) { None } else { Some(l.used_pct) },
             resets_in: l.resets_at.map(|r| r - now).filter(|s| *s > 0),
         };
-        match data.limits.last_mut() {
-            Some(p) if p.harness == harness => p.windows.push(row),
-            _ => data.limits.push(crate::model::PlanRow { harness, windows: vec![row] }),
+        let key = (harness.clone(), l.account.clone());
+        if plan.as_ref() == Some(&key) {
+            data.limits.last_mut().expect("a plan row for the key just seen").windows.push(row);
+            continue;
         }
+        let mut names = Vec::new();
+        if accounts[&harness].len() > 1 {
+            for pk in &l.agents {
+                let archived = if agents.contains_key(pk) { None } else { store.agent_by_pubkey(pk).map_err(se)? };
+                names.extend(agents.get(pk).or(archived.as_ref()).map(|a| a.name.clone()));
+            }
+            names.sort();
+        }
+        let label = if names.is_empty() { harness } else { format!("{harness} · {}", names.join(", ")) };
+        data.limits.push(crate::model::PlanRow { harness: label, windows: vec![row] });
+        plan = Some(key);
     }
     Ok(data)
 }
@@ -936,16 +956,43 @@ mod tests {
         use axel_store::{Harness, LimitWindow};
         let store = Store::open_memory().unwrap();
         let now = chrono::Utc::now().timestamp();
-        store.set_plan_limit(&Harness::Claude, LimitWindow::Week, 9.0, Some(now + 3_600)).unwrap();
-        store.set_plan_limit(&Harness::Custom("agy gemini".into()), LimitWindow::Week, 100.0, Some(now + 86_400)).unwrap();
-        store.set_plan_limit(&Harness::Custom("agy claude/gpt".into()), LimitWindow::FiveHour, 1.0, Some(now + 7_200)).unwrap();
-        store.set_plan_limit(&Harness::Custom("agy claude/gpt".into()), LimitWindow::Week, 1.0, Some(now + 600_000)).unwrap();
+        store.set_plan_limit(&Harness::Claude, "", LimitWindow::Week, 9.0, Some(now + 3_600)).unwrap();
+        store.set_plan_limit(&Harness::Custom("agy gemini".into()), "", LimitWindow::Week, 100.0, Some(now + 86_400)).unwrap();
+        store.set_plan_limit(&Harness::Custom("agy claude/gpt".into()), "", LimitWindow::FiveHour, 1.0, Some(now + 7_200)).unwrap();
+        store.set_plan_limit(&Harness::Custom("agy claude/gpt".into()), "", LimitWindow::Week, 1.0, Some(now + 600_000)).unwrap();
         let limits = load_usage(&store, now, None).unwrap().limits;
         let got: Vec<String> = limits
             .iter()
             .map(|p| format!("{} {}", p.harness, p.windows.iter().map(|w| format!("{}={:?}", w.window.short(), w.used_pct)).collect::<Vec<_>>().join(" ")))
             .collect();
         assert_eq!(got, ["agy claude/gpt 5h=Some(1.0) wk=Some(1.0)", "agy gemini wk=Some(100.0)", "claude wk=Some(9.0)"]);
+    }
+
+    #[test]
+    fn two_claude_subscriptions_are_plans_named_by_their_agents() {
+        use axel_store::{Harness, LimitWindow};
+        let store = Store::open_memory().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let mut keys = Vec::new();
+        for name in ["catra", "adora", "glimmer"] {
+            let pk = axel_identity::Keypair::generate().public().to_string();
+            store.insert_agent(&NewAgent {pubkey:pk.clone(),name:name.into(),harness:Harness::Claude,model:None,effort:None,skills:vec![],prompt:None,color:None,runtime_mode:Default::default(),auth_tag:None,profile_id:None,device:None}).unwrap();
+            keys.push(pk);
+        }
+        let labels = |store: &Store| -> Vec<String> {
+            load_usage(store, now, None).unwrap().limits.iter()
+                .map(|p| format!("{} {}", p.harness, p.windows.iter().map(|w| format!("{}={:?}", w.window.short(), w.used_pct)).collect::<Vec<_>>().join(" ")))
+                .collect()
+        };
+        store.set_plan_account(&Harness::Claude, &keys[0], "pro").unwrap();
+        store.set_plan_limit(&Harness::Claude, "pro", LimitWindow::FiveHour, 33.0, Some(now + 3_600)).unwrap();
+        store.set_plan_limit(&Harness::Claude, "pro", LimitWindow::Week, 39.0, Some(now + 86_400)).unwrap();
+        assert_eq!(labels(&store), ["claude 5h=Some(33.0) wk=Some(39.0)"], "one subscription: just the harness");
+
+        store.set_plan_account(&Harness::Claude, &keys[1], "team").unwrap();
+        store.set_plan_account(&Harness::Claude, &keys[2], "team").unwrap();
+        store.set_plan_limit(&Harness::Claude, "team", LimitWindow::FiveHour, 4.0, Some(now + 3_600)).unwrap();
+        assert_eq!(labels(&store), ["claude · catra 5h=Some(33.0) wk=Some(39.0)", "claude · adora, glimmer 5h=Some(4.0)"]);
     }
 
     #[test]

@@ -1009,7 +1009,8 @@ thread view (TUI, any pane) ──unix socket──▶ axel session host <id> �
   binary while its agents keep running. Ctrl+T opens a focused
   floating shell in the thread’s project directory, using its worktree when present.
   A thread without a local project uses the composer’s directory.
-- **Usage reconciliation**: the usage pane reads native Claude transcripts and
+- **Usage reconciliation**: the usage pane reads native Claude transcripts (in
+  Claude's own config directory and every agent's `--claude-config-dir`) and
   Codex rollouts on a worker every 30 seconds. Deduplicated native calls replace
   reported token and cost estimates in local read views; signed events stay intact.
   Calls retain their timestamps and belong to the Axel session active when they

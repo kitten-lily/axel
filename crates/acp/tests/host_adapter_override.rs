@@ -81,6 +81,7 @@ fn host(harness: Harness, effort: Effort, agent_env: &[(&str, &str)]) -> Hosted 
         resume_native_id: None,
         initial_from: None,
         reply_with: None,
+        plan_account: String::new(),
         effort: Some(effort),
         mcp_servers: Vec::new(),
         session_meta: None,

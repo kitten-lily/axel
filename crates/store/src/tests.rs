@@ -2794,10 +2794,10 @@ fn a_sessions_context_fill_is_a_snapshot() {
 #[test]
 fn a_plans_windows_are_kept_per_harness_and_replaced() {
     let s = store();
-    s.set_plan_limit(&Harness::Codex, LimitWindow::Week, 40.0, Some(2_000)).unwrap();
-    s.set_plan_limit(&Harness::Claude, LimitWindow::Week, 9.0, Some(3_000)).unwrap();
-    s.set_plan_limit(&Harness::Claude, LimitWindow::FiveHour, 13.0, Some(1_000)).unwrap();
-    s.set_plan_limit(&Harness::Claude, LimitWindow::FiveHour, 140.0, None).unwrap();
+    s.set_plan_limit(&Harness::Codex, "", LimitWindow::Week, 40.0, Some(2_000)).unwrap();
+    s.set_plan_limit(&Harness::Claude, "", LimitWindow::Week, 9.0, Some(3_000)).unwrap();
+    s.set_plan_limit(&Harness::Claude, "", LimitWindow::FiveHour, 13.0, Some(1_000)).unwrap();
+    s.set_plan_limit(&Harness::Claude, "", LimitWindow::FiveHour, 140.0, None).unwrap();
     let l = s.plan_limits().unwrap();
     let got: Vec<(Harness, LimitWindow, f64)> = l.iter().map(|l| (l.harness.clone(), l.window, l.used_pct)).collect();
     assert_eq!(
@@ -2816,11 +2816,11 @@ fn antigravitys_buckets_are_plans_of_their_own_and_a_disabled_window_is_cleared(
     let s = store();
     let gemini = Harness::Custom("agy gemini".into());
     let others = Harness::Custom("agy claude/gpt".into());
-    s.set_plan_limit(&Harness::Claude, LimitWindow::FiveHour, 13.0, Some(1_000)).unwrap();
-    s.set_plan_limit(&gemini, LimitWindow::Week, 100.0, Some(2_000)).unwrap();
-    s.set_plan_limit(&gemini, LimitWindow::FiveHour, 40.0, Some(1_500)).unwrap();
-    s.set_plan_limit(&others, LimitWindow::Week, 1.0, Some(3_000)).unwrap();
-    s.set_plan_limit(&others, LimitWindow::FiveHour, 1.0, Some(1_200)).unwrap();
+    s.set_plan_limit(&Harness::Claude, "", LimitWindow::FiveHour, 13.0, Some(1_000)).unwrap();
+    s.set_plan_limit(&gemini, "", LimitWindow::Week, 100.0, Some(2_000)).unwrap();
+    s.set_plan_limit(&gemini, "", LimitWindow::FiveHour, 40.0, Some(1_500)).unwrap();
+    s.set_plan_limit(&others, "", LimitWindow::Week, 1.0, Some(3_000)).unwrap();
+    s.set_plan_limit(&others, "", LimitWindow::FiveHour, 1.0, Some(1_200)).unwrap();
     let got = |s: &Store| -> Vec<(String, LimitWindow, f64)> {
         s.plan_limits().unwrap().into_iter().map(|l| (l.harness.to_string(), l.window, l.used_pct)).collect()
     };
@@ -2831,14 +2831,41 @@ fn antigravitys_buckets_are_plans_of_their_own_and_a_disabled_window_is_cleared(
         ("agy gemini".into(), LimitWindow::Week, 100.0),
         ("claude".into(), LimitWindow::FiveHour, 13.0),
     ], "two buckets, each with both windows, beside Claude's");
-    s.clear_plan_limit(&gemini, LimitWindow::FiveHour).unwrap();
-    s.clear_plan_limit(&gemini, LimitWindow::Month).unwrap(); // nothing there: no error
+    s.clear_plan_limit(&gemini, "", LimitWindow::FiveHour).unwrap();
+    s.clear_plan_limit(&gemini, "", LimitWindow::Month).unwrap(); // nothing there: no error
     assert_eq!(got(&s), vec![
         ("agy claude/gpt".into(), LimitWindow::FiveHour, 1.0),
         ("agy claude/gpt".into(), LimitWindow::Week, 1.0),
         ("agy gemini".into(), LimitWindow::Week, 100.0),
         ("claude".into(), LimitWindow::FiveHour, 13.0),
     ], "only that bucket's window goes");
+}
+
+#[test]
+fn two_accounts_of_one_harness_keep_their_own_windows_and_agents() {
+    let s = store();
+    s.set_plan_account(&Harness::Claude, "pk-catra", "acct-pro").unwrap();
+    s.set_plan_account(&Harness::Claude, "pk-adora", "acct-team").unwrap();
+    s.set_plan_account(&Harness::Claude, "pk-glimmer", "acct-team").unwrap();
+    s.set_plan_limit(&Harness::Claude, "acct-pro", LimitWindow::FiveHour, 33.0, None).unwrap();
+    s.set_plan_limit(&Harness::Claude, "acct-team", LimitWindow::FiveHour, 4.0, None).unwrap();
+    let got = |s: &Store| -> Vec<(String, Vec<String>, f64)> {
+        s.plan_limits().unwrap().into_iter().map(|l| (l.account, l.agents, l.used_pct)).collect()
+    };
+    assert_eq!(got(&s), vec![
+        ("acct-pro".into(), vec!["pk-catra".into()], 33.0),
+        ("acct-team".into(), vec!["pk-adora".into(), "pk-glimmer".into()], 4.0),
+    ], "one account's report does not replace the other's");
+
+    // glimmer moves: acct-team keeps adora, so its windows stay.
+    s.set_plan_account(&Harness::Claude, "pk-glimmer", "acct-pro").unwrap();
+    assert_eq!(got(&s)[1], ("acct-team".into(), vec!["pk-adora".into()], 4.0));
+    // adora moves too: nobody reports for acct-team now, so it goes.
+    s.set_plan_account(&Harness::Claude, "pk-adora", "acct-pro").unwrap();
+    assert_eq!(got(&s), vec![("acct-pro".into(), vec!["pk-adora".into(), "pk-catra".into(), "pk-glimmer".into()], 33.0)]);
+    // Reporting again on the same account forgets nothing.
+    s.set_plan_account(&Harness::Claude, "pk-adora", "acct-pro").unwrap();
+    assert_eq!(got(&s).len(), 1);
 }
 
 #[test]

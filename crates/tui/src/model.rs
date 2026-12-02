@@ -346,13 +346,15 @@ pub struct UsageData {
     pub last_hour: axel_store::UsageTotals,
     pub last_day: axel_store::UsageTotals,
     pub total: axel_store::UsageTotals,
-    /// Each harness's plan windows, by harness.
+    /// Each plan's windows, by harness, then account.
     pub limits: Vec<PlanRow>,
 }
 
-/// One harness's plan windows.
+/// One plan's windows: a harness's, or one of its accounts'.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlanRow {
+    /// What the plan is called: the harness, or with more than one account,
+    /// the harness and the agents on this one (`claude · adora`).
     pub harness: String,
     pub windows: Vec<LimitRow>,
 }

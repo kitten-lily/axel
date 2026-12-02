@@ -89,6 +89,7 @@ fn fixture(mode: RuntimeMode, harness: Harness, initial_prompt: Option<&str>) ->
         resume_native_id: None,
         initial_from: None,
         reply_with: None,
+        plan_account: String::new(),
         effort: None,
         mcp_servers: Vec::new(),
         session_meta: None,
@@ -1123,6 +1124,7 @@ fn a_turns_spend_and_context_fill_land_in_the_store() {
     let limits = f.store.plan_limits().unwrap();
     assert_eq!((limits[0].window, limits[0].used_pct, limits[0].resets_at), (axel_store::LimitWindow::FiveHour, 30.0, Some(1000)));
     assert_eq!(limits[0].harness, fake_harness(), "kept under the harness that said it");
+    assert_eq!((limits[0].account.as_str(), limits[0].agents.as_slice()), ("", std::slice::from_ref(&f.cfg.agent_pubkey)), "under the session's account, its agent reporting");
 
     // Usage not in Axel's terms isn't summed.
     send_ok(&sock, Command::Prompt { text: "spend-unmarked".into(), attachments: vec![], steer: false, from: None });
@@ -1474,8 +1476,8 @@ fn antigravitys_buckets_are_read_when_its_session_starts_and_kept_beside_claudes
     f.cfg.env.push(("FAKE_AGY_LOG".into(), agy.log.display().to_string()));
     let gemini = Harness::Custom("agy gemini".into());
     // The five-hour window was on before; `agy` now says it is disabled.
-    f.store.set_plan_limit(&gemini, FiveHour, 40.0, Some(1_500)).unwrap();
-    f.store.set_plan_limit(&Harness::Claude, FiveHour, 13.0, Some(1_000)).unwrap();
+    f.store.set_plan_limit(&gemini, "", FiveHour, 40.0, Some(1_500)).unwrap();
+    f.store.set_plan_limit(&Harness::Claude, "", FiveHour, 13.0, Some(1_000)).unwrap();
     let host = spawn_host(&f);
     wait_until("Antigravity's limits", Duration::from_secs(20), || plan_rows(&f).iter().any(|r| r.0 == "agy gemini" && r.1 == Week));
     assert_eq!(plan_rows(&f), vec![
@@ -1507,7 +1509,7 @@ fn a_failed_antigravity_read_leaves_the_limits_as_they_were_and_the_session_goes
     // It prints its usage and still fails: nothing it printed is taken.
     f.cfg.env.push(("FAKE_AGY_EXIT".into(), "3".into()));
     let gemini = Harness::Custom("agy gemini".into());
-    f.store.set_plan_limit(&gemini, Week, 50.0, Some(2_000)).unwrap();
+    f.store.set_plan_limit(&gemini, "", Week, 50.0, Some(2_000)).unwrap();
     let host = spawn_host(&f);
     wait_until("the failed read", Duration::from_secs(20), || f.pane.text().contains("plan limits:"));
     wait_until("turn 1", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 1);

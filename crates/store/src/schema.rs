@@ -17,7 +17,7 @@
 //! - **owner records**, projected from kinds 120-122 but also written locally:
 //!   `devices`, `agent_profiles` (RFD 0004);
 //! - **local-only**: `environments`, `projects`, `agents`, `read_frontiers`,
-//!   `session_context`, `plan_limits`, `turn_marks`, `native_usage_sources`,
+//!   `session_context`, `plan_limits`, `plan_accounts`, `turn_marks`, `native_usage_sources`,
 //!   `native_usage`, `model_requests`, `inspected_threads`,
 //!   plus the `sessions.transcript_offset` column.
 
@@ -617,6 +617,32 @@ const MIGRATIONS: &[&str] = &[
     // `merged_into`.  NULL everywhere before: nothing was merged.
     r#"
     ALTER TABLE agent_profiles ADD COLUMN merged_into TEXT;
+    "#,
+    // v17: plan limits per account.  Two agents of one harness may sign in to
+    // different subscriptions (a Claude config directory each), so a window
+    // is keyed by the account too: `''` is the harness's one account, as
+    // before.  `plan_accounts` says which account each agent last reported
+    // on, which names the account on the dashboard.  Both local-only.  The
+    // old rows are dropped rather than guessed at: the next report of each
+    // plan writes them again.
+    r#"
+    DROP TABLE plan_limits;
+    CREATE TABLE plan_limits (
+        harness     TEXT NOT NULL,
+        account     TEXT NOT NULL DEFAULT '',
+        window      TEXT NOT NULL,
+        used_pct    REAL NOT NULL,
+        resets_at   INTEGER,
+        updated_at  INTEGER NOT NULL,
+        PRIMARY KEY (harness, account, window)
+    );
+    CREATE TABLE plan_accounts (
+        harness       TEXT NOT NULL,
+        agent_pubkey  TEXT NOT NULL,
+        account       TEXT NOT NULL,
+        updated_at    INTEGER NOT NULL,
+        PRIMARY KEY (harness, agent_pubkey)
+    );
     "#,
 ];
 

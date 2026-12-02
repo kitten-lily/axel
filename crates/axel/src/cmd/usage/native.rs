@@ -23,7 +23,7 @@ fn files(root: &Path, out: &mut Vec<PathBuf>) {
 }
 
 impl Scanner {
-    pub(super) fn scan(&mut self, store: &Store, claude: &Path, codex: &Path) -> Result<usize> {
+    pub(super) fn scan(&mut self, store: &Store, claude: &[PathBuf], codex: &Path) -> Result<usize> {
         let mut groups: BTreeMap<String, Vec<Session>> = BTreeMap::new();
         for session in store.list_sessions(SessionFilter::default())? {
             let Some(id) = &session.harness_session_id else { continue };
@@ -32,7 +32,9 @@ impl Scanner {
             }
         }
         let archived = codex.with_file_name("archived_sessions");
-        let mut paths = Vec::new(); files(claude, &mut paths); files(codex, &mut paths); files(&archived, &mut paths);
+        let mut paths = Vec::new();
+        for root in claude { files(root, &mut paths); }
+        files(codex, &mut paths); files(&archived, &mut paths);
         let mut changed = 0;
         for (group, mut sessions) in groups {
             sessions.sort_by_key(|s| (s.started_at, s.id.clone()));
@@ -41,7 +43,7 @@ impl Scanner {
             let mut source: Vec<_> = paths.iter().filter(|p| {
                 let filename = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 if is_claude {
-                    p.starts_with(claude) && (filename == format!("{native_id}.jsonl") || p.components().any(|c| c.as_os_str() == native_id))
+                    claude.iter().any(|root| p.starts_with(root)) && (filename == format!("{native_id}.jsonl") || p.components().any(|c| c.as_os_str() == native_id))
                 } else { (p.starts_with(codex) || p.starts_with(&archived)) && filename.ends_with(&format!("{native_id}.jsonl")) }
             }).cloned().collect();
             source.sort();
@@ -180,20 +182,28 @@ fn read_codex(paths: &[PathBuf]) -> Result<Vec<NativeUsage>> {
     Ok(calls.into_values().collect())
 }
 
-pub(super) fn roots() -> Option<(PathBuf,PathBuf)> {
+/// Where the harnesses keep their logs: Claude's projects in its own config
+/// directory and in every agent's Claude config directory, and Codex's sessions.
+pub(super) fn roots() -> Option<(Vec<PathBuf>,PathBuf)> {
     let home = dirs::home_dir()?;
     let claude = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home.join(".claude"));
     let codex = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".codex"));
-    Some((claude.join("projects"),codex.join("sessions")))
+    let mut claude = vec![claude];
+    for dir in crate::cmd::claude_profile::ClaudeProfile::directories() {
+        if !claude.contains(&dir) { claude.push(dir); }
+    }
+    Some((claude.into_iter().map(|d| d.join("projects")).collect(),codex.join("sessions")))
 }
 
 pub(super) fn start() {
     let database = Store::default_path();
-    let Some((claude,codex)) = roots() else { return };
+    if roots().is_none() { return }
     let _ = std::thread::Builder::new().name("axel-native-usage".into()).spawn(move || {
         let Ok(store) = Store::open(&database) else { return };
         let mut scanner = Scanner::default();
         loop {
+            // Read each time: an agent may get a Claude config directory of its own.
+            let Some((claude,codex)) = roots() else { return };
             if let Err(e) = scanner.scan(&store,&claude,&codex) { eprintln!("axel: {}", axel_i18n::t!("usage reconciliation: {error}", error = e)); }
             std::thread::sleep(Duration::from_secs(30));
         }

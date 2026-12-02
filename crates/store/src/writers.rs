@@ -428,21 +428,54 @@ impl Store {
         Ok(())
     }
 
-    /// Note how much of a plan window `harness`'s account has used: each
-    /// report replaces the last for that window (local-only).
-    pub fn set_plan_limit(&self, harness: &Harness, window: LimitWindow, used_pct: f64, resets_at: Option<i64>) -> Result<(), Error> {
+    /// Note how much of a plan window `harness`'s `account` has used (`""`:
+    /// the harness's one account): each report replaces the last for that
+    /// window (local-only).
+    pub fn set_plan_limit(&self, harness: &Harness, account: &str, window: LimitWindow, used_pct: f64, resets_at: Option<i64>) -> Result<(), Error> {
         self.conn.execute(
-            "INSERT INTO plan_limits (harness, window, used_pct, resets_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (harness, window) DO UPDATE SET used_pct = excluded.used_pct, resets_at = excluded.resets_at, updated_at = excluded.updated_at",
-            params![harness.as_str(), window.as_str(), used_pct.clamp(0.0, 100.0), resets_at, now()],
+            "INSERT INTO plan_limits (harness, account, window, used_pct, resets_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (harness, account, window) DO UPDATE SET used_pct = excluded.used_pct, resets_at = excluded.resets_at, updated_at = excluded.updated_at",
+            params![harness.as_str(), account, window.as_str(), used_pct.clamp(0.0, 100.0), resets_at, now()],
         )?;
         Ok(())
     }
 
-    /// Forget a plan window `harness`'s account no longer has (Antigravity
+    /// Forget a plan window `harness`'s `account` no longer has (Antigravity
     /// reports a window `disabled`).  Nothing stored is no error.
-    pub fn clear_plan_limit(&self, harness: &Harness, window: LimitWindow) -> Result<(), Error> {
-        self.conn.execute("DELETE FROM plan_limits WHERE harness = ?1 AND window = ?2", params![harness.as_str(), window.as_str()])?;
+    pub fn clear_plan_limit(&self, harness: &Harness, account: &str, window: LimitWindow) -> Result<(), Error> {
+        self.conn.execute(
+            "DELETE FROM plan_limits WHERE harness = ?1 AND account = ?2 AND window = ?3",
+            params![harness.as_str(), account, window.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Note that `agent` reports `harness`'s plan limits for `account`.  An
+    /// agent that moved to another account leaves its old one; an account no
+    /// agent reports for any more has its windows forgotten, as no one will
+    /// bring them up to date (local-only).
+    pub fn set_plan_account(&self, harness: &Harness, agent: &str, account: &str) -> Result<(), Error> {
+        let tx = self.conn.unchecked_transaction()?;
+        let before: Option<String> = tx
+            .query_row(
+                "SELECT account FROM plan_accounts WHERE harness = ?1 AND agent_pubkey = ?2",
+                params![harness.as_str(), agent],
+                |r| r.get(0),
+            )
+            .optional()?;
+        tx.execute(
+            "INSERT INTO plan_accounts (harness, agent_pubkey, account, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (harness, agent_pubkey) DO UPDATE SET account = excluded.account, updated_at = excluded.updated_at",
+            params![harness.as_str(), agent, account, now()],
+        )?;
+        if let Some(old) = before.filter(|old| old != account) {
+            tx.execute(
+                "DELETE FROM plan_limits WHERE harness = ?1 AND account = ?2
+                 AND NOT EXISTS (SELECT 1 FROM plan_accounts WHERE harness = ?1 AND account = ?2)",
+                params![harness.as_str(), old],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
