@@ -12,6 +12,7 @@
 
 mod adapter;
 mod agent_rpc;
+mod exe;
 pub mod claude;
 pub mod codex;
 pub mod attach;
@@ -25,4 +26,5 @@ pub mod usage;
 mod transport;
 
 pub use adapter::{adapter_command, env_var_name, shell_split};
+pub use exe::self_exe;
 pub use host::{HostConfig, McpStdio, resolve_model, run_host};

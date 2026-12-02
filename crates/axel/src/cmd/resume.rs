@@ -31,7 +31,7 @@ pub fn forget() {
 /// gives, so an upgrade that moves the binary still resumes; else the path
 /// it runs from.
 fn axel_program() -> String {
-    let me = std::env::current_exe().ok().and_then(|p| std::fs::canonicalize(p).ok());
+    let me = axel_acp::self_exe().ok().and_then(|p| std::fs::canonicalize(p).ok());
     let on_path = super::launch::which("axel").and_then(|p| std::fs::canonicalize(p).ok());
     match (me, on_path) {
         (Some(me), Some(found)) if me == found => "axel".to_string(),
@@ -43,7 +43,7 @@ fn axel_program() -> String {
 /// The token, for an Axel program this process execs in its own pane, so
 /// that one can report in turn.  Harnesses never get it.
 pub fn token_for_axel(program: &str) -> Option<String> {
-    let me = std::env::current_exe().ok().and_then(|p| std::fs::canonicalize(p).ok())?;
+    let me = axel_acp::self_exe().ok().and_then(|p| std::fs::canonicalize(p).ok())?;
     let target = std::fs::canonicalize(PathBuf::from(program)).ok()?;
     (me == target).then(axel_rex::resume::token).flatten()
 }
