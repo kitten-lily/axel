@@ -11,6 +11,7 @@
 //! under the root once symlinks are resolved are offered; deleted tracked
 //! paths are left out. A recipient change drops the list and anything in flight.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -44,6 +45,14 @@ struct Listing {
     lower: Vec<String>,
 }
 
+/// What a listing worker found.
+#[derive(Debug)]
+enum Found {
+    Listed(Listing),
+    /// The host does not answer `Workspace` (built before it).
+    Unsupported,
+}
+
 /// What a key did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FileKey {
@@ -53,6 +62,8 @@ pub(crate) enum FileKey {
     Took,
     /// Ctrl+G with no local recipient to search.
     Unavailable,
+    /// Ctrl+G for a recipient whose host predates file search.
+    NeedsRestart,
     /// A file was picked: its word is gone from the input; attach this.
     Picked(PathBuf),
 }
@@ -62,7 +73,12 @@ pub(crate) struct FileMenu {
     /// The recipient session whose launch directory is listed.
     session: Option<String>,
     listing: Option<Arc<Listing>>,
-    pending: Option<Receiver<Option<Listing>>>,
+    /// A listing that arrived while the list was open: it waits until the
+    /// list closes, so the rows on screen are the ones a key picks from.
+    incoming: Option<Arc<Listing>>,
+    /// The recipient's host cannot report its launch directory.
+    unsupported: bool,
+    pending: Option<Receiver<Found>>,
     refresh_after: Option<Instant>,
     /// The start of the word whose list is open.
     opened: Option<usize>,
@@ -78,6 +94,8 @@ impl Clone for FileMenu {
         Self {
             session: self.session.clone(),
             listing: self.listing.clone(),
+            incoming: self.incoming.clone(),
+            unsupported: self.unsupported,
             opened: self.opened,
             selected: self.selected,
             shown: self.shown.clone(),
@@ -96,19 +114,32 @@ impl FileMenu {
             *self = Self { session, ..Self::default() };
         }
         if let Some(pending) = &self.pending {
-            let listing = match pending.try_recv() {
-                Ok(listing) => Some(listing.unwrap_or_default()),
+            let found = match pending.try_recv() {
+                Ok(found) => Some(found),
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Listing::default()),
+                Err(TryRecvError::Disconnected) => Some(Found::Listed(Listing::default())),
             };
-            if let Some(listing) = listing {
-                self.listing = Some(Arc::new(listing));
-                self.pending = None;
+            match found {
+                None => {}
+                Some(Found::Unsupported) => {
+                    *self = Self { session: self.session.take(), unsupported: true, ..Self::default() };
+                }
+                Some(Found::Listed(listing)) => {
+                    self.pending = None;
+                    self.take_listing(Arc::new(listing));
+                }
             }
         }
         self.update(input);
+        if !self.available() {
+            return;
+        }
         let Some(id) = &self.session else { return };
-        let wanted = self.opened.is_some() || path_shaped(&input.word_at_cursor().2);
+        // An open list keeps the files it shows; it only waits for its first.
+        let wanted = match self.opened {
+            Some(_) => self.listing.is_none(),
+            None => path_shaped(&input.word_at_cursor().2),
+        };
         let now = Instant::now();
         if !wanted || self.pending.is_some() || self.refresh_after.is_some_and(|at| now < at) {
             return;
@@ -121,23 +152,33 @@ impl FileMenu {
             .filter(|s| s.ended_at.is_none() && s.runtime == SessionRuntime::Managed && s.state != SessionState::Paused)
             .and_then(|s| s.socket_path)
         else {
-            self.listing = Some(Arc::default());
+            self.take_listing(Arc::default());
             return;
         };
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         std::thread::spawn(move || {
-            let listing = match socket::send(&path, &socket::Command::Workspace) {
-                Ok(Reply::Workspace { cwd }) => list(&cwd),
-                _ => None,
+            let found = match socket::send(&path, &socket::Command::Workspace) {
+                Ok(Reply::Workspace { cwd }) => Found::Listed(list(&cwd).unwrap_or_default()),
+                // Unreachable for now: try again later.
+                Err(_) => Found::Listed(Listing::default()),
+                Ok(_) => Found::Unsupported,
             };
-            let _ = tx.send(listing);
+            let _ = tx.send(found);
         });
     }
 
     /// Whether there is a recipient to search.
     pub(crate) fn available(&self) -> bool {
-        self.session.is_some()
+        self.session.is_some() && !self.unsupported
+    }
+
+    fn take_listing(&mut self, listing: Arc<Listing>) {
+        if self.opened.is_some() && self.listing.is_some() {
+            self.incoming = Some(listing);
+        } else {
+            self.listing = Some(listing);
+        }
     }
 
     /// Work out the matches for the word at the cursor, closing the list when
@@ -148,6 +189,9 @@ impl FileMenu {
             self.opened = None;
         }
         if self.opened.is_none() {
+            if let Some(listing) = self.incoming.take() {
+                self.listing = Some(listing);
+            }
             self.shown.clear();
             self.shown_for = None;
             return;
@@ -157,12 +201,8 @@ impl FileMenu {
         if self.shown_for.as_ref() == Some(&key) {
             return;
         }
-        // A re-read that finds the same files keeps the pick where it was.
-        let shown = matches(listing, &key.0);
-        if shown != self.shown {
-            self.shown = shown;
-            self.selected = 0;
-        }
+        self.shown = matches(listing, &key.0);
+        self.selected = 0;
         self.shown_for = Some(key);
     }
 
@@ -187,28 +227,30 @@ impl FileMenu {
             if self.session.is_none() {
                 return FileKey::Unavailable;
             }
+            if self.unsupported {
+                return FileKey::NeedsRestart;
+            }
             self.open(at, input);
             return FileKey::Took;
         }
         if self.opened.is_none() {
-            if key.code != KeyCode::Tab || !key.modifiers.is_empty() || self.session.is_none() || !path_shaped(&word) {
+            // Tab before any files are known stays the caller's.
+            let Some(listing) = self.listing.clone() else { return FileKey::Pass };
+            if key.code != KeyCode::Tab || !key.modifiers.is_empty() || !self.available() || !path_shaped(&word) {
                 return FileKey::Pass;
             }
             self.open(at, input);
-            if let Some(listing) = self.listing.clone() {
-                match self.shown.len() {
-                    0 => {
-                        self.opened = None;
-                        return FileKey::Pass;
-                    }
-                    1 => {
-                        let only = self.shown[0];
-                        return self.pick(&listing, only, at, end, input);
-                    }
-                    _ => {}
+            return match self.shown.len() {
+                0 => {
+                    self.opened = None;
+                    FileKey::Pass
                 }
-            }
-            return FileKey::Took;
+                1 => {
+                    let only = self.shown[0];
+                    self.pick(&listing, only, at, end, input)
+                }
+                _ => FileKey::Took,
+            };
         }
         if self.shown.is_empty() {
             return match key.code {
@@ -351,11 +393,18 @@ fn resolve(root: &Path, rel: &str) -> Option<PathBuf> {
     (real.starts_with(root) && real.is_file()).then_some(real)
 }
 
-/// Whether `rel` belongs in the list: a regular file, or a symlink to one
-/// under `root`. Git does not descend into symlinked directories, so only the
-/// last component can be a link.
-fn keep(root: &Path, rel: &str) -> bool {
-    match root.join(rel).symlink_metadata() {
+/// Whether `rel` belongs in the list: a regular file, or a symlink to one,
+/// that resolves under `root`. Its directory is checked too (once per
+/// directory, in `dirs`): git still lists a tracked path whose parent was
+/// replaced by a symlink.
+fn keep(root: &Path, rel: &str, dirs: &mut HashMap<PathBuf, bool>) -> bool {
+    let path = root.join(rel);
+    let Some(parent) = path.parent() else { return false };
+    let inside = *dirs.entry(parent.to_path_buf()).or_insert_with(|| parent.canonicalize().is_ok_and(|dir| dir.starts_with(root)));
+    if !inside {
+        return false;
+    }
+    match path.symlink_metadata() {
         Ok(meta) if meta.is_file() => true,
         Ok(meta) if meta.is_symlink() => resolve(root, rel).is_some(),
         // Deleted tracked paths, directories (submodules), sockets.
@@ -384,7 +433,7 @@ fn git_files(root: &Path, cap: usize) -> Option<Vec<String>> {
         .spawn()
         .ok()?;
     let mut reader = BufReader::new(child.stdout.take()?);
-    let (mut files, mut buf, mut read) = (Vec::new(), Vec::new(), 0);
+    let (mut files, mut buf, mut read, mut dirs) = (Vec::new(), Vec::new(), 0, HashMap::new());
     while read < cap {
         buf.clear();
         match reader.read_until(0, &mut buf) {
@@ -399,7 +448,7 @@ fn git_files(root: &Path, cap: usize) -> Option<Vec<String>> {
         if files.last().is_some_and(|last: &String| last == rel) {
             continue;
         }
-        if keep(root, rel) {
+        if keep(root, rel, &mut dirs) {
             files.push(rel.to_string());
         }
     }
@@ -415,7 +464,7 @@ fn git_files(root: &Path, cap: usize) -> Option<Vec<String>> {
 /// Files under `root` outside git: hidden entries skipped, symlinked
 /// directories not followed, at most [`CAP`] entries looked at.
 fn walk(root: &Path) -> Vec<String> {
-    let (mut files, mut dirs, mut seen) = (Vec::new(), vec![root.to_path_buf()], 0);
+    let (mut files, mut dirs, mut seen, mut checked) = (Vec::new(), vec![root.to_path_buf()], 0, HashMap::new());
     while let Some(dir) = dirs.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
@@ -431,7 +480,7 @@ fn walk(root: &Path) -> Vec<String> {
             let Some(rel) = path.strip_prefix(root).ok().and_then(Path::to_str) else { continue };
             match entry.file_type() {
                 Ok(t) if t.is_dir() => dirs.push(path.clone()),
-                Ok(_) if keep(root, rel) => files.push(rel.to_string()),
+                Ok(_) if keep(root, rel, &mut checked) => files.push(rel.to_string()),
                 _ => {}
             }
         }
@@ -489,8 +538,13 @@ mod tests {
         write(tmp.path(), "secret.txt");
         std::os::unix::fs::symlink(tmp.path().join("secret.txt"), root.join("outside")).unwrap();
         std::os::unix::fs::symlink(root.join("src/main.rs"), root.join("inside")).unwrap();
+        write(&root, "linked/x.txt");
+        write(tmp.path(), "elsewhere/x.txt");
         assert!(git(&root, &["add", "-A"]));
         fs::remove_file(root.join("gone.txt")).unwrap();
+        // A tracked file's directory swapped for a link out of the root.
+        fs::remove_dir_all(root.join("linked")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("elsewhere"), root.join("linked")).unwrap();
 
         let listing = list(&root).unwrap();
         assert_eq!(listing.root, root.canonicalize().unwrap());
@@ -615,7 +669,7 @@ mod tests {
         assert_eq!(menu.row_count(), 1);
         assert!(menu.lines(0, 40, 5)[0].spans[1].content.contains("searching"));
         assert_eq!(menu.handle_key(key(KeyCode::Enter), &mut input), FileKey::Pass, "Enter still sends");
-        tx.send(Some(Listing { root: tmp.path().into(), files: vec!["main.rs".into()], lower: vec!["main.rs".into()] })).unwrap();
+        tx.send(Found::Listed(Listing { root: tmp.path().into(), files: vec!["main.rs".into()], lower: vec!["main.rs".into()] })).unwrap();
         let store = Store::open_memory().unwrap();
         menu.refresh(&store, Some("S1".into()), &input);
         assert_eq!(shown(&menu), ["main.rs"]);
@@ -630,7 +684,7 @@ mod tests {
         assert_eq!(menu.handle_key(ctrl_g(), &mut input), FileKey::Took);
         let store = Store::open_memory().unwrap();
         menu.refresh(&store, Some("codex".into()), &input);
-        assert!(tx.send(Some(Listing::default())).is_err(), "the old search's answer has nowhere to go");
+        assert!(tx.send(Found::Listed(Listing::default())).is_err(), "the old search's answer has nowhere to go");
         assert_eq!(menu.row_count(), 0);
         assert!(menu.listing.is_none());
         assert_eq!(menu.session.as_deref(), Some("codex"));
@@ -651,6 +705,48 @@ mod tests {
         }
         assert_eq!(git_files(&root, 5).unwrap(), ["f00", "f01", "f02", "f03", "f04"]);
         assert_eq!(git_files(&root, CAP).unwrap().len(), 20);
+    }
+
+    #[test]
+    fn a_listing_arriving_while_the_list_is_open_waits_until_it_closes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(&root, "main.rs");
+        write(&root, "mail.rs");
+        let mut menu = loaded(&root, &["main.rs"]);
+        let store = Store::open_memory().unwrap();
+        let mut input = TextInput::with_text("ma");
+        menu.handle_key(ctrl_g(), &mut input);
+        assert_eq!(shown(&menu), ["main.rs"]);
+        let (tx, rx) = mpsc::channel();
+        menu.pending = Some(rx);
+        tx.send(Found::Listed(Listing { root: root.clone(), files: vec!["mail.rs".into(), "main.rs".into()], lower: vec!["mail.rs".into(), "main.rs".into()] })).unwrap();
+        menu.refresh(&store, Some("S1".into()), &input);
+        assert_eq!(shown(&menu), ["main.rs"], "the rows on screen stay");
+        assert_eq!(menu.handle_key(key(KeyCode::Enter), &mut input), FileKey::Picked(root.join("main.rs")), "and Enter takes the one shown");
+        menu.update(&input);
+        let mut input = TextInput::with_text("ma");
+        menu.handle_key(ctrl_g(), &mut input);
+        assert_eq!(shown(&menu), ["mail.rs", "main.rs"], "the next list has the new files");
+    }
+
+    #[test]
+    fn a_host_without_workspace_turns_search_off_for_its_session() {
+        let (tx, rx) = mpsc::channel();
+        let mut menu = FileMenu { session: Some("old".into()), pending: Some(rx), refresh_after: Some(Instant::now() + REFRESH), ..FileMenu::default() };
+        let mut input = TextInput::with_text("src/ma");
+        assert_eq!(menu.handle_key(key(KeyCode::Tab), &mut input), FileKey::Pass, "Tab before files are known stays the caller's");
+        assert_eq!(menu.handle_key(ctrl_g(), &mut input), FileKey::Took);
+        tx.send(Found::Unsupported).unwrap();
+        let store = Store::open_memory().unwrap();
+        menu.refresh(&store, Some("old".into()), &input);
+        assert!(!menu.available());
+        assert_eq!(menu.row_count(), 0, "the open list closes");
+        assert!(menu.pending.is_none(), "and nothing asks again");
+        assert_eq!(menu.handle_key(ctrl_g(), &mut input), FileKey::NeedsRestart);
+        assert_eq!(menu.handle_key(key(KeyCode::Tab), &mut input), FileKey::Pass);
+        menu.refresh(&store, Some("new".into()), &input);
+        assert!(menu.available(), "another recipient is asked afresh");
     }
 
     #[test]

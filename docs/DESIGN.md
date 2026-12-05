@@ -867,8 +867,10 @@ its socket (`Workspace`), so a thread with several projects searches the one its
 Files come from `git ls-files -co --exclude-standard` (ignore rules hold; deleted tracked paths
 are dropped) or, outside a repository, a walk that skips hidden entries. Reading stops at 50,000
 paths, and only regular files that stay under the root after resolving symlinks are offered. The
-list is read on a worker thread and reused for five seconds; a change of recipient drops it and
-any listing in flight. Remote recipients have no file search yet: that needs a host-side lookup
+list is read on a worker thread and reused for five seconds; an open list keeps the rows it shows
+until it closes, so a key picks the file on screen. A change of recipient drops the list and any
+listing in flight. A host from before `Workspace` turns the search off for its session, and Ctrl+G
+says to restart it. Remote recipients have no file search yet: that needs a host-side lookup
 (a follow-up, like the web composer's picker).
 
 **So is Codex's** (`axel codex-acp`, `axel-acp/src/codex/`). Zed's `codex-acp` compiles

@@ -952,6 +952,10 @@ impl ThreadView {
                     self.set_error(t!("file search needs a live agent session on this machine"));
                     return ThreadAction::None;
                 }
+                crate::files::FileKey::NeedsRestart => {
+                    self.set_error(t!("this agent's host predates file search; restart its session"));
+                    return ThreadAction::None;
+                }
                 crate::files::FileKey::Picked(path) => {
                     self.hist_pos = None;
                     if !self.attachments.contains(&path) {
