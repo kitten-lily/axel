@@ -281,8 +281,10 @@ $ axel                               # in any Rex terminal
 
 `thread new --no-launch` prepares and records the workspace without starting a
 session. A later `thread spawn` or `thread resume` uses that recorded worktree
-regardless of the current directory. If the recorded worktree is missing, the
-launch fails and names its path.
+regardless of the current directory. If the recorded worktree is missing, Axel
+restores it from the named branch in a matching local checkout or fetches that
+branch from a configured Git remote. If restoration fails, the launch names the
+missing path.
 
 ## Web panes (RFD 0007)
 
@@ -1016,9 +1018,9 @@ thread view (TUI, any pane) ──unix socket──▶ axel session host <id> �
 - **Summon loops**: a target is a loop if it already appears in the caller's
   ancestry on the destination thread. An agent can start a fresh thread for
   itself, start a session on an empty thread, or join a thread it has already
-  worked on, subject to the loop check. Parent links cross threads, so the caller
-  still supplies the depth and runtime-mode limits and
-  the target still needs budget. Remote jobs do not carry session links and
+  worked on, subject to the loop check. Any agent that knows the ID of an empty
+  recorded thread can claim it. Parent links cross threads, so the caller still
+  supplies the depth and runtime-mode limits and the target still needs budget. Remote jobs do not carry session links and
   continue to refuse re-entry by an agent already in the chain.
 - **Asking for reach**: when `send` is refused only because the sender may not reach a
   recipient, Axel's MCP server asks the owner by MCP elicitation (one choice: allow this

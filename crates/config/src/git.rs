@@ -201,10 +201,20 @@ fn same_path(a: &Path, b: &Path) -> bool {
 ///
 /// A relative `dest` is resolved against the current directory.
 pub fn ensure_worktree(repo: &Path, branch: &str, dest: &Path) -> Result<PathBuf, Error> {
+    ensure_worktree_inner(repo, branch, dest, true)
+}
+
+/// Restore a worktree from an existing branch, fetching it if needed.
+pub fn restore_worktree(repo: &Path, branch: &str, dest: &Path) -> Result<PathBuf, Error> {
+    ensure_worktree_inner(repo, branch, dest, false)
+}
+
+fn ensure_worktree_inner(repo: &Path, branch: &str, dest: &Path, create_branch: bool) -> Result<PathBuf, Error> {
     let branch = branch.trim();
     if branch.is_empty() {
         return Err(Error::Invalid("branch name is empty".into()));
     }
+    run_git(repo, ["check-ref-format", &format!("refs/heads/{branch}")])?;
     let root = repo_root(repo)
         .ok_or_else(|| Error::Git(format!("{} is not inside a git repository", repo.display())))?;
     let dest = if dest.is_absolute() {
@@ -228,7 +238,7 @@ pub fn ensure_worktree(repo: &Path, branch: &str, dest: &Path) -> Result<PathBuf
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
     }
-    add_worktree(&root, branch, &dest)?;
+    add_worktree(&root, branch, &dest, create_branch)?;
     link_manifest(&root, &dest);
     Ok(dest)
 }
@@ -259,7 +269,7 @@ fn check_dest_is_free(worktrees: &[(PathBuf, String)], dest: &Path) -> Result<()
 
 /// `git worktree add` at `dest`: on the local `branch` when it exists, else tracking
 /// a remote branch of that name, else on a new branch forked from `HEAD`.
-fn add_worktree(root: &Path, branch: &str, dest: &Path) -> Result<(), Error> {
+fn add_worktree(root: &Path, branch: &str, dest: &Path, create_branch: bool) -> Result<(), Error> {
     let dest_arg = dest.as_os_str();
     if branch_exists(root, branch) {
         run_git(
@@ -271,7 +281,9 @@ fn add_worktree(root: &Path, branch: &str, dest: &Path) -> Result<(), Error> {
                 OsStr::new(branch),
             ],
         )?;
-    } else if let Some(remote) = remote_branch(root, branch) {
+    } else if let Some(remote) = remote_branch(root, branch).or_else(|| {
+        if create_branch { None } else { fetch_branch(root, branch) }
+    }) {
         run_git(
             root,
             [
@@ -284,7 +296,7 @@ fn add_worktree(root: &Path, branch: &str, dest: &Path) -> Result<(), Error> {
                 OsStr::new(&remote),
             ],
         )?;
-    } else {
+    } else if create_branch {
         run_git(
             root,
             [
@@ -296,8 +308,24 @@ fn add_worktree(root: &Path, branch: &str, dest: &Path) -> Result<(), Error> {
                 OsStr::new("HEAD"),
             ],
         )?;
+    } else {
+        return Err(Error::Git(format!("branch `{branch}` is unavailable locally or from configured remotes")));
     }
     Ok(())
+}
+
+/// Fetch only the requested branch without changing the configured refspec.
+fn fetch_branch(root: &Path, branch: &str) -> Option<String> {
+    let source = format!("refs/heads/{branch}");
+    let remotes = run_git(root, ["remote"]).ok()?;
+    for remote in remotes.lines() {
+        let tracking = format!("{remote}/{branch}");
+        let refspec = format!("{source}:refs/remotes/{tracking}");
+        if run_git(root, ["fetch", "--no-tags", "--", remote, &refspec]).is_ok() {
+            return Some(tracking);
+        }
+    }
+    None
 }
 
 /// Symlink the repo's `AXEL.md` into the worktree at `dest` when it has none (the

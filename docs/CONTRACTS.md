@@ -110,7 +110,7 @@ pub mod launch {
     pub fn build(profile: &AgentProfile, prompt: Option<&str>) -> LaunchSpec;  // claude: --model, --allowedTools...; codex: -c project_doc_fallback_filenames=...; custom: command
 }
 pub mod git { pub fn repo_root(dir: &Path) -> Option<PathBuf>; pub fn current_branch(dir: &Path) -> Option<String>;
-    pub fn ensure_worktree(repo: &Path, branch: &str, dest: &Path) -> Result<PathBuf, Error>; pub fn list_worktrees(repo: &Path) -> Result<Vec<(PathBuf, String)>, Error>; }
+    pub fn ensure_worktree(repo: &Path, branch: &str, dest: &Path) -> Result<PathBuf, Error>; pub fn restore_worktree(repo: &Path, branch: &str, dest: &Path) -> Result<PathBuf, Error>; pub fn list_worktrees(repo: &Path) -> Result<Vec<(PathBuf, String)>, Error>; }
 ```
 
 ## axel-store (event log + projections; depends on axel-identity and axel-inbox)

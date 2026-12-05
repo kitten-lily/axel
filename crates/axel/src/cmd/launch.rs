@@ -437,7 +437,14 @@ pub(super) fn existing_project_dir(ctx: &Ctx, thread_id: &str, skip_scratch: boo
                 return Ok(Some((dir.to_path_buf(), tp.repo_key)));
             }
             let expected = recorded.unwrap_or(&tp.path_hint);
-            bail!("{}", t!("the recorded worktree for {thread} is missing: {path}", thread = thread_id, path = expected.display()));
+            let missing = || t!("the recorded worktree for {thread} is missing: {path}", thread = thread_id, path = expected.display());
+            let branch = tp.workspace.branch.as_deref().with_context(missing)?;
+            let repo = git::repo_root(&local).with_context(missing)?;
+            let dir = git::restore_worktree(&repo, branch, &worktree_destination(&repo, branch)).with_context(missing)?;
+            if dir == repo {
+                bail!("{}", missing());
+            }
+            return Ok(Some((dir, tp.repo_key)));
         }
         return Ok(Some((local, tp.repo_key)));
     }
@@ -702,14 +709,18 @@ fn last_session_id(ctx: &Ctx, thread_id: &str) -> Option<String> {
         .map(|s| s.id)
 }
 
+fn worktree_destination(repo: &Path, branch: &str) -> PathBuf {
+    let name = repo.file_name().unwrap_or_else(|| std::ffi::OsStr::new("repo"));
+    paths::worktrees_dir().join(name).join(branch.replace('/', "-"))
+}
+
 /// Prepare where the agent works for one project.
 pub(super) fn prepare_workspace(project: &Path, kind: WorkspaceKind, branch: Option<&str>, title: &str) -> Result<(PathBuf, ThreadWorkspace)> {
     match kind {
         WorkspaceKind::Worktree => {
             let repo = git::repo_root(project).context(t!("the project is not a git repository"))?;
             let branch = branch.map(String::from).unwrap_or_else(|| format!("axel/{}", axel_tui::slugify(title)));
-            let name = repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "repo".into());
-            let dest = paths::worktrees_dir().join(name).join(branch.replace('/', "-"));
+            let dest = worktree_destination(&repo, &branch);
             let path = git::ensure_worktree(&repo, &branch, &dest).context(t!("creating the worktree"))?;
             Ok((path.clone(), ThreadWorkspace { kind, branch: Some(branch), worktree_path: Some(path) }))
         }
