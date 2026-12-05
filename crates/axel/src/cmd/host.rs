@@ -1466,7 +1466,7 @@ fn move_here(ctx: &Ctx, s: &axel_store::Session, agent: &axel_store::Agent, from
     };
     let id = match launch::launch(ctx, req, opts)? {
         launch::Launched::Managed { session_id, host_spec: Some(spec), .. } => {
-            launch::spawn_detached(&spec, &session_id)?;
+            launch::spawn_detached(ctx, &spec, &session_id)?;
             session_id
         }
         launch::Launched::Managed { session_id, .. } => session_id,
@@ -1875,7 +1875,7 @@ fn start_job(ctx: &Ctx, job: &Job) -> Result<String> {
     // Without Rex (or when it refuses) the session host runs detached:
     // out of sight on the host, but working and syncing all the same.
     if run_in_rex(&spec, &work_dir, &label).is_err() {
-        launch::spawn_detached(&spec, &session_id)?;
+        launch::spawn_detached(ctx, &spec, &session_id)?;
     }
     Ok(session_id)
 }

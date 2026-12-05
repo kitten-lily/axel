@@ -571,6 +571,10 @@ pub enum ThreadCommand {
         /// Remote agents always work on their own branch.
         #[arg(long, value_name = "HOST|local")]
         host: Option<String>,
+        /// Host a managed session in this process instead of detached (in
+        /// Rex: in this pane instead of a detached one).
+        #[arg(long)]
+        here: bool,
     },
     /// Spin up another agent onto an existing thread.
     Spawn {
@@ -585,6 +589,10 @@ pub enum ThreadCommand {
         /// Run the agent on this host (default: the agent's own; `local` for here).
         #[arg(long, value_name = "HOST|local")]
         host: Option<String>,
+        /// Host a managed session in this process instead of detached (in
+        /// Rex: in this pane instead of a detached one).
+        #[arg(long)]
+        here: bool,
     },
     /// Open a thread's view in this terminal.
     Open { thread: String },
@@ -657,6 +665,10 @@ pub enum ThreadCommand {
         /// Agent to resume as; defaults to the agent of the last session.
         #[arg(long)]
         agent: Option<String>,
+        /// Host a managed session in this process instead of detached (in
+        /// Rex: in this pane instead of a detached one).
+        #[arg(long)]
+        here: bool,
     },
     /// Attach a project to a thread.
     Attach {

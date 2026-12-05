@@ -43,6 +43,8 @@ pub fn run(cmd: SessionCommand) -> Result<()> {
         }
         SessionCommand::Ls { all } => {
             let ctx = Ctx::open()?;
+            // A session whose host is gone lists as ended, not running.
+            super::reconcile::run(&ctx).ok();
             let states = if all { None } else { Some(vec![SessionState::Starting, SessionState::Running, SessionState::Blocked, SessionState::Idle, SessionState::Paused]) };
             let agents = ctx.store.list_agents()?;
             for s in ctx.store.list_sessions(SessionFilter { states, limit: Some(LIST_SESSIONS_MAX), ..Default::default() })? {
@@ -328,7 +330,12 @@ fn harness_env(thread_id: &str, session_id: &str, agent: &axel_store::Agent) -> 
         // SAFETY: single-threaded here, before the tokio runtime starts.
         unsafe { std::env::remove_var(k) };
     }
-    let mut env: Vec<(String, String)> = std::env::vars().filter(|(k, _)| k == "PATH" || k == "HOME" || k.starts_with("ANTHROPIC_") || k.starts_with("OPENAI_") || k.starts_with("CODEX_") || k.starts_with("AXEL_")).collect();
+    // The host's own launch inputs stay with it: an agent's shell that kept
+    // them would hand them to every host it starts.
+    let mut env: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| k == "PATH" || k == "HOME" || k.starts_with("ANTHROPIC_") || k.starts_with("OPENAI_") || k.starts_with("CODEX_") || k.starts_with("AXEL_"))
+        .filter(|(k, _)| !super::launch::LAUNCH_INPUTS.contains(&k.as_str()))
+        .collect();
     env.push(("AXEL_THREAD".into(), thread_id.to_string()));
     env.push(("AXEL_SESSION".into(), session_id.to_string()));
     env.push(("AXEL_AGENT".into(), agent.pubkey.clone()));

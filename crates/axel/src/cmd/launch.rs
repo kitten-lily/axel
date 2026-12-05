@@ -115,24 +115,88 @@ pub fn runtime_label(harness: &axel_store::Harness) -> String {
     }
 }
 
-/// Start a session host in the background, in its own process group so it
-/// outlives the command (often an agent's tool call) that started it.  Its
-/// terminal output goes to `~/.axel/logs/SESSION.host.log`.
-pub fn spawn_detached(spec: &cfg_launch::LaunchSpec, session_id: &str) -> Result<()> {
+/// Launch inputs a child never inherits from its caller: an agent's shell has
+/// its own session's in its environment, and a host started from there would
+/// take them for its own (the caller's intent sent as the first prompt).  A
+/// spec that wants one sets it again.
+pub const LAUNCH_INPUTS: &[&str] = &["AXEL_PROMPT", "AXEL_PROMPT_FROM", "AXEL_ATTACHMENTS", "AXEL_CWD", "AXEL_RESUME"];
+
+/// Longest [`spawn_detached`] waits for a host's socket before it returns
+/// with a warning; also how long a new session may go without recording its
+/// socket before the reconciler checks it.
+pub const HOST_READY_SECS_MAX: u64 = 30;
+
+/// Where a detached session host's terminal output goes.
+pub fn host_log_path(session_id: &str) -> PathBuf {
+    paths::home().join("logs").join(format!("{session_id}.host.log"))
+}
+
+/// Start a session host in the background, in its own process session so it
+/// outlives the command (often an agent's tool call) that started it, and
+/// return once its socket accepts connections.  Its terminal output goes to
+/// [`host_log_path`].  A host that exits before it is ready ends the session,
+/// and the error says why.
+pub fn spawn_detached(ctx: &Ctx, spec: &cfg_launch::LaunchSpec, session_id: &str) -> Result<()> {
     use std::os::unix::process::CommandExt;
-    let dir = paths::home().join("logs");
-    std::fs::create_dir_all(&dir)?;
-    let out = std::fs::File::create(dir.join(format!("{session_id}.host.log")))?;
-    std::process::Command::new(&spec.program)
-        .args(&spec.args)
-        .envs(spec.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .stdin(std::process::Stdio::null())
-        .stdout(out.try_clone()?)
-        .stderr(out)
-        .process_group(0)
-        .spawn()
-        .context(t!("starting the session host"))?;
+    let log = host_log_path(session_id);
+    std::fs::create_dir_all(log.parent().expect("the log path joins onto the logs directory"))?;
+    let out = std::fs::File::create(&log)?;
+    let mut cmd = std::process::Command::new(&spec.program);
+    cmd.args(&spec.args);
+    for k in LAUNCH_INPUTS.iter().copied().chain([axel_rex::resume::TOKEN_ENV]) {
+        cmd.env_remove(k);
+    }
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
+        if k == "AXEL_CWD" {
+            cmd.current_dir(v);
+        }
+    }
+    cmd.stdin(std::process::Stdio::null()).stdout(out.try_clone()?).stderr(out);
+    // SAFETY: setsid is async-signal-safe and touches no memory.  A new
+    // session leaves the caller's process group and controlling terminal, so
+    // neither a timeout's kill nor a closing terminal's hangup reaches it.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().context(t!("starting the session host"))?;
+    let socket = super::session::socket_path(session_id);
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let tail = log_tail(&log);
+            ctx.store.end_session(&ctx.owner()?, session_id, Some("its host exited before it was ready")).ok();
+            bail!("{}", t!("the session host exited before it was ready ({status}); {path}:\n{tail}", status = status, path = log.display(), tail = tail));
+        }
+        if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+            break;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(HOST_READY_SECS_MAX) {
+            eprintln!("axel: {}", t!("the session host is still starting; its output: {path}", path = log.display()));
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(HOST_READY_POLL_MS));
+    }
+    // Reap it when it ends, should this process (the dashboard, say) outlive it.
+    std::thread::spawn(move || child.wait());
     Ok(())
+}
+
+/// How often [`spawn_detached`] looks for the host's socket.
+const HOST_READY_POLL_MS: u64 = 50;
+/// How much of a failed host's output its error shows.
+const LOG_TAIL_LINES: usize = 20;
+
+/// The last lines of a host's log, for an error.
+fn log_tail(path: &Path) -> String {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(LOG_TAIL_LINES)..].join("\n")
 }
 
 pub fn launch(ctx: &Ctx, req: LaunchRequest, opts: LaunchOptions) -> Result<Launched> {
@@ -697,6 +761,9 @@ pub fn exec_inline(spec: cfg_launch::LaunchSpec) -> Result<()> {
     // gets the token back; a harness never does.
     if let Some(token) = super::resume::token_for_axel(&spec.program) {
         cmd.env(axel_rex::resume::TOKEN_ENV, token);
+    }
+    for k in LAUNCH_INPUTS {
+        cmd.env_remove(k);
     }
     for (k, v) in &spec.env {
         cmd.env(k, v);

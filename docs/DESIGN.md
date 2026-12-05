@@ -106,6 +106,7 @@ CLI surface that follows from the model:
 axel thread new "intent" --agent atlas [--project P]... [--worktree [BRANCH]]   # thread + first session
 axel thread spawn THREAD --agent nova [--env studio]                         # another session on the thread
 axel thread resume THREAD [--env studio]                                     # new session continuing the last one (--resume)
+# new, spawn, resume: --here hosts a managed session in this process (or pane); see *Session host*
 axel thread attach THREAD --project P [--worktree BRANCH]
 axel thread ls | show THREAD | done THREAD | archive THREAD
 ```
@@ -923,7 +924,16 @@ thread view (TUI, any pane) ──unix socket──▶ axel session host <id> �
 ```
 
 - **Session host**: `axel session host SESSION` runs in its own Rex block, labelled
-  `agent · title`. It spawns the adapter, does `initialize` → `session/new` (cwd = the
+  `agent · title`. Outside Rex (an agent's shell, say) `thread new`, `spawn` and `resume`
+  start it detached instead: its own process session (`setsid`), stdin from `/dev/null`,
+  output to `~/.axel/logs/SESSION.host.log`. The command returns once the host's socket
+  accepts, so the session outlives it (a tool call's limit, a `timeout`); a host that
+  exits first ends the session and the command fails with the log's tail. `--here` makes
+  the command itself the host, in Rex or out. Pane runtimes and `axel session resume`
+  still run in the foreground. A child never inherits its caller's launch inputs
+  (`AXEL_PROMPT`, `AXEL_ATTACHMENTS`, `AXEL_PROMPT_FROM`, `AXEL_CWD`, `AXEL_RESUME`):
+  an agent's shell would otherwise hand its own first prompt to every session it starts.
+  The host doesn't pass them to its harness either. It spawns the adapter, does `initialize` → `session/new` (cwd = the
   thread's workspace), then serves commands on `$AXEL_HOME/run/SESSION.sock` (JSON lines:
   `prompt`, `cancel`, `answer`, `status`, `stop`). It turns `session/update` notifications
   into `conversation_items` rows and answers `session/request_permission` by **policy**:
@@ -987,6 +997,9 @@ thread view (TUI, any pane) ──unix socket──▶ axel session host <id> �
   the first prompt. Any summon of an agent back onto a thread it worked on resumes its
   last conversation there. The reconciler counts every Rex block (`session.list_blocks`),
   detached ones included, so a minimized agent pane is never taken for a closed one.
+  A managed session in no Rex block is checked through its socket instead (a pid can be
+  reused; the socket is the session's own): refused or gone ends it, `its host exited`.
+  It runs when the UI opens and when threads or sessions are listed, Rex or not.
 - **Answers come back**: a turn another agent's message started (`Sender`, not `reply`)
   ends by returning its last assistant message to that agent: the host runs `axel send
   --reply --to <agent>` with the session's environment (signed, policy-checked and

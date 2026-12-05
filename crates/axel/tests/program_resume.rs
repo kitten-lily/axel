@@ -261,7 +261,8 @@ fn a_managed_session_comes_back_in_its_pane_without_its_prompt_sent_again() {
     let home = Home::new();
     let agent = home.script("acp-agent", ACP_AGENT);
     home.ok(&["agent", "new", "gus", agent.to_str().unwrap()]);
-    let out = in_terminal(home.command(&["thread", "new", "fix it", "--agent", "gus", "--scratch", "--runtime", "managed"]), Some(TOKEN));
+    // `--here`: this terminal hosts it (outside Rex the host otherwise runs detached).
+    let out = in_terminal(home.command(&["thread", "new", "fix it", "--agent", "gus", "--scratch", "--runtime", "managed", "--here"]), Some(TOKEN));
     let first = sessions(&home).pop().expect("a session");
     assert!(reports(&out, TOKEN).iter().any(|(argv, _)| ends_with(argv, &["session", "resume", &first.id])), "{out}");
     assert_eq!(home.read("agent.token"), "", "the ACP agent got no token");

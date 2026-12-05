@@ -65,6 +65,10 @@ Both report what happened for each recipient: `delivered`, `queued`,
 `summoned`, `in_pane`, `awaiting_sync` (it lives on the owner's machine and you
 run on a host; it gets the message when that machine syncs) or `failed`.
 
+`axel thread new`, `thread spawn` and `thread resume` from your shell return at
+once: the session host runs detached, its output in
+`~/.axel/logs/SESSION.host.log`. Don't wrap them in `timeout` or wait on them.
+
 **Answers come back by themselves.** When another agent's message starts your
 turn, just answer it: when your turn ends, your answer goes back to that agent,
 and the owner sees it on the thread too. Don't `send` it as well, and don't

@@ -13,10 +13,10 @@ use axel_store::SessionRuntime;
 pub fn run(cmd: ThreadCommand) -> Result<()> {
     let ctx = Ctx::open()?;
     match cmd {
-        ThreadCommand::New { title, agent, projects, scratch, worktree, no_launch, runtime, host } => {
-            new_thread(&ctx, NewThread { title: title.join(" "), agent, projects, scratch, worktree, no_launch, runtime, host })
+        ThreadCommand::New { title, agent, projects, scratch, worktree, no_launch, runtime, host, here } => {
+            new_thread(&ctx, NewThread { title: title.join(" "), agent, projects, scratch, worktree, no_launch, runtime, host, here })
         }
-        ThreadCommand::Spawn { thread, agent, prompt, runtime, host } => spawn(&ctx, &thread, &agent, prompt, runtime, host.as_deref()),
+        ThreadCommand::Spawn { thread, agent, prompt, runtime, host, here } => spawn(&ctx, &thread, &agent, prompt, runtime, host.as_deref(), here),
         ThreadCommand::Split { thread } => {
             let t = resolve(&ctx, &thread)?;
             drop(ctx);
@@ -74,7 +74,7 @@ pub fn run(cmd: ThreadCommand) -> Result<()> {
             drop(ctx);
             super::ui::open_here(&t.id)
         }
-        ThreadCommand::Resume { thread, agent } => resume(&ctx, &thread, agent),
+        ThreadCommand::Resume { thread, agent, here } => resume(&ctx, &thread, agent, here),
         ThreadCommand::Attach { thread, project, worktree } => attach(&ctx, &thread, project, worktree),
         ThreadCommand::Questions { json } => questions(&ctx, json),
         ThreadCommand::Ls { json, all } => list(&ctx, json, all),
@@ -116,10 +116,11 @@ struct NewThread {
     no_launch: bool,
     runtime: Option<RuntimeArg>,
     host: Option<String>,
+    here: bool,
 }
 
 fn new_thread(ctx: &Ctx, args: NewThread) -> Result<()> {
-    let NewThread { title, agent, projects, scratch, worktree, no_launch, runtime, host } = args;
+    let NewThread { title, agent, projects, scratch, worktree, no_launch, runtime, host, here } = args;
     if title.trim().is_empty() {
         bail!("{}", t!("give the thread a title: what are we building?"));
     }
@@ -137,11 +138,11 @@ fn new_thread(ctx: &Ctx, args: NewThread) -> Result<()> {
         return Ok(());
     }
     let req = LaunchRequest { title, projects, agent_pubkey: a.pubkey, workspace, branch, thread_id: None, attachments: vec![] };
-    let opts = launch::LaunchOptions { mode_cap: None, target: launch::Target::NewWindow, runtime: runtime.map(rt), prompt: None, attachments: vec![], work_dir: None, resume: None };
-    report(launch::launch(ctx, req, opts)?)
+    let opts = launch::LaunchOptions { mode_cap: None, target: target(here), runtime: runtime.map(rt), prompt: None, attachments: vec![], work_dir: None, resume: None };
+    report(ctx, launch::launch(ctx, req, opts)?, here)
 }
 
-fn spawn(ctx: &Ctx, thread: &str, agent: &str, prompt: Option<String>, runtime: Option<RuntimeArg>, host: Option<&str>) -> Result<()> {
+fn spawn(ctx: &Ctx, thread: &str, agent: &str, prompt: Option<String>, runtime: Option<RuntimeArg>, host: Option<&str>, here: bool) -> Result<()> {
     let t = resolve(ctx, thread)?;
     let a = ctx.store.agent_by_name(agent)?.with_context(|| t!("no agent named {name}", name = format!("{agent:?}")))?;
     if let super::host::Placement::Host(h) = super::host::placement(ctx, &a.pubkey, host)? {
@@ -151,11 +152,11 @@ fn spawn(ctx: &Ctx, thread: &str, agent: &str, prompt: Option<String>, runtime: 
         return Ok(());
     }
     let req = LaunchRequest { title: t.title.clone(), projects: vec![], agent_pubkey: a.pubkey, workspace: WorkspaceKind::InPlace, branch: None, thread_id: Some(t.id), attachments: vec![] };
-    let opts = launch::LaunchOptions { mode_cap: None, target: launch::Target::NewWindow, runtime: runtime.map(rt), prompt, attachments: vec![], work_dir: None, resume: None };
-    report(launch::launch(ctx, req, opts)?)
+    let opts = launch::LaunchOptions { mode_cap: None, target: target(here), runtime: runtime.map(rt), prompt, attachments: vec![], work_dir: None, resume: None };
+    report(ctx, launch::launch(ctx, req, opts)?, here)
 }
 
-fn resume(ctx: &Ctx, thread: &str, agent: Option<String>) -> Result<()> {
+fn resume(ctx: &Ctx, thread: &str, agent: Option<String>, here: bool) -> Result<()> {
     let t = resolve(ctx, thread)?;
     let last = ctx
         .store
@@ -176,7 +177,8 @@ fn resume(ctx: &Ctx, thread: &str, agent: Option<String>) -> Result<()> {
         eprintln!("axel: {}", t!("the last session has no harness session id yet; starting fresh on the same thread"));
     }
     let req = LaunchRequest { title: t.title.clone(), projects: vec![], agent_pubkey: agent_pk, workspace: WorkspaceKind::InPlace, branch: None, thread_id: Some(t.id), attachments: vec![] };
-    report(launch::launch(ctx, req, launch::LaunchOptions::default())?)
+    let opts = launch::LaunchOptions { target: target(here), ..Default::default() };
+    report(ctx, launch::launch(ctx, req, opts)?, here)
 }
 
 fn attach(ctx: &Ctx, thread: &str, project: std::path::PathBuf, worktree: Option<String>) -> Result<()> {
@@ -431,18 +433,33 @@ fn rt(r: RuntimeArg) -> SessionRuntime {
     }
 }
 
-fn report(l: launch::Launched) -> Result<()> {
+/// Where a launch runs: `--here` keeps it in this pane (or process).
+fn target(here: bool) -> launch::Target {
+    if here { launch::Target::ThisPane } else { launch::Target::NewWindow }
+}
+
+/// Say what started, and run a managed session's host if it is ours to run:
+/// here when asked (`--here`), otherwise detached, so the command returns
+/// and the session outlives it (an agent's tool call, a `timeout`).
+fn report(ctx: &Ctx, l: launch::Launched, here: bool) -> Result<()> {
     match l {
         launch::Launched::Managed { thread_id, session_id, host_window, host_spec } => {
             println!("{}", t!("thread {thread}\nsession {session}", thread = thread_id, session = session_id));
-            match (host_window, host_spec) {
-                (Some(w), _) => {
-                    println!("{}", t!("host in Rex window {window}\nopen the thread: axel thread open {short}", window = w, short = short_id(&thread_id, THREAD_ID_SHORT_CHARS)));
+            let short = short_id(&thread_id, THREAD_ID_SHORT_CHARS);
+            match (host_spec, host_window) {
+                (Some(spec), _) if here => {
+                    eprintln!("{}", t!("hosting here; open the thread elsewhere: axel thread open {short}", short = short));
+                    launch::exec_inline(spec)
+                }
+                (Some(spec), _) => {
+                    launch::spawn_detached(ctx, &spec, &session_id)?;
+                    let log = launch::host_log_path(&session_id);
+                    println!("{}", t!("host detached, output in {log}\nopen the thread: axel thread open {short}", log = log.display(), short = short));
                     Ok(())
                 }
-                (None, Some(spec)) => {
-                    eprintln!("{}", t!("hosting here; open the thread elsewhere: axel thread open {short}", short = short_id(&thread_id, THREAD_ID_SHORT_CHARS)));
-                    launch::exec_inline(spec)
+                (None, Some(w)) => {
+                    println!("{}", t!("host in Rex window {window}\nopen the thread: axel thread open {short}", window = w, short = short));
+                    Ok(())
                 }
                 (None, None) => Ok(()),
             }

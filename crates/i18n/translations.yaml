@@ -953,6 +953,12 @@
   zh-Hans: "会话宿主在 Rex 窗口 {window}\n打开话题：axel thread open {short}"
 "hosting here; open the thread elsewhere: axel thread open {short}":
   zh-Hans: "会话宿主在此运行；在别处打开话题：axel thread open {short}"
+"host detached, output in {log}\nopen the thread: axel thread open {short}":
+  zh-Hans: "会话宿主已在后台运行，输出见 {log}\n打开话题：axel thread open {short}"
+"the session host exited before it was ready ({status}); {path}:\n{tail}":
+  zh-Hans: "会话宿主在就绪前退出（{status}）；{path}：\n{tail}"
+"the session host is still starting; its output: {path}":
+  zh-Hans: "会话宿主仍在启动；其输出：{path}"
 "thread {thread}\nsession {session}\nrex window {window}":
   zh-Hans: "话题 {thread}\n会话 {session}\nRex 窗口 {window}"
 # cmd/session.rs, cmd/inbox.rs
