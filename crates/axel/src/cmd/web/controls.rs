@@ -38,6 +38,7 @@ pub fn controls(data: &ManageData) -> Value {
             "state": s.state.as_str(),
             "live": s.live,
             "host": s.host,
+            "host_schema": super::view::host_schema(s.host_schema),
             "turns": s.turns,
             "tool_calls": s.tool_calls,
             "tokens": s.tokens,

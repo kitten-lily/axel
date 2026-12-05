@@ -821,6 +821,8 @@ struct Host<W: Write> {
     events: mpsc::UnboundedSender<Event>,
     /// When Antigravity's quota was last read (or a read started).
     agy_usage_read: Option<Instant>,
+    /// A newer axel migrated the database and this host said so (once).
+    schema_upgrade_told: bool,
 }
 
 impl<W: Write> Host<W> {
@@ -876,6 +878,7 @@ impl<W: Write> Host<W> {
             seen_through: None,
             events,
             agy_usage_read: None,
+            schema_upgrade_told: false,
         }
     }
 
@@ -895,8 +898,52 @@ impl<W: Write> Host<W> {
     }
 
     /// A store write that failed: said in the pane, the session goes on.
+    /// Once a newer axel has migrated the database every write fails the
+    /// same way, so that is said once ([`Host::schema_upgraded`]) instead.
     fn store_failed(&mut self, error: &dyn std::fmt::Display) {
+        if self.schema_upgraded() {
+            return;
+        }
         self.line(RED, "✖", &t!("store: {error}", error = error));
+    }
+
+    /// Whether a newer axel has migrated the database since this host opened
+    /// it.  The store then refuses every write (its SQL is for the old
+    /// schema), and the host starts no more turns.  The first time, it says
+    /// so in its pane and to the terminal (OSC 7501 `error`): it can't put
+    /// that on the thread.  `axel session ls` and the dashboards see it from
+    /// the schema this host recorded when it started.
+    fn schema_upgraded(&mut self) -> bool {
+        let found = match self.store.check_schema() {
+            Err(axel_store::Error::SchemaUpgraded { found, .. }) => found,
+            _ => return false,
+        };
+        if !self.schema_upgrade_told {
+            self.schema_upgrade_told = true;
+            let message = self.schema_upgraded_message(found);
+            self.line(RED, "✖", &message);
+            self.program_status(axel_rex::osc::State::Error, None, &message);
+        }
+        true
+    }
+
+    fn schema_upgraded_message(&self, found: i64) -> String {
+        t!(
+            "a newer axel upgraded the database (schema {found}, this host knows {known}): this host writes nothing and starts no turns; restart it with `axel session restart {session}`",
+            found = found,
+            known = axel_store::SCHEMA_VERSION,
+            session = self.cfg.session_id,
+        )
+        .to_string()
+    }
+
+    /// The reply to a prompt a stale host won't take.
+    fn schema_upgraded_reply(&mut self) -> Option<Reply> {
+        if !self.schema_upgraded() {
+            return None;
+        }
+        let found = self.store.schema_version().unwrap_or(axel_store::SCHEMA_VERSION + 1);
+        Some(error_reply(self.schema_upgraded_message(found)))
     }
 
     /// A desktop notification (OSC 9) for the terminal the host runs in, when
@@ -1025,8 +1072,12 @@ impl<W: Write> Host<W> {
 
     /// A prompt the turn couldn't take (it ended meanwhile) waits in the
     /// queue: start it once no turn is running.
+    /// Not on a stale host ([`Host::schema_upgraded`]): the prompts stay
+    /// queued, and pending on the thread.
     fn start_queued(&mut self, cx: &ConnectionTo<Agent>, in_flight: &mut Option<PromptFuture>) {
         if in_flight.is_none()
+            && !self.queue.is_empty()
+            && !self.schema_upgraded()
             && let Some((text, files, from)) = self.take_queued(None)
         {
             *in_flight = Some(self.start_turn(cx, text, files, from));
@@ -1474,14 +1525,10 @@ impl<W: Write> Host<W> {
             return (error_reply("empty prompt"), Action::None);
         }
         // A newer axel migrated the database after this host opened it: its
-        // writes now fail (and a permission it can't record strands). Say so
-        // instead of starting a turn that half works.
-        if let Ok(found) = self.store.schema_version()
-            && found > axel_store::SCHEMA_VERSION
-        {
-            let message = t!("a newer axel upgraded the database (schema {found}, this host knows {known}): restart this session", found = found, known = axel_store::SCHEMA_VERSION).to_string();
-            self.line(RED, "✖", &message);
-            return (error_reply(message), Action::None);
+        // writes are refused (and a permission it can't record strands). Say
+        // so instead of starting a turn that half works.
+        if let Some(reply) = self.schema_upgraded_reply() {
+            return (reply, Action::None);
         }
         let command = self.command_body(&text, from.as_ref());
         if self.command_rejects_files(command, &attachments) {
@@ -1530,6 +1577,10 @@ impl<W: Write> Host<W> {
         let Some(pos) = self.queue.iter().position(|q| q.item_id == item_id) else {
             return (error_reply("that message is no longer queued"), Action::None);
         };
+        // It stays queued, for the host that takes over after a restart.
+        if let Some(reply) = self.schema_upgraded_reply() {
+            return (reply, Action::None);
+        }
         let queued = &self.queue[pos];
         let command = self.command_body(&queued.text, queued.from.as_ref());
         if self.command_rejects_files(command, &queued.files) {

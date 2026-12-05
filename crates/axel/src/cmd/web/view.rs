@@ -79,7 +79,20 @@ fn live(s: &LiveSession) -> Value {
         "mode": s.mode.as_str(),
         "host": s.host,
         "last_reply_at": s.last_reply_at,
+        "host_schema": host_schema(s.host_schema),
     })
+}
+
+/// How a session's host build compares with the database, for the page:
+/// `{state: "current" | "stale" | "unknown", host?, database?}`, or null
+/// when there is no local managed host to compare.
+pub(super) fn host_schema(h: Option<axel_store::HostSchema>) -> Value {
+    match h {
+        None => Value::Null,
+        Some(axel_store::HostSchema::Current) => json!({ "state": "current" }),
+        Some(axel_store::HostSchema::Stale { host, database }) => json!({ "state": "stale", "host": host, "database": database }),
+        Some(axel_store::HostSchema::Unknown) => json!({ "state": "unknown" }),
+    }
 }
 
 fn item(it: &ThreadItem) -> Value {

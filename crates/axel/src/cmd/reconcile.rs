@@ -179,6 +179,7 @@ mod tests {
             started_at,
             ended_at: None,
             ended_reason: None,
+            host_schema: None,
         }
     }
 

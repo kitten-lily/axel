@@ -1478,7 +1478,7 @@ fn move_here(ctx: &Ctx, s: &axel_store::Session, agent: &axel_store::Agent, from
 /// Stop a session running on this machine, and close its Rex pane.  Each
 /// step is best effort: the caller ends the session's row regardless, and a
 /// host that doesn't answer or a pane already closed has nothing left to stop.
-fn stop_local(ctx: &Ctx, s: &axel_store::Session) {
+pub(super) fn stop_local(ctx: &Ctx, s: &axel_store::Session) {
     if s.state == axel_store::SessionState::Paused { let _ = super::process_control::resume(ctx, s); }
     if let Some(sock) = &s.socket_path {
         let _ = socket::send(sock, &socket::Command::Stop);

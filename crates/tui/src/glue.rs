@@ -731,6 +731,7 @@ fn agent_states(
 /// The thread's live sessions of its agents, with the host each runs on when it isn't this machine.
 fn live_sessions(store: &Store, names: &mut Names, sessions: &[Session], agent_pks: &[String]) -> Result<Vec<LiveSession>> {
     let local_env = store.local_environment().map_err(se)?.id;
+    let database = store.schema_version().map_err(se)?;
     Ok(sessions
         .iter()
         .filter(|s| s.ended_at.is_none() && agent_pks.contains(&s.agent_pubkey))
@@ -745,6 +746,8 @@ fn live_sessions(store: &Store, names: &mut Names, sessions: &[Session], agent_p
                 store.environment(&s.environment_id).ok().flatten().map_or_else(|| s.environment_label.clone(), |e| e.label)
             }),
             last_reply_at: None,
+            // Recorded on this machine only.
+            host_schema: if s.environment_id == local_env { s.host_schema_state(database) } else { None },
         })
         .collect())
 }

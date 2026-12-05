@@ -800,6 +800,43 @@ pub struct Session {
     pub started_at: i64,
     pub ended_at: Option<i64>,
     pub ended_reason: Option<String>,
+    /// Local-only: the [`crate::SCHEMA_VERSION`] its managed host was built
+    /// with, recorded with its socket.  `None` before that, or for a host
+    /// built before hosts reported it.
+    #[serde(default)]
+    pub host_schema: Option<i64>,
+}
+
+/// How a live managed session's host compares with the database it writes
+/// to.  Read from what the host recorded when it started, so it is known
+/// even when a stale host can no longer write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostSchema {
+    /// Built for this schema.
+    Current,
+    /// Built for an older schema: a newer axel migrated the database since,
+    /// and the host no longer writes.  Restart it (`axel session restart`).
+    Stale { host: i64, database: i64 },
+    /// Its host recorded a socket but no schema: built before hosts reported it.
+    Unknown,
+}
+
+impl Session {
+    /// How this session's host compares with a database at schema
+    /// `database`.  `None` when it is no live managed session, or its host
+    /// hasn't recorded its socket yet.  `host_schema` is local-only: ask
+    /// about this machine's sessions.
+    pub fn host_schema_state(&self, database: i64) -> Option<HostSchema> {
+        if self.runtime != SessionRuntime::Managed || self.ended_at.is_some() || self.state == SessionState::Ended {
+            return None;
+        }
+        match self.host_schema {
+            Some(host) if host < database => Some(HostSchema::Stale { host, database }),
+            Some(_) => Some(HostSchema::Current),
+            None if self.socket_path.is_some() => Some(HostSchema::Unknown),
+            None => None,
+        }
+    }
 }
 
 /// Input for [`crate::Store::start_session`].
