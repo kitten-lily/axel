@@ -213,6 +213,7 @@ dependencies = [
  "anyhow",
  "dirs",
  "indexmap 2.14.2",
+ "libc",
  "serde",
  "serde_json",
  "serde_norway",

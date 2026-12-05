@@ -5,7 +5,8 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
 };
 
 use crate::{Error, config::AXEL_MD};
@@ -328,23 +329,70 @@ fn add_worktree(root: &Path, branch: &str, dest: &Path, create_branch: bool) -> 
     Ok(())
 }
 
+const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+const FETCH_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 /// Fetch only the requested branch without changing the configured refspec.
 fn fetch_branch(root: &Path, remote: &str, branch: &str, tracking: &str) -> bool {
     eprintln!("fetching {branch} from {remote}");
     let refspec = format!("refs/heads/{branch}:{tracking}");
-    Command::new("git")
+    let mut command = Command::new("git");
+    command
         .current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "false")
-        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=10")
         .args([
             "-c", "credential.interactive=false",
             "-c", "http.lowSpeedLimit=1",
             "-c", "http.lowSpeedTime=10",
             "fetch", "--no-tags", "--", remote, &refspec,
-        ])
-        .output()
-        .is_ok_and(|output| output.status.success())
+        ]);
+    if std::env::var_os("GIT_SSH_COMMAND").is_none()
+        && std::env::var_os("GIT_SSH").is_none()
+        && run_git(root, ["config", "--get", "core.sshCommand"]).is_err()
+    {
+        command.env(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2",
+        );
+    }
+
+    run_fetch(&mut command, FETCH_TIMEOUT)
+}
+
+fn run_fetch(command: &mut Command, timeout: Duration) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let Ok(mut child) = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(FETCH_POLL_INTERVAL),
+            _ => {
+                stop_fetch(&mut child);
+                return false;
+            }
+        }
+    }
+}
+
+fn stop_fetch(child: &mut Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = i32::try_from(child.id()) {
+        // SAFETY: this live, unreaped child leads the group created by run_fetch.
+        if unsafe { libc::killpg(pid, libc::SIGKILL) } == 0 {
+            let _ = child.wait();
+            return;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Symlink the repo's `AXEL.md` into the worktree at `dest` when it has none (the
@@ -450,6 +498,16 @@ mod tests {
         run_git(&repo, ["config", "branch.feat.merge", "refs/heads/review"]).unwrap();
         run_git(&repo, ["update-ref", "refs/remotes/fork/review", "HEAD"]).unwrap();
         assert_eq!(remote_branch(&repo, "feat", true).as_deref(), Some("refs/remotes/fork/review"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_fetch_stops_at_its_deadline() {
+        let start = Instant::now();
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30 & wait"]);
+        assert!(!run_fetch(&mut command, Duration::from_millis(100)));
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
