@@ -554,6 +554,7 @@ type PromptFuture = Pin<Box<dyn Future<Output = Result<acp::PromptResponse, acp:
 /// What the loop must do after a command was handled.
 enum Action {
     None,
+    /// A prompt already admitted (`Host::admit_turn`): start its turn.
     StartPrompt(String, Vec<PathBuf>, Option<Sender>),
     SetMode(RuntimeMode),
     /// Send this prompt (in `steering`) into the running turn.
@@ -821,6 +822,9 @@ struct Host<W: Write> {
     events: mpsc::UnboundedSender<Event>,
     /// When Antigravity's quota was last read (or a read started).
     agy_usage_read: Option<Instant>,
+    /// The newer schema a migration took the database to, once this host
+    /// has seen (and said) it: from then on its program status stays `error`.
+    schema_upgraded_to: Option<i64>,
 }
 
 impl<W: Write> Host<W> {
@@ -876,6 +880,7 @@ impl<W: Write> Host<W> {
             seen_through: None,
             events,
             agy_usage_read: None,
+            schema_upgraded_to: None,
         }
     }
 
@@ -895,8 +900,52 @@ impl<W: Write> Host<W> {
     }
 
     /// A store write that failed: said in the pane, the session goes on.
+    /// Once a newer axel has migrated the database every write fails the
+    /// same way, so that is said once ([`Host::schema_upgraded`]) instead.
     fn store_failed(&mut self, error: &dyn std::fmt::Display) {
+        if self.schema_upgraded() {
+            return;
+        }
         self.line(RED, "✖", &t!("store: {error}", error = error));
+    }
+
+    /// Whether a newer axel has migrated the database since this host opened
+    /// it.  The store then refuses every write (its SQL is for the old
+    /// schema), and the host starts no more turns.  The first time, it says
+    /// so in its pane and to the terminal (OSC 7501 `error`): it can't put
+    /// that on the thread.  `axel session ls` and the dashboards see it from
+    /// the schema this host recorded when it started.
+    fn schema_upgraded(&mut self) -> bool {
+        let found = match self.store.check_schema() {
+            Err(axel_store::Error::SchemaUpgraded { found, .. }) => found,
+            _ => return false,
+        };
+        if self.schema_upgraded_to.is_none() {
+            self.schema_upgraded_to = Some(found);
+            let message = self.schema_upgraded_message(found);
+            self.line(RED, "✖", &message);
+            self.program_status(axel_rex::osc::State::Error, None, &message);
+        }
+        true
+    }
+
+    fn schema_upgraded_message(&self, found: i64) -> String {
+        t!(
+            "a newer axel upgraded the database (schema {found}, this host knows {known}): this host writes nothing and starts no turns; restart it with `axel session restart {session}`",
+            found = found,
+            known = axel_store::SCHEMA_VERSION,
+            session = self.cfg.session_id,
+        )
+        .to_string()
+    }
+
+    /// The reply to a prompt a stale host won't take.
+    fn schema_upgraded_reply(&mut self) -> Option<Reply> {
+        if !self.schema_upgraded() {
+            return None;
+        }
+        let found = self.schema_upgraded_to.expect("set as the upgrade is seen");
+        Some(error_reply(self.schema_upgraded_message(found)))
     }
 
     /// A desktop notification (OSC 9) for the terminal the host runs in, when
@@ -913,7 +962,19 @@ impl<W: Write> Host<W> {
     /// Report this session's state to the terminal its pane runs in, as an
     /// OSC 7501 Program Status record (revision 0.4).  Each report replaces the
     /// record whole, so `app` and `title` (the agent's name) go in every one.
+    ///
+    /// A stale host ([`Host::schema_upgraded`]) reports `error` with its
+    /// restart command whatever else happens (a turn ending, say), until it
+    /// clears the record as it exits.
     fn program_status(&mut self, state: axel_rex::osc::State, kind: Option<axel_rex::osc::Kind>, msg: &str) {
+        let stale = match self.schema_upgraded_to {
+            Some(found) if state != axel_rex::osc::State::Clear => Some(self.schema_upgraded_message(found)),
+            _ => None,
+        };
+        let (state, kind, msg) = match &stale {
+            Some(message) => (axel_rex::osc::State::Error, None, message.as_str()),
+            None => (state, kind, msg),
+        };
         let title = match self.store.agent_by_pubkey(&self.cfg.agent_pubkey) {
             Ok(Some(a)) => a.name,
             _ => std::env::var("AXEL_AGENT_NAME").unwrap_or_else(|_| "agent".into()),
@@ -949,7 +1010,9 @@ impl<W: Write> Host<W> {
         match self.setup(cx).await {
             Ok(Some((text, files))) => {
                 let from = self.cfg.initial_from.clone();
-                in_flight = Some(self.start_turn(cx, text, files, from));
+                if self.admit_turn(&text, &files, from.as_ref(), None) {
+                    in_flight = Some(self.start_turn(cx, text, files, from));
+                }
             }
             Ok(None) => {}
             Err(e) => {
@@ -1025,6 +1088,8 @@ impl<W: Write> Host<W> {
 
     /// A prompt the turn couldn't take (it ended meanwhile) waits in the
     /// queue: start it once no turn is running.
+    /// Not on a stale host: admission fails ([`Host::take_queued`]), and the
+    /// prompts stay queued, and pending on the thread.
     fn start_queued(&mut self, cx: &ConnectionTo<Agent>, in_flight: &mut Option<PromptFuture>) {
         if in_flight.is_none()
             && let Some((text, files, from)) = self.take_queued(None)
@@ -1474,20 +1539,21 @@ impl<W: Write> Host<W> {
             return (error_reply("empty prompt"), Action::None);
         }
         // A newer axel migrated the database after this host opened it: its
-        // writes now fail (and a permission it can't record strands). Say so
-        // instead of starting a turn that half works.
-        if let Ok(found) = self.store.schema_version()
-            && found > axel_store::SCHEMA_VERSION
-        {
-            let message = t!("a newer axel upgraded the database (schema {found}, this host knows {known}): restart this session", found = found, known = axel_store::SCHEMA_VERSION).to_string();
-            self.line(RED, "✖", &message);
-            return (error_reply(message), Action::None);
+        // writes are refused (and a permission it can't record strands). Say
+        // so instead of queueing or steering into a turn that half works.  A
+        // new turn is refused by its admission (`admit_turn`), whose write
+        // the store checks under its lock.
+        if in_turn && let Some(reply) = self.schema_upgraded_reply() {
+            return (reply, Action::None);
         }
         let command = self.command_body(&text, from.as_ref());
         if self.command_rejects_files(command, &attachments) {
             return (error_reply(t!("this command cannot take attachments")), Action::None);
         }
         if !in_turn {
+            if !self.admit_turn(&text, &attachments, from.as_ref(), None) {
+                return (self.stale_reply(), Action::None);
+            }
             return (Reply::Ok, Action::StartPrompt(text, attachments, from));
         }
         // Ordinary owner prompts can steer. Commands and agent messages
@@ -1530,6 +1596,11 @@ impl<W: Write> Host<W> {
         let Some(pos) = self.queue.iter().position(|q| q.item_id == item_id) else {
             return (error_reply("that message is no longer queued"), Action::None);
         };
+        // It stays queued, for the host that takes over after a restart.
+        // (Out of a turn, `take_queued` refuses it at admission.)
+        if in_turn && let Some(reply) = self.schema_upgraded_reply() {
+            return (reply, Action::None);
+        }
         let queued = &self.queue[pos];
         let command = self.command_body(&queued.text, queued.from.as_ref());
         if self.command_rejects_files(command, &queued.files) {
@@ -1539,7 +1610,9 @@ impl<W: Write> Host<W> {
             return (error_reply(t!("slash commands run after the current turn")), Action::None);
         }
         if !in_turn {
-            let (text, files, from) = self.take_queued(Some(pos)).expect("position checked");
+            let Some((text, files, from)) = self.take_queued(Some(pos)) else {
+                return (self.stale_reply(), Action::None);
+            };
             return (Reply::Ok, Action::StartPrompt(text, files, from));
         }
         // Into the running turn, rather than cancelling it.
@@ -1850,11 +1923,64 @@ impl<W: Write> Host<W> {
         let pos = pos.or_else(|| self.queue.iter().position(|q| {
             !self.command_rejects_files(self.command_body(&q.text, q.from.as_ref()), &q.files)
         }))?;
-        let q = self.queue.remove(pos)?;
-        if let Err(e) = self.store.delete_item(&q.item_id) {
-            self.store_failed(&e);
+        // Its pending item becomes the turn's message in one write; refused,
+        // the prompt stays queued (and pending on the thread).
+        let (text, files, from, item_id) = {
+            let q = &self.queue[pos];
+            (q.text.clone(), q.files.clone(), q.from.clone(), q.item_id.clone())
+        };
+        if !self.admit_turn(&text, &files, from.as_ref(), Some(&item_id)) {
+            return None;
         }
-        Some((q.text, q.files, q.from))
+        self.queue.remove(pos).expect("position checked");
+        Some((text, files, from))
+    }
+
+    /// Admit the next turn: store its prompt as the thread's user message.
+    /// That write is the admission.  The store checks the schema under its
+    /// write lock, so once a newer axel has migrated the database the turn
+    /// is refused here, before anything reaches the agent.  A queued prompt's
+    /// pending item (`replacing`) is removed in the same transaction, and any
+    /// failure refuses it: it stays queued and pending, and is tried again
+    /// after the next event, so the thread never shows a sent prompt as
+    /// waiting.  For a new prompt another store failure is said and the turn
+    /// goes ahead, as before.  Every turn is admitted before
+    /// [`Host::start_turn`] sends it.
+    fn admit_turn(&mut self, text: &str, files: &[PathBuf], from: Option<&Sender>, replacing: Option<&str>) -> bool {
+        let paths = attach::attachment_paths(files);
+        let mut content = json!({ "text": text, "attachments": paths });
+        if let Some(f) = from {
+            content["from"] = json!(f.pubkey);
+        }
+        let item = NewItem {
+            session_id: self.cfg.session_id.clone(),
+            thread_id: self.cfg.thread_id.clone(),
+            turn: self.turn + 1,
+            kind: ItemKind::UserMessage,
+            status: Some(ItemStatus::Completed),
+            ref_id: None,
+            content,
+        };
+        let stored = match replacing {
+            Some(old) => self.store.replace_item(old, &item),
+            None => self.store.push_item(&item),
+        };
+        match stored {
+            Ok(_) => true,
+            Err(axel_store::Error::SchemaUpgraded { .. }) => {
+                self.schema_upgraded();
+                false
+            }
+            Err(e) => {
+                self.store_failed(&e);
+                replacing.is_none()
+            }
+        }
+    }
+
+    /// The reply to a prompt whose turn wasn't admitted.
+    fn stale_reply(&mut self) -> Reply {
+        self.schema_upgraded_reply().unwrap_or_else(|| error_reply("the store refused the prompt"))
     }
 
     /// Return this turn's answer to the agent whose message started it, with
@@ -1966,16 +2092,8 @@ impl<W: Write> Host<W> {
         self.turn_started = Instant::now();
         self.turn_user_text = text.clone();
         self.turn_from = from.clone();
-        // Publish before Git snapshots or context preparation: the message
-        // view must not wait for repository I/O to acknowledge what was typed.
-        let paths = attach::attachment_paths(&files);
-        let mut content = json!({ "text": text, "attachments": paths });
-        if let Some(f) = &from {
-            content["from"] = json!(f.pubkey);
-        }
-        if let Err(e) = self.push(ItemKind::UserMessage, Some(ItemStatus::Completed), None, content) {
-            self.store_failed(&e);
-        }
+        // Its message was published at admission (`admit_turn`), before Git
+        // snapshots or context preparation.
         // The thread shows the message as written; the agent also reads who
         // wrote it, and first what it missed on the thread.
         let wire_text = if let Some(command) = self.command_body(&text, from.as_ref()) {

@@ -705,8 +705,8 @@ mod tests {
     fn thread_view_empty_timeline_hints() {
         use super::thread_view::empty_hint;
         use crate::model::{LiveSession, ThreadData};
-        let managed = LiveSession { id: "S1".into(), agent_name: "Atlas".into(), managed: true, started_at: 1, mode: Default::default(), host: None, last_reply_at: None };
-        let pane = LiveSession { id: "S2".into(), agent_name: "Nova".into(), managed: false, started_at: 1, mode: Default::default(), host: None, last_reply_at: None };
+        let managed = LiveSession { id: "S1".into(), agent_name: "Atlas".into(), managed: true, started_at: 1, mode: Default::default(), host: None, last_reply_at: None, host_schema: None };
+        let pane = LiveSession { id: "S2".into(), agent_name: "Nova".into(), managed: false, started_at: 1, mode: Default::default(), host: None, last_reply_at: None, host_schema: None };
         let base = ThreadData { last_agent_name: Some("Atlas".into()), ..Default::default() };
         assert_eq!(empty_hint(&ThreadData { live_sessions: vec![managed.clone()], ..base.clone() }), "Waiting for the agent…");
         assert_eq!(

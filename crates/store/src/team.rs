@@ -273,7 +273,7 @@ impl Store {
         if taken {
             return Err(Error::Conflict(format!("a team named {:?} already exists", team.name)));
         }
-        write_team(&self.conn, &team)?;
+        self.write(|conn| write_team(conn, &team))?;
         debug_assert_eq!(self.team(&team.team_id)?.as_ref(), Some(&team));
         Ok(team)
     }
@@ -289,7 +289,7 @@ impl Store {
         out.updated_at = team.updated_at.saturating_add(1).max(now());
         out.updated_id = None;
         self.check_local_team(&out)?;
-        write_team(&self.conn, &out)?;
+        self.write(|conn| write_team(conn, &out))?;
         assert!(out.updated_at > team.updated_at, "an edit is newer than what it changes");
         Ok(out)
     }
@@ -298,7 +298,7 @@ impl Store {
     /// policy and skills stop applying.  The row stays.
     pub fn archive_team(&self, team_id: &str) -> Result<Team, Error> {
         let at = now();
-        let changed = self.conn.execute(
+        let changed = self.exec(
             "UPDATE teams SET archived_at = COALESCE(archived_at, ?2), updated_at = MAX(updated_at + 1, ?2), updated_id = NULL
              WHERE team_id = ?1",
             params![team_id, at],

@@ -77,7 +77,7 @@ let shown = [];
 function renderMessages() {
   $("title").textContent = thread.title;
   document.title = `${thread.title} · Axel`;
-  $("live").innerHTML = thread.agents.map(liveHtml).join("");
+  $("live").innerHTML = thread.agents.map(liveHtml).join("") + hostSchemaHtml(thread.live);
   const timeline = $("timeline");
   let column = timeline.firstElementChild;
   if (!column) {
@@ -106,6 +106,18 @@ function liveHtml(a) {
   const state = a.state === "working" ? spinner() : a.state === "blocked" ? '<span class="state fg c-yellow">!</span>' : "";
   return `<span class="${cc(a)}"><span class="fg">${esc(a.name)}</span> ${state}</span>`;
 }
+
+// A live session whose host is older than the database writes nothing and
+// starts no turns: say so, with the command that fixes it.  A host whose
+// build is unknown (from before hosts reported it) is named too.
+function hostSchemaHtml(live) {
+  const stale = live.find((s) => s.host_schema && s.host_schema.state === "stale");
+  if (stale) return `<span class="state fg c-red">${esc(stale.agent)}'s host is older than the database: axel session restart ${esc(stale.id)}</span>`;
+  const unknown = live.find((s) => s.host_schema && s.host_schema.state === "unknown");
+  return unknown ? `<span class="state">${esc(unknown.agent)}'s host build is unknown</span>` : "";
+}
+
+const hostSchemaNote = (h) => !h ? "" : h.state === "stale" ? ` · <span class="fg c-red">stale host (schema ${h.host} &lt; ${h.database})</span>` : h.state === "unknown" ? " · host build unknown" : "";
 
 // Replace the children of `column` from the first block that differs.
 function patch(column, blocks) {
@@ -692,7 +704,7 @@ function renderControls() {
     const where = s.host ? ` on ${esc(s.host)}` : "";
     return `<div class="session ${s.live ? "" : "ended"}">
       ${usageStrip(s.agent, s, s.tokens, s.cost_usd, s.context, s.state)}
-      <div class="session-detail dim">${esc(s.runs)}${where} · ${esc(s.state)} · ${sessionsLine(s.turns, "turn", "turns")} · ${s.tool_calls} calls · ${esc(s.duration)}</div></div>`;
+      <div class="session-detail dim">${esc(s.runs)}${where} · ${esc(s.state)}${hostSchemaNote(s.host_schema)} · ${sessionsLine(s.turns, "turn", "turns")} · ${s.tool_calls} calls · ${esc(s.duration)}</div></div>`;
   }).join("");
   const totals = `<span><b>${compact(d.tokens)}</b> tokens</span><span>${money(d.cost_usd)}</span><span>${sessionsLine(d.turns, "turn", "turns")}</span><span>${d.tool_calls} calls</span><span>${sessionsLine(d.files_changed, "file", "files")}</span>`;
   $("controls-body").innerHTML = `

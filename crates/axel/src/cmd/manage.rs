@@ -321,6 +321,8 @@ struct Known {
     statuses: HashMap<String, axel_store::Status>,
     contexts: HashMap<String, (i64, i64)>,
     local_env: String,
+    /// The database's schema, which hosts' builds are compared with.
+    database: i64,
     now: i64,
 }
 
@@ -331,6 +333,7 @@ impl Known {
             statuses: store.statuses()?.into_iter().map(|s| (s.session_id.clone(), s)).collect(),
             contexts: store.session_contexts()?.into_iter().map(|c| (c.session_id, (c.used, c.size))).collect(),
             local_env: store.local_environment()?.id,
+            database: store.schema_version()?,
             now,
         })
     }
@@ -356,6 +359,8 @@ fn session_row(store: &axel_store::Store, known: &Known, turns: &[axel_store::Tu
         runs,
         state: session_status(s, known.statuses.get(&s.id)),
         live: s.ended_at.is_none(),
+        // Recorded on this machine only.
+        host_schema: if host.is_none() { s.host_schema_state(known.database) } else { None },
         host,
         turns: count(mine.len()),
         tool_calls: mine.iter().map(|x| x.summary.tool_calls).sum(),

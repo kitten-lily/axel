@@ -898,7 +898,11 @@ fn mode_spans(v: &ThreadView) -> Vec<Span<'static>> {
             Span::styled(" · ".to_string(), theme::dim()),
         ]);
     }
-    let Some(s) = v.mode_session() else { return target.unwrap_or_default() };
+    let Some(s) = v.mode_session() else {
+        let mut spans = target.unwrap_or_default();
+        spans.extend(host_schema_warning(&v.data.live_sessions));
+        return spans;
+    };
     let (label, color) = match s.mode {
         crate::model::RuntimeMode::Autopilot => (t!("⏵⏵ autopilot on"), theme::ACCENT),
         crate::model::RuntimeMode::Edits => (t!("⏵⏵ accept edits on"), Color::Indexed(141)),
@@ -910,7 +914,21 @@ fn mode_spans(v: &ThreadView) -> Vec<Span<'static>> {
     if let Some(h) = &s.host {
         spans.push(Span::styled(format!(" · {}", t!("{agent} on {host}", agent = s.agent_name, host = h)), theme::accent()));
     }
+    spans.extend(host_schema_warning(&v.data.live_sessions));
     spans
+}
+
+/// A live session whose host is older than the database writes nothing and
+/// starts no turns: say so, with the command that fixes it.  A host whose
+/// build is unknown (from before hosts reported it) is named too.
+fn host_schema_warning(live: &[crate::model::LiveSession]) -> Option<Span<'static>> {
+    use crate::model::HostSchema;
+    if let Some(s) = live.iter().find(|s| matches!(s.host_schema, Some(HostSchema::Stale { .. }))) {
+        let text = t!("{agent}'s host is older than the database: axel session restart {session}", agent = s.agent_name, session = s.id);
+        return Some(Span::styled(format!(" · {text}"), theme::danger()));
+    }
+    let s = live.iter().find(|s| s.host_schema == Some(HostSchema::Unknown))?;
+    Some(Span::styled(format!(" · {}", t!("{agent}'s host build is unknown", agent = s.agent_name)), theme::dim()))
 }
 
 /// The footer's "(shift+tab to cycle)", the first thing to go when it's tight.
@@ -1127,4 +1145,21 @@ fn render_composer_footer(frame: &mut Frame, v: &ThreadView, footer: Rect) {
     frame.render_widget(Paragraph::new(Line::from(left)), footer);
     let right_width = (cells(right.width()) + 1).min(footer.width);
     frame.render_widget(Paragraph::new(right), Rect::new(footer.x + footer.width - right_width, footer.y, right_width.saturating_sub(1), 1));
+}
+
+#[cfg(test)]
+mod host_schema_tests {
+    use super::host_schema_warning;
+    use crate::model::{HostSchema, LiveSession};
+
+    #[test]
+    fn the_footer_names_a_stale_host_before_an_unknown_one() {
+        let live = |id: &str, name: &str, host_schema| LiveSession { id: id.into(), agent_name: name.into(), managed: true, started_at: 0, mode: crate::model::RuntimeMode::Autopilot, host: None, last_reply_at: None, host_schema };
+        let text = |sessions: &[LiveSession]| host_schema_warning(sessions).map(|s| s.content.into_owned());
+        assert_eq!(text(&[live("S1", "atlas", Some(HostSchema::Current)), live("S2", "nova", None)]), None);
+        let unknown = live("S1", "atlas", Some(HostSchema::Unknown));
+        assert_eq!(text(std::slice::from_ref(&unknown)).as_deref(), Some(" · atlas's host build is unknown"));
+        let stale = live("S2", "nova", Some(HostSchema::Stale { host: 18, database: 19 }));
+        assert_eq!(text(&[unknown, stale]).as_deref(), Some(" · nova's host is older than the database: axel session restart S2"));
+    }
 }

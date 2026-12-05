@@ -2003,8 +2003,32 @@
   zh-Hans: "斜杠命令会在当前轮次结束后运行"
 "this command cannot take attachments":
   zh-Hans: "此命令不能带附件"
-"a newer axel upgraded the database (schema {found}, this host knows {known}): restart this session":
-  zh-Hans: "更新版本的 axel 已升级数据库（架构 {found}，此主机只支持 {known}）：请重启此会话"
+"a newer axel upgraded the database (schema {found}, this host knows {known}): this host writes nothing and starts no turns; restart it with `axel session restart {session}`":
+  zh-Hans: "更新版本的 axel 已升级数据库（架构 {found}，此主机只支持 {known}）：此主机不再写入，也不再开始新轮次；请用 `axel session restart {session}` 重启它"
+"{n} session hosts are older than the database and write nothing: restart each with `axel session restart SESSION`":
+  zh-Hans: "{n} 个会话主机比数据库旧，不再写入：请用 `axel session restart SESSION` 逐个重启"
+"stale host (schema {host} < {database})":
+  zh-Hans: "主机过旧（架构 {host} < {database}）"
+"host schema unknown":
+  zh-Hans: "主机架构未知"
+"session {id} has ended; `axel thread resume {thread}` starts a new one":
+  zh-Hans: "会话 {id} 已结束；`axel thread resume {thread}` 会开始一个新会话"
+"session {id} is a pane session: it has no host to restart":
+  zh-Hans: "会话 {id} 是窗格会话：没有可重启的主机"
+"session {id} runs on {host}; restart it there":
+  zh-Hans: "会话 {id} 运行在 {host} 上；请在那里重启它"
+"session {id} has no conversation to continue yet":
+  zh-Hans: "会话 {id} 还没有可继续的对话"
+"the host of session {id} didn't stop; nothing was restarted":
+  zh-Hans: "会话 {id} 的主机没有停止；未重启任何内容"
+"stale":
+  zh-Hans: "过旧"
+"{agent}'s host is older than the database: axel session restart {session}":
+  zh-Hans: "{agent} 的主机比数据库旧：axel session restart {session}"
+"{agent}'s host build is unknown":
+  zh-Hans: "{agent} 的主机版本未知"
+"can't find the host process of session {id}, so it can't be stopped safely; end it with `axel session stop {id}`, then `axel thread resume {thread}`":
+  zh-Hans: "找不到会话 {id} 的主机进程，无法安全停止它；请先用 `axel session stop {id}` 结束它，再用 `axel thread resume {thread}`"
 "select all":
   zh-Hans: "全选"
 "Ctrl+D again deletes “{title}”":

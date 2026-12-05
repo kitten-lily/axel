@@ -76,12 +76,12 @@ impl Store {
     /// runs it here again.
     pub fn set_agent_host(&self, agent: &str, host_id: Option<&str>) -> Result<(), Error> {
         match host_id {
-            Some(h) => self.conn.execute(
+            Some(h) => self.exec(
                 "INSERT INTO agent_hosts (agent_pubkey, host_id) VALUES (?1, ?2)
                  ON CONFLICT(agent_pubkey) DO UPDATE SET host_id = ?2",
                 params![agent, h],
             )?,
-            None => self.conn.execute("DELETE FROM agent_hosts WHERE agent_pubkey = ?1", params![agent])?,
+            None => self.exec("DELETE FROM agent_hosts WHERE agent_pubkey = ?1", params![agent])?,
         };
         Ok(())
     }
@@ -105,7 +105,7 @@ impl Store {
     /// environment id, so sessions it starts (whose `session.start` names
     /// that id) are recognised as running there.
     pub fn put_host(&self, id: &str, label: &str, ssh_target: &str, host_pubkey: &str, rex_host: Option<&str>) -> Result<Environment, Error> {
-        self.conn.execute(
+        self.exec(
             "INSERT INTO environments (id, label, rex_host_id, is_local, created_at, ssh_target, host_pubkey)
              VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6)
              ON CONFLICT(id) DO UPDATE SET label = ?2, rex_host_id = ?3, ssh_target = ?5, host_pubkey = ?6",
@@ -145,10 +145,10 @@ impl Store {
     /// expire on their own; replicas keep the envelopes it signed.
     pub fn remove_host(&self, label: &str) -> Result<bool, Error> {
         let Some(h) = self.host(label)? else { return Ok(false) };
-        self.conn.execute("DELETE FROM peer_cursors WHERE peer = ?1", [&h.id])?;
-        self.conn.execute("DELETE FROM shared_threads WHERE peer = ?1", [&h.id])?;
-        self.conn.execute("DELETE FROM agent_hosts WHERE host_id = ?1", [&h.id])?;
-        self.conn.execute("DELETE FROM environments WHERE id = ?1 AND is_local = 0", [&h.id])?;
+        self.exec("DELETE FROM peer_cursors WHERE peer = ?1", [&h.id])?;
+        self.exec("DELETE FROM shared_threads WHERE peer = ?1", [&h.id])?;
+        self.exec("DELETE FROM agent_hosts WHERE host_id = ?1", [&h.id])?;
+        self.exec("DELETE FROM environments WHERE id = ?1 AND is_local = 0", [&h.id])?;
         Ok(true)
     }
 
@@ -165,7 +165,7 @@ impl Store {
             .find_map(|c| c.strip_prefix("created_at<"))
             .and_then(|v| v.parse::<i64>().ok())
             .ok_or_else(|| Error::Invalid("a delegation must expire".into()))?;
-        self.conn.execute(
+        self.exec(
             "INSERT OR REPLACE INTO delegations (signer_pubkey, thread_id, delegator_pubkey, deleg_tag_json, auth_tag_json, not_after)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
@@ -240,7 +240,7 @@ impl Store {
     }
 
     pub fn set_peer_cursor(&self, peer: &str, stream: SyncStream, cursor: i64) -> Result<(), Error> {
-        self.conn.execute(
+        self.exec(
             "INSERT INTO peer_cursors (peer, stream, cursor) VALUES (?1, ?2, ?3)
              ON CONFLICT(peer, stream) DO UPDATE SET cursor = MAX(cursor, ?3)",
             params![peer, stream.as_str(), cursor],
@@ -250,7 +250,7 @@ impl Store {
 
     /// Replicate `thread` to `peer` from now on.
     pub fn share_thread(&self, peer: &str, thread: &str) -> Result<(), Error> {
-        self.conn.execute("INSERT OR IGNORE INTO shared_threads (peer, thread_id) VALUES (?1, ?2)", params![peer, thread])?;
+        self.exec("INSERT OR IGNORE INTO shared_threads (peer, thread_id) VALUES (?1, ?2)", params![peer, thread])?;
         Ok(())
     }
 
@@ -338,7 +338,7 @@ impl Store {
     pub fn import_item_change(&self, change: &ItemChange) -> Result<(), Error> {
         match change {
             ItemChange::Upsert { item, .. } => {
-                self.conn.execute(
+                self.exec(
                     "INSERT INTO conversation_items (id, session_id, thread_id, seq, turn, at, kind, status, ref_id, content_json)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                      ON CONFLICT(id) DO UPDATE SET turn = ?5, at = ?6, kind = ?7, status = ?8, ref_id = ?9, content_json = ?10",
@@ -357,7 +357,7 @@ impl Store {
                 )?;
             }
             ItemChange::Delete { id, .. } => {
-                self.conn.execute("DELETE FROM conversation_items WHERE id = ?1", [id])?;
+                self.exec("DELETE FROM conversation_items WHERE id = ?1", [id])?;
             }
         }
         Ok(())

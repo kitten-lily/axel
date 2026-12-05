@@ -396,7 +396,7 @@ impl Store {
     /// Note how full a session's context window is (local-only: a snapshot
     /// that each report replaces, never shared).
     pub fn set_session_context(&self, session_id: &str, used: u64, size: u64) -> Result<(), Error> {
-        self.conn.execute(
+        self.exec(
             "INSERT INTO session_context (session_id, used, size, updated_at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (session_id) DO UPDATE SET used = excluded.used, size = excluded.size, updated_at = excluded.updated_at",
             params![session_id, sql_integer(used, "context tokens used")?, sql_integer(size, "context window size")?, now()],
@@ -406,7 +406,7 @@ impl Store {
 
     /// Remember where a pane session's turn stands (local-only; one row per session).
     pub fn put_turn_mark(&self, m: &TurnMark) -> Result<(), Error> {
-        self.conn.execute(
+        self.exec(
             "INSERT INTO turn_marks (session_id, ordinal, open, before_commit, before_tree, last_after_tree, user_text, authored_json, tool_calls, started_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT (session_id) DO UPDATE SET ordinal = excluded.ordinal, open = excluded.open,
@@ -432,7 +432,7 @@ impl Store {
     /// the harness's one account): each report replaces the last for that
     /// window (local-only).
     pub fn set_plan_limit(&self, harness: &Harness, account: &str, window: LimitWindow, used_pct: f64, resets_at: Option<i64>) -> Result<(), Error> {
-        self.conn.execute(
+        self.exec(
             "INSERT INTO plan_limits (harness, account, window, used_pct, resets_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (harness, account, window) DO UPDATE SET used_pct = excluded.used_pct, resets_at = excluded.resets_at, updated_at = excluded.updated_at",
             params![harness.as_str(), account, window.as_str(), used_pct.clamp(0.0, 100.0), resets_at, now()],
@@ -443,7 +443,7 @@ impl Store {
     /// Forget a plan window `harness`'s `account` no longer has (Antigravity
     /// reports a window `disabled`).  Nothing stored is no error.
     pub fn clear_plan_limit(&self, harness: &Harness, account: &str, window: LimitWindow) -> Result<(), Error> {
-        self.conn.execute(
+        self.exec(
             "DELETE FROM plan_limits WHERE harness = ?1 AND account = ?2 AND window = ?3",
             params![harness.as_str(), account, window.as_str()],
         )?;
@@ -504,16 +504,22 @@ impl Store {
     }
 
     /// Set (or clear) the local-only control socket of a managed session.
+    /// Setting it also records this build's [`crate::SCHEMA_VERSION`] as the
+    /// host's (`host_schema`), which `axel session ls` and the dashboards
+    /// compare with the database's; clearing it leaves that.
     pub fn set_session_socket(
         &self,
         session_id: &str,
         socket_path: Option<&Path>,
     ) -> Result<(), Error> {
-        let n = self.conn.execute(
-            "UPDATE sessions SET socket_path = ?2 WHERE id = ?1",
+        let n = self.exec(
+            "UPDATE sessions SET socket_path = ?2,
+                host_schema = CASE WHEN ?2 IS NULL THEN host_schema ELSE ?3 END
+             WHERE id = ?1",
             params![
                 session_id,
-                socket_path.map(|p| p.to_string_lossy().into_owned())
+                socket_path.map(|p| p.to_string_lossy().into_owned()),
+                crate::SCHEMA_VERSION
             ],
         )?;
         if n == 0 {
@@ -524,7 +530,7 @@ impl Store {
 
     /// Set the local-only transcript read offset of a session.
     pub fn set_transcript_offset(&self, session_id: &str, offset: u64) -> Result<(), Error> {
-        let n = self.conn.execute(
+        let n = self.exec(
             "UPDATE sessions SET transcript_offset = ?2 WHERE id = ?1",
             params![session_id, sql_integer(offset, "transcript offset")?],
         )?;

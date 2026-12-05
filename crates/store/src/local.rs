@@ -69,7 +69,7 @@ impl Store {
             ssh_target: None,
             host_pubkey: None,
         };
-        self.conn.execute(
+        self.exec(
             "INSERT INTO environments (id, label, rex_host_id, is_local, created_at) VALUES (?1, ?2, NULL, 1, ?3)",
             params![env.id, env.label, env.created_at],
         )?;
@@ -97,7 +97,7 @@ impl Store {
 
     /// Record the Rex `host_id` an environment is reachable as.
     pub fn set_environment_rex_host(&self, id: &str, rex_host_id: &str) -> Result<(), Error> {
-        let n = self.conn.execute(
+        let n = self.exec(
             "UPDATE environments SET rex_host_id = ?2 WHERE id = ?1",
             params![id, rex_host_id],
         )?;
@@ -147,7 +147,7 @@ impl Store {
     ) -> Result<Project, Error> {
         let path_str = path.to_string_lossy().into_owned();
         let has_axel_md = path.join("AXEL.md").is_file();
-        self.conn.execute(
+        self.exec(
             "INSERT INTO projects (id, environment_id, path, name, repo_key, axel_md_present, last_opened_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT (environment_id, path) DO UPDATE SET
@@ -524,7 +524,7 @@ impl Store {
         if !self.clashes_among(&named)?.is_empty() {
             return Err(Error::Conflict(format!("agent name {name:?} already exists")));
         }
-        self.conn.execute(
+        self.exec(
             "UPDATE agent_profiles SET name = ?2, updated_at = MAX(updated_at + 1, ?3), updated_id = NULL WHERE profile_id = ?1",
             params![profile_id, name, now()],
         )?;
@@ -557,7 +557,7 @@ impl Store {
 
     /// Set `last_seen_at = now`.
     pub fn touch_agent(&self, pk: &str) -> Result<(), Error> {
-        let n = self.conn.execute("UPDATE agents SET last_seen_at = ?2 WHERE pubkey = ?1", params![pk, now()])?;
+        let n = self.exec("UPDATE agents SET last_seen_at = ?2 WHERE pubkey = ?1", params![pk, now()])?;
         if n == 0 {
             return Err(Error::NotFound(format!("agent {pk}")));
         }
@@ -571,7 +571,7 @@ impl Store {
             ["name", "harness", "model", "effort", "skills_json", "prompt", "color", "runtime_mode"].contains(&column),
             "{column} is a profile column"
         );
-        let n = self.conn.execute(
+        let n = self.exec(
             &format!(
                 "UPDATE agent_profiles SET {column} = ?2, updated_at = MAX(updated_at + 1, ?3), updated_id = NULL
                  WHERE profile_id = (SELECT profile_id FROM agents WHERE pubkey = ?1)"
@@ -633,14 +633,14 @@ impl Store {
     /// as such on the next publish), and so is this instance.  The rows stay.
     pub fn archive_agent(&self, pk: &str) -> Result<(), Error> {
         let at = now();
-        let n = self.conn.execute(
+        let n = self.exec(
             "UPDATE agents SET archived_at = COALESCE(archived_at, ?2) WHERE pubkey = ?1",
             params![pk, at],
         )?;
         if n == 0 {
             return Err(Error::NotFound(format!("agent {pk}")));
         }
-        self.conn.execute(
+        self.exec(
             "UPDATE agent_profiles SET archived_at = COALESCE(archived_at, ?2), updated_at = MAX(updated_at + 1, ?2), updated_id = NULL
              WHERE profile_id = (SELECT profile_id FROM agents WHERE pubkey = ?1)",
             params![pk, at],

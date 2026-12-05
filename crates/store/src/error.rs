@@ -31,6 +31,15 @@ pub enum Error {
         backup: Option<PathBuf>,
     },
 
+    /// Another process migrated the open database past what this build
+    /// knows while it ran.  Nothing was written: the write would have used
+    /// SQL for the old schema.
+    #[error(
+        "a newer axel upgraded the database to schema {found} while this process (schema {supported}) ran, \
+         so nothing was written. Restart it on the new axel."
+    )]
+    SchemaUpgraded { found: i64, supported: i64 },
+
     /// Migration `version` in the database is not the one this build would
     /// apply (another branch's build migrated it).  It was left untouched.
     #[error(

@@ -300,7 +300,7 @@ impl Store {
     }
 
     pub fn set_agent_policy(&self, pubkey: &str, policy: &AgentPolicy) -> Result<(), Error> {
-        self.conn.execute(
+        self.exec(
             "INSERT INTO agent_policies (pubkey, reach_json, budget_json, updated_at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(pubkey) DO UPDATE SET reach_json = ?2, budget_json = ?3, updated_at = ?4",
             params![
@@ -363,7 +363,7 @@ impl Store {
     /// Record that `child` was summoned from `parent`; returns the child's depth.
     pub fn link_session(&self, child: &str, parent: &str) -> Result<u32, Error> {
         let depth = child_depth(self.session_depth(parent)?)?;
-        self.conn.execute(
+        self.exec(
             "INSERT OR REPLACE INTO session_links (session_id, parent_session_id, depth) VALUES (?1, ?2, ?3)",
             params![child, parent, depth],
         )?;

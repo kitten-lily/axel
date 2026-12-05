@@ -426,7 +426,7 @@ mod tests {
         let foreign = start(&other.id);
         let live = |id: &str, agent_name: &str, reply| LiveSession {
             id: id.into(), agent_name: agent_name.into(), managed: true, started_at: 1,
-            mode: RuntimeMode::default(), host: None, last_reply_at: Some(reply),
+            mode: RuntimeMode::default(), host: None, last_reply_at: Some(reply), host_schema: None,
         };
         let data = ThreadData {
             thread_id: thread.id,

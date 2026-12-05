@@ -60,6 +60,20 @@ open ──settle──▶ settled ──reopen──▶ open
 
 Live state (working, blocked, idle) is not stored on the thread: it comes from its sessions.
 
+### After upgrading Axel
+
+A managed session's host keeps running the `axel` it started with. When a newer `axel`
+upgrades the database, the old host stops writing, starts no new turns, and says so in its
+pane. `axel session ls`, the thread view's footer and the agents pane mark it as a
+**stale host** (or **host build unknown** for hosts started before Axel recorded it).
+Restart it on the new `axel`, keeping its conversation:
+
+```sh
+axel session restart <session>
+```
+
+Prompts still queued in the old host are not carried over: send them again.
+
 ## Every change is a signed event
 
 Under the hood a thread is a log of events, each signed by whoever made it: you, or one of

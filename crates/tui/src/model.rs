@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-pub use axel_store::{AgentColor, Declutter, Harness, RuntimeMode, StatusState};
+pub use axel_store::{AgentColor, Declutter, Harness, HostSchema, RuntimeMode, StatusState};
 
 /// A project the "Where?" step can pick.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -315,6 +315,10 @@ pub struct LiveSession {
     pub host: Option<String>,
     /// When its agent last replied on the thread (Unix ms).
     pub last_reply_at: Option<i64>,
+    /// How its host's build compares with the database (this machine's
+    /// managed sessions only): a stale host writes nothing and needs
+    /// `axel session restart`.
+    pub host_schema: Option<HostSchema>,
 }
 
 /// Everything the thread view shows, refreshed by the glue.

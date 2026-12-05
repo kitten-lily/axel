@@ -1780,9 +1780,102 @@ fn a_host_refuses_new_turns_once_a_newer_axel_upgraded_the_database() {
     f.store.connection().pragma_update(None, "user_version", axel_store::SCHEMA_VERSION + 1).unwrap();
     let reply = socket::send(&sock, &Command::Prompt { text: "again".into(), attachments: vec![], steer: false, from: None }).unwrap();
     let Reply::Error { message } = reply else { panic!("expected an error, got {reply:?}") };
-    assert!(message.contains("restart this session"), "{message}");
+    assert!(message.contains(&format!("axel session restart {}", f.session_id)), "{message}");
     assert_eq!(f.store.turns(&f.thread_id).unwrap().len(), 1, "no second turn started");
     f.store.connection().pragma_update(None, "user_version", axel_store::SCHEMA_VERSION).unwrap();
+    send_ok(&sock, Command::Stop);
+    host.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_host_older_than_the_database_stops_writing_mid_turn_and_says_so_once() {
+    let f = fixture(RuntimeMode::Autopilot, fake_harness(), Some("sleep-then-spend"));
+    let host = spawn_host(&f);
+    let sock = f.cfg.socket_path.clone();
+    wait_until("running", Duration::from_secs(10), || {
+        matches!(socket::send(&sock, &Command::Status), Ok(Reply::Status { state: SessionState::Running, turn: 1, .. }))
+    });
+    assert_eq!(f.store.get_session(&f.session_id).unwrap().unwrap().host_schema, Some(axel_store::SCHEMA_VERSION), "recorded with the socket");
+    let Reply::Queued { item_id: queued } =
+        socket::send(&sock, &Command::Prompt { text: "hello later".into(), attachments: vec![], steer: false, from: None }).unwrap()
+    else {
+        panic!("expected queued")
+    };
+    // A newer axel migrates the database mid-turn; the turn then reports
+    // limits and usage, ends, and would start the queued prompt.
+    f.store.connection().pragma_update(None, "user_version", axel_store::SCHEMA_VERSION + 1).unwrap();
+    send_ok(&sock, Command::Cancel);
+    wait_until("the turn to end", Duration::from_secs(20), || {
+        matches!(socket::send(&sock, &Command::Status), Ok(Reply::Status { state: SessionState::Running | SessionState::Idle, queued: 1, .. }))
+            && f.pane.text().contains("axel session restart")
+            && f.pane.text().contains("cancelled")
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(f.store.plan_limits().unwrap().is_empty(), "no limits written with stale SQL");
+    assert!(f.store.usage(&f.session_id).unwrap().is_none_or(|u| u.cost_usd_est == 0.0), "no usage written");
+    assert!(f.store.turns(&f.thread_id).unwrap().is_empty(), "no turn recorded");
+    // The queued prompt didn't start; it waits, pending on the thread, for the restarted host.
+    assert!(matches!(socket::send(&sock, &Command::Status), Ok(Reply::Status { turn: 1, queued: 1, .. })));
+    assert!(f.store.items(&f.session_id, 0, 100).unwrap().iter().any(|i| i.id == queued), "still pending");
+    let pane = f.pane.text();
+    assert_eq!(pane.matches("axel session restart").count(), 1, "said once:\n{pane}");
+    assert!(!pane.contains("store:"), "no stream of failed writes:\n{pane}");
+    let reports: Vec<&str> = pane.split("\x1b]7501;").skip(1).map(|r| r.split("\x1b\\").next().unwrap()).collect();
+    // The turn ending (done, idle) doesn't hide it: the record stays the
+    // restart notice while the host is up.
+    let last = reports.last().expect("program status reports");
+    assert!(last.starts_with("state=error") && !last.contains(":kind="), "the terminal keeps hearing it: {reports:?}");
+    let first_error = reports.iter().position(|r| r.starts_with("state=error")).unwrap();
+    assert!(reports[first_error..].iter().all(|r| r.starts_with("state=error")), "{reports:?}");
+    // A prompt or a send-now is refused the same way, and the queue keeps it.
+    let Reply::Error { message } =
+        socket::send(&sock, &Command::Steer { item_id: queued.clone() }).unwrap()
+    else {
+        panic!("a stale host takes no prompt")
+    };
+    assert!(message.contains("axel session restart"), "{message}");
+    send_ok(&sock, Command::Stop);
+    host.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_queued_prompt_whose_admission_fails_stays_queued_and_unsent() {
+    let f = fixture(RuntimeMode::Autopilot, fake_harness(), Some("sleep"));
+    let host = spawn_host(&f);
+    let sock = f.cfg.socket_path.clone();
+    wait_until("running", Duration::from_secs(10), || {
+        matches!(socket::send(&sock, &Command::Status), Ok(Reply::Status { state: SessionState::Running, turn: 1, .. }))
+    });
+    let Reply::Queued { item_id: queued } =
+        socket::send(&sock, &Command::Prompt { text: "hello later".into(), attachments: vec![], steer: false, from: None }).unwrap()
+    else {
+        panic!("expected queued")
+    };
+    // An ordinary store failure (not a newer schema) as the turn ends and
+    // the queued prompt would start.
+    f.store
+        .connection()
+        .execute_batch(&format!(
+            "CREATE TRIGGER refuse_admission BEFORE DELETE ON conversation_items WHEN OLD.id = '{queued}'
+             BEGIN SELECT RAISE(ABORT, 'write rejected'); END;"
+        ))
+        .unwrap();
+    send_ok(&sock, Command::Cancel);
+    wait_until("the turn to end", Duration::from_secs(20), || f.pane.text().contains("write rejected"));
+    let prompts = || std::fs::read_to_string(&f.cfg.log_path).unwrap_or_default().matches(r#""method":"session/prompt""#).count();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(matches!(socket::send(&sock, &Command::Status), Ok(Reply::Status { turn: 1, queued: 1, .. })), "still queued, no new turn");
+    assert_eq!(prompts(), 1, "only the first turn's prompt reached the agent");
+    let it = f.store.item(&queued).unwrap().expect("the pending item is kept");
+    assert_eq!(it.status, Some(ItemStatus::Pending));
+    assert_eq!(f.store.items(&f.session_id, 0, 100).unwrap().iter().filter(|i| i.content["text"] == "hello later").count(), 1, "no second copy");
+
+    // Once the store takes it, the next event starts it.
+    f.store.connection().execute_batch("DROP TRIGGER refuse_admission;").unwrap();
+    wait_until("the queued turn", Duration::from_secs(20), || {
+        matches!(socket::send(&sock, &Command::Status), Ok(Reply::Status { turn: 2, queued: 0, .. }))
+    });
+    assert!(f.store.item(&queued).unwrap().is_none(), "replaced by the turn's message");
     send_ok(&sock, Command::Stop);
     host.join().unwrap().unwrap();
 }

@@ -123,7 +123,7 @@ impl Store {
             )));
         }
         // Acquire the writer before reading: parallel hosts cannot upgrade stale WAL snapshots.
-        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let mut owed = Replays::default();
         let mut stored: Vec<Option<Stored>> = Vec::with_capacity(envs.len());
         for env in envs {
@@ -221,7 +221,7 @@ impl Store {
     /// `sessions.transcript_offset` values survive.
     pub fn rebuild_projections(&self) -> Result<(), Error> {
         // Acquire the writer before reading: parallel hosts cannot upgrade stale WAL snapshots.
-        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let offsets = snapshot_offsets(&tx, None)?;
         for table in PROJECTION_TABLES {
             tx.execute(&format!("DELETE FROM {table}"), [])?;
@@ -383,10 +383,10 @@ pub(crate) fn mark_rejected(conn: &Connection, id: &str, reason: &str) -> Result
     Ok(())
 }
 
-/// The local-only session columns (`transcript_offset`, `socket_path`) are in
-/// no envelope, so they are saved before a replay wipes the rows and restored
-/// afterwards.
-type LocalSessionState = HashMap<String, (i64, Option<String>)>;
+/// The local-only session columns (`transcript_offset`, `socket_path`,
+/// `host_schema`) are in no envelope, so they are saved before a replay wipes
+/// the rows and restored afterwards.
+type LocalSessionState = HashMap<String, (i64, Option<String>, Option<i64>)>;
 
 fn snapshot_offsets(
     conn: &Connection,
@@ -394,13 +394,14 @@ fn snapshot_offsets(
 ) -> Result<LocalSessionState, Error> {
     let mut out = HashMap::new();
     let mut st = conn.prepare(
-        "SELECT id, transcript_offset, socket_path FROM sessions
-         WHERE (?1 IS NULL OR thread_id = ?1) AND (transcript_offset <> 0 OR socket_path IS NOT NULL)",
+        "SELECT id, transcript_offset, socket_path, host_schema FROM sessions
+         WHERE (?1 IS NULL OR thread_id = ?1)
+           AND (transcript_offset <> 0 OR socket_path IS NOT NULL OR host_schema IS NOT NULL)",
     )?;
     let rows = st.query_map([thread_id], |r| {
         Ok((
             r.get::<_, String>(0)?,
-            (r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?),
+            (r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<i64>>(3)?),
         ))
     })?;
     for row in rows {
@@ -706,10 +707,10 @@ fn restore_local_session_state(
     saved: &LocalSessionState,
 ) -> Result<(), Error> {
     let mut statement = conn.prepare_cached(
-        "UPDATE sessions SET transcript_offset = ?2, socket_path = ?3 WHERE id = ?1",
+        "UPDATE sessions SET transcript_offset = ?2, socket_path = ?3, host_schema = ?4 WHERE id = ?1",
     )?;
-    for (id, (transcript_offset, socket_path)) in saved {
-        statement.execute(params![id, transcript_offset, socket_path])?;
+    for (id, (transcript_offset, socket_path, host_schema)) in saved {
+        statement.execute(params![id, transcript_offset, socket_path, host_schema])?;
     }
     Ok(())
 }

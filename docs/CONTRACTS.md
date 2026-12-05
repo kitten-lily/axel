@@ -125,6 +125,11 @@ impl Store {
     // open never loses data (ADR 0011): copies to schema_backup_path(path, v) before upgrading from v;
     // a newer database → SchemaTooNew { found, supported, backup } untouched; a migration recorded with
     // another build's fingerprint → SchemaDiverged untouched; orphaned -wal/-shm are renamed, not reused.
+    pub fn schema_version(&self) -> Result<i64, Error>;     // PRAGMA user_version now (another process may have migrated since open)
+    pub fn check_schema(&self) -> Result<(), Error>;        // SchemaUpgraded { found, supported } once user_version > SCHEMA_VERSION; latched:
+    // from then on it fails without reading. Every store write (write_tx, append, the local-column writers) runs
+    // it inside its BEGIN IMMEDIATE, under the write lock, so a migration can't commit between the check and the
+    // write: a process older than the database never writes with stale SQL (issue #26). Reads are not guarded.
 
     // ---- the log ----
     pub fn append(&self, env: &Envelope) -> Result<Appended, Error>;   // verify sig; INSERT OR IGNORE into events; authorize; project. Idempotent.
@@ -628,6 +633,7 @@ pub struct NewItem { pub session_id: String, pub thread_id: String, pub turn: i6
 impl Store {
     pub fn push_item(&self, item: &NewItem) -> Result<ConversationItem, Error>;
     pub fn update_item(&self, id: &str, status: Option<ItemStatus>, content_patch: Option<serde_json::Value>) -> Result<(), Error>;  // patch = shallow JSON merge; status and patch land in one statement
+    pub fn replace_item(&self, old_id: &str, item: &NewItem) -> Result<ConversationItem, Error>;  // delete old_id + push_item in one transaction (a queued prompt admitted as its turn's message)
     // push_item/update_item (and every other read-then-write store method) run in IMMEDIATE transactions:
     // a deferred one fails at once with SQLITE_BUSY when another connection wrote after its read.
     pub fn item_by_ref(&self, session_id: &str, ref_id: &str) -> Result<Option<ConversationItem>, Error>;
@@ -649,7 +655,16 @@ pub struct FileChange { pub path: String, pub old_path: Option<String>, pub stat
 pub struct TurnMark { pub session_id: String, pub ordinal: i64, pub open: bool, pub before_commit: Option<String>, pub before_tree: Option<String>, pub last_after_tree: Option<String>, pub user_text: String, pub authored: Vec<String>, pub tool_calls: i64, pub started_at: i64 /* unix ms */ }
 impl Store { pub fn turn_mark(&self, session_id: &str) -> Result<Option<TurnMark>, Error>; pub fn put_turn_mark(&self, m: &TurnMark) -> Result<(), Error>; }
 pub struct Turn { pub id: String, pub thread_id: String, pub session_id: String, pub from_pubkey: String, pub created_at: u64, pub summary: TurnSummary }
-// Session gains: pub runtime: SessionRuntime, pub socket_path: Option<PathBuf>
+// Session gains: pub runtime: SessionRuntime, pub socket_path: Option<PathBuf>, pub host_schema: Option<i64>
+// set_session_socket(Some) also records this build's SCHEMA_VERSION in the local column sessions.host_schema
+// (migration 19, additive); None leaves it. Both local columns survive rebuild_projections.
+pub enum HostSchema { Current, Stale { host: i64, database: i64 }, Unknown }
+impl Session {
+    pub fn host_schema_state(&self, database: i64) -> Option<HostSchema>;
+    // None: not a live managed session, or its host hasn't recorded its socket yet. Unknown: a host that
+    // recorded its socket but no schema (built before version reporting). Stale: host < database.
+    // host_schema is local-only: callers ask about this machine's sessions only.
+}
 ```
 `axel_inbox::kind::TURN = 40` ("turn"); `is_message(k)` stays `k < 20`.
 
@@ -937,6 +952,39 @@ paused session ends only if the host identity its pause recorded (pid and
 start time, `process_control::paused_host_alive`) no longer runs. The socket is per session, so unlike a pid it can't be
 reused by another process. A row younger than `HOST_READY_SECS_MAX` that has
 not yet recorded its socket is left alone. `axel session ls` reconciles first.
+
+## axel (bin) additions: stale session hosts (issue #26, phase 1)
+
+A host built before the database's schema writes nothing (`Store::check_schema`, see
+axel-store) and starts no turns. What it shows, and how it is restarted:
+
+```rust
+// axel-acp host: every turn is admitted before session/prompt by storing its UserMessage item (a queued
+// prompt: replace_item of its pending item; any failure leaves the item and the queue entry, sends
+// nothing, and is retried after the next event); that
+// write (checked under the store's lock) refusing with SchemaUpgraded refuses the turn: Prompt and
+// Steer reply Error { message } naming `axel session restart SESSION`, and a queued prompt stays
+// queued and pending. Mid-turn, Prompt and Steer are refused the same way. The first SchemaUpgraded
+// prints one pane line; from then on every OSC 7501 report is `error` with that message, until the
+// host clears it as it exits. Later store failures are not printed.
+// cli: SessionCommand::Restart { session: String }   // `axel session restart SESSION` (id or unique prefix)
+//   refuses an ended, pane, remote, or not-yet-started (no harness_session_id) session; lists the host's
+//   process tree (host, adapter, harness: process_control::HostTree; the host is the process whose
+//   arguments hold `session host SESSION`, whatever its binary is called) and refuses, starting nothing,
+//   when it finds none; stops the host (host::stop_local), waits ≤ 15 s until none of that tree runs
+//   and the socket refuses (a probe that can't tell doesn't count; else fails, starting nothing),
+//   ends it ("restarted"), then
+//   launches a managed session on the same thread and agent with resume = its harness_session_id and
+//   mode_cap = its runtime_mode, hosted as `thread spawn` would (detached outside Rex). Queued prompts
+//   in the old host are not carried over (phase 2).
+// `axel session ls`: a local session's line ends with `stale host (schema H < D)` or `host schema unknown`;
+//   any stale ones add a hint on stderr.
+// axel-tui: LiveSession gains pub host_schema: Option<HostSchema>; manage::SessionRow gains
+//   pub host_schema: Option<HostSchema> (state cell `stale`, or `STATE?` when unknown). The thread
+//   view footer names a stale host's agent with `axel session restart SESSION`, else an unknown one.
+// web pane: live[].host_schema and controls sessions[].host_schema =
+//   null | {state: "current"} | {state: "stale", host, database} | {state: "unknown"}.
+```
 
 ## axel-core
 

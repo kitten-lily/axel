@@ -20,7 +20,7 @@
 //!   `session_context`, `plan_limits`, `plan_accounts`, `turn_marks`, `native_usage_sources`,
 //!   `native_usage`, `model_requests`, `inspected_threads`, `thread_views`,
 //!   `agent_declutter`, `thread_agent_declutter`,
-//!   plus the `sessions.transcript_offset` column.
+//!   plus the `sessions.transcript_offset`, `socket_path` and `host_schema` columns.
 
 use rusqlite::Connection;
 
@@ -669,6 +669,14 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (thread_id, agent_pubkey)
     );
     "#,
+    // v19: the schema version a managed session's host was built with
+    // (issue #26), recorded with its socket.  Local-only, like `socket_path`.
+    // NULL for a host from before this column: its version is unknown.  The
+    // column is added by `post_migrate`, which also adds it at v2 so the
+    // re-projection there can carry it.
+    r#"
+    -- sessions.host_schema: see post_migrate.
+    "#,
 ];
 
 /// The SQL of migration `version` (1-based), for tests that stage a database by hand.
@@ -708,11 +716,16 @@ fn post_migrate(tx: &Connection, version: i64) -> Result<(), Error> {
         4 => post_migrate_v4(tx),
         // Re-project the threads that already hold usage, so `usage_log`
         // reflects the log.
-        6 => replay_threads_holding(tx, crate::kind::USAGE),
+        6 => {
+            // The replay carries the local session columns, this one too.
+            add_column_if_missing(tx, "sessions", "host_schema", "INTEGER")?;
+            replay_threads_holding(tx, crate::kind::USAGE)
+        }
         8 => add_column_if_missing(tx, "turns", "changes_json", "TEXT"),
         10 => add_column_if_missing(tx, "agents", "effort", "TEXT"),
         12 => add_column_if_missing(tx, "model_requests", "throttled", "INTEGER NOT NULL DEFAULT 0"),
         13 => crate::owner::fill_profile_owners(tx),
+        19 => add_column_if_missing(tx, "sessions", "host_schema", "INTEGER"),
         _ => Ok(()),
     }
 }
@@ -735,6 +748,7 @@ fn replay_threads_holding(tx: &Connection, kind: u32) -> Result<(), Error> {
 fn post_migrate_v2(tx: &Connection) -> Result<(), Error> {
     add_column_if_missing(tx, "sessions", "runtime", "TEXT NOT NULL DEFAULT 'pane'")?;
     add_column_if_missing(tx, "sessions", "socket_path", "TEXT")?;
+    add_column_if_missing(tx, "sessions", "host_schema", "INTEGER")?;
     // The projection below writes every column the current code knows.
     add_column_if_missing(tx, "turns", "changes_json", "TEXT")?;
     // Re-project every thread that already holds a turn envelope, so the
