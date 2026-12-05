@@ -79,8 +79,8 @@ pub(crate) fn host_schema_label(host: Option<HostSchema>) -> Option<String> {
     }
 }
 
-/// How long `axel session restart` waits for the old host to let go of its
-/// socket (and its conversation) before it starts the new one.
+/// How long `axel session restart` waits for the old host, its adapter and
+/// its harness to exit (letting go of the conversation) before it gives up.
 const RESTART_STOP_SECS_MAX: u64 = 15;
 
 /// `axel session restart SESSION`: stop a managed session's host and start a
@@ -101,10 +101,14 @@ fn restart(id: &str) -> Result<()> {
         bail!("{}", t!("session {id} runs on {host}; restart it there", id = s.id, host = s.environment_label));
     }
     let native = s.harness_session_id.clone().with_context(|| t!("session {id} has no conversation to continue yet", id = s.id))?;
+    // Listed before it is stopped: once the host exits, its adapter and
+    // harness are no longer its children, and they may still hold the
+    // conversation.  The new session opens it only once all of them are gone.
+    let tree = super::process_control::HostTree::of(&s.id)?;
     super::host::stop_local(&ctx, &s);
     let socket = s.socket_path.clone().unwrap_or_else(|| socket_path(&s.id));
     let started = std::time::Instant::now();
-    while super::reconcile::probe(&socket) == super::reconcile::Probe::Listening {
+    while tree.running()? || super::reconcile::probe(&socket) == super::reconcile::Probe::Listening {
         if started.elapsed() > std::time::Duration::from_secs(RESTART_STOP_SECS_MAX) {
             bail!("{}", t!("the host of session {id} didn't stop; nothing was restarted", id = s.id));
         }

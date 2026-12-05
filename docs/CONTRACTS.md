@@ -958,12 +958,17 @@ A host built before the database's schema writes nothing (`Store::check_schema`,
 axel-store) and starts no turns. What it shows, and how it is restarted:
 
 ```rust
-// axel-acp host: Prompt and Steer reply Error { message } naming `axel session restart SESSION`;
-// a queued prompt does not start after a turn ends (it stays queued and pending). The first
-// SchemaUpgraded prints one pane line and an OSC 7501 `error`; later store failures are not printed.
+// axel-acp host: every turn is admitted before session/prompt by storing its UserMessage item; that
+// write (checked under the store's lock) refusing with SchemaUpgraded refuses the turn: Prompt and
+// Steer reply Error { message } naming `axel session restart SESSION`, and a queued prompt stays
+// queued and pending. Mid-turn, Prompt and Steer are refused the same way. The first SchemaUpgraded
+// prints one pane line; from then on every OSC 7501 report is `error` with that message, until the
+// host clears it as it exits. Later store failures are not printed.
 // cli: SessionCommand::Restart { session: String }   // `axel session restart SESSION` (id or unique prefix)
-//   refuses an ended, pane, remote, or not-yet-started (no harness_session_id) session; stops the host
-//   (host::stop_local), waits ≤ 15 s for its socket to stop listening, ends it ("restarted"), then
+//   refuses an ended, pane, remote, or not-yet-started (no harness_session_id) session; lists the host's
+//   process tree (host, adapter, harness: process_control::HostTree), stops the host (host::stop_local),
+//   waits ≤ 15 s until none of that tree runs and its socket doesn't listen (else fails, starting
+//   nothing), ends it ("restarted"), then
 //   launches a managed session on the same thread and agent with resume = its harness_session_id and
 //   mode_cap = its runtime_mode, hosted as `thread spawn` would (detached outside Rex). Queued prompts
 //   in the old host are not carried over (phase 2).

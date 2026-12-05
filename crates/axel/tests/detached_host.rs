@@ -19,9 +19,13 @@ const WAIT_SECS_MAX: u64 = 20;
 
 /// A stand-in ACP agent that stays up: it records the launch inputs it
 /// inherited (none, it should be), every line it gets, and answers each
-/// request, a prompt with an ended turn.
+/// request, a prompt with an ended turn.  Its "harness", a child, takes a
+/// second to write its conversation when stopped (`agent.flushed`); each
+/// start notes whether an earlier one had finished that (`agent.starts`).
 const ACP_AGENT: &str = r#"#!/bin/sh
 { echo started; env | grep -E '^AXEL_(PROMPT|PROMPT_FROM|ATTACHMENTS|CWD|RESUME)='; } >> "$HOME/agent.env"
+if [ -f "$HOME/agent.flushed" ]; then echo flushed; else echo fresh; fi >> "$HOME/agent.starts"
+sh -c 'trap "sleep 1; echo flushed >> \"$HOME/agent.flushed\"; exit 0" TERM; while kill -0 $PPID 2>/dev/null; do sleep 0.1; done' &
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$HOME/agent.received"
   id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\("[^"]*"\).*/\1/p')
@@ -260,6 +264,7 @@ fn a_stale_host_is_listed_and_restarted_on_this_axel_with_its_conversation() {
     assert!(hint.contains("axel session restart"), "{hint}");
 
     std::fs::remove_file(home.path().join("agent.received")).unwrap();
+    assert!(!home.path().join("agent.flushed").exists());
     let out = home.ok(&["session", "restart", &first.id], &[]);
     assert!(String::from_utf8_lossy(&out.stdout).contains("host detached"), "{}", String::from_utf8_lossy(&out.stdout));
     assert!(!answers(&home.socket(&first.id)), "the old host stopped");
@@ -275,6 +280,9 @@ fn a_stale_host_is_listed_and_restarted_on_this_axel_with_its_conversation() {
     assert!(received.contains("native-1"), "{received}");
     assert!(!received.contains(r#""method":"session/prompt""#), "{received}");
     assert_eq!(home.session(&second.id).host_schema, Some(axel_store::SCHEMA_VERSION));
+    // The old harness finished writing the conversation before the new one started.
+    let starts = std::fs::read_to_string(home.path().join("agent.starts")).unwrap();
+    assert_eq!(starts.lines().collect::<Vec<_>>(), ["fresh", "flushed"], "the new adapter started before the old harness exited");
     let (listed, hint) = ls();
     assert!(!listed.contains("stale host") && !hint.contains("restart"), "{listed}{hint}");
 }

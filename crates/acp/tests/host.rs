@@ -1821,7 +1821,12 @@ fn a_host_older_than_the_database_stops_writing_mid_turn_and_says_so_once() {
     assert_eq!(pane.matches("axel session restart").count(), 1, "said once:\n{pane}");
     assert!(!pane.contains("store:"), "no stream of failed writes:\n{pane}");
     let reports: Vec<&str> = pane.split("\x1b]7501;").skip(1).map(|r| r.split("\x1b\\").next().unwrap()).collect();
-    assert!(reports.iter().any(|r| r.starts_with("state=error")), "the terminal hears it too: {reports:?}");
+    // The turn ending (done, idle) doesn't hide it: the record stays the
+    // restart notice while the host is up.
+    let last = reports.last().expect("program status reports");
+    assert!(last.starts_with("state=error") && !last.contains(":kind="), "the terminal keeps hearing it: {reports:?}");
+    let first_error = reports.iter().position(|r| r.starts_with("state=error")).unwrap();
+    assert!(reports[first_error..].iter().all(|r| r.starts_with("state=error")), "{reports:?}");
     // A prompt or a send-now is refused the same way, and the queue keeps it.
     let Reply::Error { message } =
         socket::send(&sock, &Command::Steer { item_id: queued.clone() }).unwrap()
