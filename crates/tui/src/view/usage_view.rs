@@ -33,8 +33,6 @@ const SPARK_MIN: usize = 6;
 const SPARK_MINUTES: usize = 60;
 /// Widest an agent's name gets.
 const NAME_MAX: usize = 10;
-/// Widest a plan's name gets in the plan limits section.
-const PLAN_NAME_MAX: usize = 16;
 
 /// A column after the name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,10 +284,10 @@ fn plans(out: &mut Vec<Line<'static>>, plans: &[PlanRow], width: usize, left: us
             out.push(Line::styled(t!("plan limits"), theme::dim()));
         }
         let longest = plans.iter().map(|p| text_width(&p.harness)).max().unwrap_or(0);
-        let name_w = longest.min(PLAN_NAME_MAX).max(name_w).min(width.saturating_sub(9));
+        let name_w = longest.max(name_w).min(width.saturating_sub(9));
         out.extend(plans.iter().map(|p| plan_line(p, width, name_w)));
     } else if left == 1 {
-        out.extend(limits_strip(plans, width, true));
+        out.extend(limits_strip(plans, width));
     } else {
         let mut remaining = plans;
         for row in 0..left {
@@ -297,7 +295,7 @@ fn plans(out: &mut Vec<Line<'static>>, plans: &[PlanRow], width: usize, left: us
                 break;
             }
             if row == left - 1 {
-                out.extend(limits_strip(remaining, width, true));
+                out.extend(limits_strip(remaining, width));
                 break;
             }
             let mut shown = 0;
@@ -317,9 +315,8 @@ fn plans(out: &mut Vec<Line<'static>>, plans: &[PlanRow], width: usize, left: us
 }
 
 /// Every plan window on one centered line: each with as much detail as the
-/// width allows (`5h ▰▰▰▰▱ 84% ↻2h   wk ▱▱▱▱▱ 9% ↻5d`), the harness named
-/// when there's more than one; else the fullest window alone.
-fn limits_strip(plans: &[PlanRow], width: usize, named: bool) -> Option<Line<'static>> {
+/// width allows, with each plan named. Fall back to the fullest window.
+fn limits_strip(plans: &[PlanRow], width: usize) -> Option<Line<'static>> {
     if plans.is_empty() {
         return None;
     }
@@ -343,9 +340,7 @@ fn limits_strip(plans: &[PlanRow], width: usize, named: bool) -> Option<Line<'st
             if i > 0 {
                 spans.push(Span::styled("  ·", theme::dim()));
             }
-            if named {
-                spans.push(Span::styled(format!("  {}", p.harness), theme::dim()));
-            }
+            spans.push(Span::styled(format!("  {}", p.harness), theme::dim()));
             for w in &p.windows {
                 spans.extend(window_spans(w, detail));
             }
@@ -354,7 +349,7 @@ fn limits_strip(plans: &[PlanRow], width: usize, named: bool) -> Option<Line<'st
             return Some(line);
         }
     }
-    centered(folded_limits(plans, width, named)?)
+    centered(folded_limits(plans, width, true)?)
 }
 
 fn folded_limits(plans: &[PlanRow], width: usize, named: bool) -> Option<Vec<Span<'static>>> {
@@ -715,6 +710,18 @@ mod tests {
         assert!(s[0].contains("no tokens spent yet") && s[1].contains("claude · adora"), "{s:?}");
         assert!(s[2].contains("codex") && s[3].contains("claude · catra"), "{s:?}");
         assert!(s[3].contains("100% ↻5d"), "{s:?}");
+    }
+
+    #[test]
+    fn long_account_labels_keep_bars_and_align_with_other_plans() {
+        let mut d = with_accounts(data());
+        d.limits[2].harness = "claude · entrapta".into();
+        let s = screen(100, 12, &d);
+        let at = s.iter().position(|row| row.contains("plan limits")).unwrap();
+        let plans = &s[at + 1..at + 4];
+        assert!(plans[2].contains("claude · entrapta  5h ▰▰▰▰▱  84% ↻2h"), "{plans:?}");
+        let window_column = |row: &str| text_width(row.split_once("5h").unwrap().0);
+        assert!(plans.iter().all(|row| window_column(row) == window_column(&plans[2])), "{plans:?}");
     }
 
     #[test]
