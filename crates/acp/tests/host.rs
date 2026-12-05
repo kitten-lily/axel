@@ -1839,6 +1839,48 @@ fn a_host_older_than_the_database_stops_writing_mid_turn_and_says_so_once() {
 }
 
 #[test]
+fn a_queued_prompt_whose_admission_fails_stays_queued_and_unsent() {
+    let f = fixture(RuntimeMode::Autopilot, fake_harness(), Some("sleep"));
+    let host = spawn_host(&f);
+    let sock = f.cfg.socket_path.clone();
+    wait_until("running", Duration::from_secs(10), || {
+        matches!(socket::send(&sock, &Command::Status), Ok(Reply::Status { state: SessionState::Running, turn: 1, .. }))
+    });
+    let Reply::Queued { item_id: queued } =
+        socket::send(&sock, &Command::Prompt { text: "hello later".into(), attachments: vec![], steer: false, from: None }).unwrap()
+    else {
+        panic!("expected queued")
+    };
+    // An ordinary store failure (not a newer schema) as the turn ends and
+    // the queued prompt would start.
+    f.store
+        .connection()
+        .execute_batch(&format!(
+            "CREATE TRIGGER refuse_admission BEFORE DELETE ON conversation_items WHEN OLD.id = '{queued}'
+             BEGIN SELECT RAISE(ABORT, 'write rejected'); END;"
+        ))
+        .unwrap();
+    send_ok(&sock, Command::Cancel);
+    wait_until("the turn to end", Duration::from_secs(20), || f.pane.text().contains("write rejected"));
+    let prompts = || std::fs::read_to_string(&f.cfg.log_path).unwrap_or_default().matches(r#""method":"session/prompt""#).count();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(matches!(socket::send(&sock, &Command::Status), Ok(Reply::Status { turn: 1, queued: 1, .. })), "still queued, no new turn");
+    assert_eq!(prompts(), 1, "only the first turn's prompt reached the agent");
+    let it = f.store.item(&queued).unwrap().expect("the pending item is kept");
+    assert_eq!(it.status, Some(ItemStatus::Pending));
+    assert_eq!(f.store.items(&f.session_id, 0, 100).unwrap().iter().filter(|i| i.content["text"] == "hello later").count(), 1, "no second copy");
+
+    // Once the store takes it, the next event starts it.
+    f.store.connection().execute_batch("DROP TRIGGER refuse_admission;").unwrap();
+    wait_until("the queued turn", Duration::from_secs(20), || {
+        matches!(socket::send(&sock, &Command::Status), Ok(Reply::Status { turn: 2, queued: 0, .. }))
+    });
+    assert!(f.store.item(&queued).unwrap().is_none(), "replaced by the turn's message");
+    send_ok(&sock, Command::Stop);
+    host.join().unwrap().unwrap();
+}
+
+#[test]
 fn supervised_host_finishes_one_turn_without_a_stop_command() {
     let mut fixture = fixture(RuntimeMode::Autopilot, fake_harness(), Some("hello"));
     fixture.cfg.single_turn = true;

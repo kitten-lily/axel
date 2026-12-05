@@ -960,7 +960,8 @@ axel-store) and starts no turns. What it shows, and how it is restarted:
 
 ```rust
 // axel-acp host: every turn is admitted before session/prompt by storing its UserMessage item (a queued
-// prompt: replace_item of its pending item, so a refusal leaves both the item and the queue entry); that
+// prompt: replace_item of its pending item; any failure leaves the item and the queue entry, sends
+// nothing, and is retried after the next event); that
 // write (checked under the store's lock) refusing with SchemaUpgraded refuses the turn: Prompt and
 // Steer reply Error { message } naming `axel session restart SESSION`, and a queued prompt stays
 // queued and pending. Mid-turn, Prompt and Steer are refused the same way. The first SchemaUpgraded

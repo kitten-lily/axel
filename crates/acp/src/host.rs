@@ -1939,10 +1939,13 @@ impl<W: Write> Host<W> {
     /// Admit the next turn: store its prompt as the thread's user message.
     /// That write is the admission.  The store checks the schema under its
     /// write lock, so once a newer axel has migrated the database the turn
-    /// is refused here, before anything reaches the agent; any other store
-    /// failure is said and the turn goes ahead, as before.  Every turn is
-    /// admitted before [`Host::start_turn`] sends it.  A queued prompt's
-    /// pending item (`replacing`) is removed in the same transaction.
+    /// is refused here, before anything reaches the agent.  A queued prompt's
+    /// pending item (`replacing`) is removed in the same transaction, and any
+    /// failure refuses it: it stays queued and pending, and is tried again
+    /// after the next event, so the thread never shows a sent prompt as
+    /// waiting.  For a new prompt another store failure is said and the turn
+    /// goes ahead, as before.  Every turn is admitted before
+    /// [`Host::start_turn`] sends it.
     fn admit_turn(&mut self, text: &str, files: &[PathBuf], from: Option<&Sender>, replacing: Option<&str>) -> bool {
         let paths = attach::attachment_paths(files);
         let mut content = json!({ "text": text, "attachments": paths });
@@ -1970,7 +1973,7 @@ impl<W: Write> Host<W> {
             }
             Err(e) => {
                 self.store_failed(&e);
-                true
+                replacing.is_none()
             }
         }
     }
