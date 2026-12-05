@@ -62,8 +62,7 @@ impl Home {
     }
 
     /// `axel` with no Rex in its environment, as in an agent's shell, plus
-    /// `env`.  It leads its own process group, so the test can kill whatever
-    /// stayed in it, as a tool's timeout does.
+    /// `env`.
     fn command(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
         let mut c = Command::new(&self.exe);
         c.env_clear()
@@ -74,7 +73,6 @@ impl Home {
             .envs(env.iter().copied())
             .current_dir(self.path())
             .stdin(Stdio::null())
-            .process_group(0)
             .args(args);
         c
     }
@@ -88,7 +86,7 @@ impl Home {
     fn ok_command(&self, mut command: Command) -> Output {
         let args: Vec<_> = command.get_args().map(|arg| arg.to_os_string()).collect();
         let started = Instant::now();
-        let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut child = command.process_group(0).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let pid = i32::try_from(child.id()).unwrap();
         while child.try_wait().unwrap().is_none() {
             if started.elapsed() > Duration::from_secs(RETURN_SECS_MAX) {
@@ -357,17 +355,82 @@ fn a_synced_thread_skips_a_foreign_worktree_for_a_local_project() {
 
 #[test]
 fn a_synced_thread_restores_its_worktree_from_the_matching_repos_remote() {
-    let source = Store::open_memory().unwrap();
     let home = Home::new();
+    let (thread, restored, remote) = synced_thread_with_unfetched_worktree(&home);
+    home.ok(&["thread", "spawn", &thread, "--agent", "gus"], &[]);
+    assert_eq!(axel_config::git::current_branch(&restored).as_deref(), Some("feat/synced"));
+    assert_eq!(axel_config::git::head(&restored), axel_config::git::head(&remote));
+    wait_for_restored_session(&home, &restored);
+}
+
+#[test]
+fn the_terminal_composer_restores_a_worktree_without_writing_to_stderr() {
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let home = Home::new();
+    let (thread, restored, remote) = synced_thread_with_unfetched_worktree(&home);
+    let mut master = 0;
+    let mut slave = 0;
+    let mut size = libc::winsize { ws_row: 24, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 };
+    // SAFETY: openpty fills our descriptors and reads the terminal size.
+    assert_eq!(unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &raw mut size) }, 0);
+    // SAFETY: these descriptors were just opened and are owned here.
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    // SAFETY: the composer must not inherit the master.
+    assert_eq!(unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) }, 0);
+    let mut terminal = std::fs::File::from(master);
+    let stderr = home.path().join("composer.stderr");
+    let mut command = home.command(&["thread", "compose", &thread], &[("TERM", "xterm")]);
+    command.stdin(slave.try_clone().unwrap())
+        .stdout(slave)
+        .stderr(std::fs::File::create(&stderr).unwrap());
+    // SAFETY: these calls establish the composer's controlling terminal.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    drop(command);
+
+    let mut drawn = Vec::new();
+    wait_until("the composer to draw its input", || {
+        let mut poll = libc::pollfd { fd: terminal.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: poll reads and writes this one live descriptor entry.
+        if unsafe { libc::poll(&mut poll, 1, 0) } > 0 {
+            let mut chunk = [0; 4096];
+            if let Ok(n) = terminal.read(&mut chunk) {
+                drawn.extend_from_slice(&chunk[..n]);
+            }
+        }
+        String::from_utf8_lossy(&drawn).contains("message the thread")
+    });
+    terminal.write_all(b"@gus hello\r").unwrap();
+    wait_for_restored_session(&home, &restored);
+
+    let _ = child.kill();
+    child.wait().unwrap();
+    let session = home.sessions().pop().unwrap();
+    home.ok(&["session", "stop", &session.id], &[]);
+    assert_eq!(axel_config::git::head(&restored), axel_config::git::head(&remote));
+    assert_eq!(std::fs::read_to_string(stderr).unwrap(), "");
+}
+
+fn synced_thread_with_unfetched_worktree(home: &Home) -> (String, PathBuf, PathBuf) {
+    let source = Store::open_memory().unwrap();
     let owner = axel_identity::Keystore::open_at(home.path().join(".axel").join("secrets.json"), false).unwrap().owner().unwrap();
     let thread = source.create_thread(&owner, "synced", "synced", None).unwrap();
     let foreign = home.path().join("other-machine");
     let remote = home.path().join("remote");
-    init_repo(&home, &remote);
-    git(&home, &remote, &["branch", "feat/synced"]);
+    init_repo(home, &remote);
+    git(home, &remote, &["branch", "feat/synced"]);
     let local = home.path().join("local-project");
-    init_repo(&home, &local);
-    git(&home, &local, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    init_repo(home, &local);
+    git(home, &local, &["remote", "add", "origin", remote.to_str().unwrap()]);
     let repo_key = "example.test/shared";
     source.attach_project(&owner, &thread.id, Some(repo_key), &foreign, &axel_store::ThreadWorkspace {
         kind: axel_store::WorkspaceKind::Worktree,
@@ -383,10 +446,11 @@ fn a_synced_thread_restores_its_worktree_from_the_matching_repos_remote() {
     }
     assert_eq!(replica.thread_projects(&thread.id).unwrap()[0].local_project_id.as_deref(), Some(project.id.as_str()));
 
-    home.ok(&["thread", "spawn", &thread.id, "--agent", "gus"], &[]);
     let restored = home.path().join(".axel/worktrees/local-project/feat-synced");
-    assert_eq!(axel_config::git::current_branch(&restored).as_deref(), Some("feat/synced"));
-    assert_eq!(axel_config::git::head(&restored), axel_config::git::head(&remote));
+    (thread.id, restored, remote)
+}
+
+fn wait_for_restored_session(home: &Home, restored: &Path) {
     wait_until("the restored worktree session to start", || home.received().lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .any(|message| message["method"] == "session/new" && message["params"]["cwd"] == restored.to_str().unwrap()));
