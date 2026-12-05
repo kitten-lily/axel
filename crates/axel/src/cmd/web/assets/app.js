@@ -271,6 +271,12 @@ let historyAt = -1;
 let busy = false;
 let attaching = false;
 let attachments = [];
+let draftPin;
+
+function updateDraftPin() {
+  if (!input.value && !attachments.length && !attaching) draftPin = undefined;
+  else if (draftPin === undefined && thread) draftPin = thread.implicit_target;
+}
 // Match the server's screenshot limits before reading files into memory.
 const ATTACHMENTS_MAX = 8;
 const IMAGE_BYTES_MAX = 10 * 1024 * 1024;
@@ -290,6 +296,7 @@ function addReceivedAttachments(reply) {
 async function receiveAttachments(files, text, paste = false) {
   if (busy || attaching) { setStatus("wait for the current send or attachment", true); return; }
   attaching = true;
+  updateDraftPin();
   try {
     if (files.length + attachments.length > ATTACHMENTS_MAX) throw new Error(`at most ${ATTACHMENTS_MAX} attachments`);
     if (files.length) {
@@ -320,6 +327,8 @@ async function receiveAttachments(files, text, paste = false) {
     setStatus(e.message, true);
   } finally {
     attaching = false;
+    updateDraftPin();
+    if (thread) renderComposer();
     input.focus();
   }
 }
@@ -350,31 +359,33 @@ function setupAttachments() {
     const button = e.target.closest("[data-remove]");
     if (!button || busy || attaching) return;
     attachments.splice(Number(button.dataset.remove), 1);
+    updateDraftPin();
     renderAttachments();
+    if (thread) renderComposer();
   });
 }
 
-// Who gets what's typed, as the server will decide it (`dispatch`): the
-// agent named first, else the live managed session whose agent replied last.
+// Match dispatch_pinned: a leading mention wins, then prefer the pinned
+// session or a replacement for the same agent.
 function target(text) {
-  const named = /^@([\w-]+)/.exec(text.trim());
-  if (named) {
-    const live = thread.live.find((s) => s.managed && s.agent.toLowerCase() === named[1].toLowerCase());
-    return { name: named[1], live: Boolean(live), mode: live && live.mode };
-  }
-  const live = thread.live.filter((s) => s.managed).sort((a, b) => (b.last_reply_at || 0) - (a.last_reply_at || 0))[0];
-  if (live) return { name: live.agent, live: true, mode: live.mode };
-  // Nothing live: the server summons the thread's last agent back.
-  return thread.last_agent ? { name: thread.last_agent, live: false } : null;
+  const mention = /^@(\S+)/.exec(text.trim());
+  const pin = draftPin || thread.implicit_target;
+  const name = mention ? mention[1] : pin?.agent;
+  if (!name) return null;
+  const agent = mention ? name.split("@", 1)[0] : name;
+  const live = thread.live.filter((s) => s.managed && s.agent.toLowerCase() === agent.toLowerCase());
+  const session = (!mention && live.find((s) => s.id === pin.session_id)) || live[0];
+  return { name: session?.agent || name, session };
 }
 
 function renderComposer() {
+  updateDraftPin();
   const t = target(input.value);
   const agent = t && thread.known_agents.find((a) => a.name.toLowerCase() === t.name.toLowerCase());
   $("target").innerHTML = t
-    ? `<span aria-hidden="true">→</span><span class="target-name fg ${cc(agent)}">${esc(t.name)}</span>${t.live ? "" : " (summon)"}`
+    ? `<span aria-hidden="true">→</span><span class="target-name fg ${cc(agent)}">${esc(t.name)}</span>${t.session ? "" : " (summon)"}`
     : "no agent on this thread yet";
-  const mode = t && t.mode;
+  const mode = t?.session?.mode;
   const labels = { supervised: "ask before acting", edits: "accept edits", plan: "plan", autopilot: "autopilot on" };
   $("mode").textContent = mode ? `⏵⏵ ${labels[mode] || mode}` : "offline";
   $("mode").disabled = !mode;
@@ -396,11 +407,13 @@ async function send(steer) {
   const text = input.value.trim();
   if ((!text && !attachments.length) || busy) return;
   if (attaching) { setStatus("wait for the attachment to finish", true); return; }
+  updateDraftPin();
   busy = true;
+  input.readOnly = true;
   $("send").disabled = true;
   setStatus(steer ? "interrupting…" : "sending…");
   try {
-    const reply = await post("send", { text, steer, attachments: attachments.map((a) => a.path) });
+    const reply = await post("send", { text, steer, attachments: attachments.map((a) => a.path), target: draftPin || undefined });
     attachments = [];
     renderAttachments();
     if (text) history.push(text);
@@ -413,6 +426,7 @@ async function send(steer) {
     setStatus(e.message, true);
   } finally {
     busy = false;
+    input.readOnly = false;
     $("send").disabled = false;
     input.focus();
   }
@@ -420,8 +434,7 @@ async function send(steer) {
 
 async function cycleMode() {
   if (!thread || busy) return;
-  const recipient = target(input.value);
-  const session = recipient && thread.live.find((s) => s.managed && s.agent.toLowerCase() === recipient.name.toLowerCase());
+  const session = target(input.value)?.session;
   if (!session) return;
   busy = true;
   try {
@@ -463,7 +476,7 @@ function complete(name) {
   input.value = before + input.value.slice(at);
   input.selectionStart = input.selectionEnd = before.length;
   $("suggest").hidden = true;
-  renderComposer();
+  if (thread) renderComposer();
   input.focus();
 }
 
@@ -518,10 +531,11 @@ function setupComposer() {
     } else if (e.key === "Escape") {
       if (!box.hidden) box.hidden = true;
       else stop();
-    } else if (e.key === "ArrowUp" && input.value === "" && history.length) {
+    } else if (e.key === "ArrowUp" && !busy && input.value === "" && history.length) {
       e.preventDefault();
       historyAt = historyAt < 0 ? history.length - 1 : Math.max(0, historyAt - 1);
       input.value = history[historyAt];
+      if (thread) renderComposer();
     }
   });
   $("suggest").addEventListener("mousedown", (e) => {

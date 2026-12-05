@@ -24,6 +24,7 @@ pub fn thread(data: &ThreadData, usage: &UsageData) -> Value {
         })).collect::<Vec<_>>(),
         "known_agents": data.known_agents.iter().map(|(name, color)| json!({ "name": name, "color": color.map(|c| c.as_str()) })).collect::<Vec<_>>(),
         "last_agent": data.last_agent_name,
+        "implicit_target": axel_tui::thread::ComposerTarget::implicit(data),
         "environments": data.environments,
         "tokens": data.tokens,
         "cost_usd": data.cost_usd,

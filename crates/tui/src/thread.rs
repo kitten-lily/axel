@@ -156,7 +156,7 @@ pub enum Focus {
 /// What the last [`ThreadAction::Send`] was, so its reply can be applied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum InFlight {
-    Prompt { session_id: String, text: String, composer_text: String, attachments: Vec<PathBuf> },
+    Prompt { session_id: String, text: String, composer_text: String, attachments: Vec<PathBuf>, pin: Option<ComposerTarget> },
     Dequeue { text: String },
     /// An edit of a not-yet-read prompt.
     Edit { item_id: String, text: String },
@@ -215,6 +215,31 @@ pub enum Dispatch {
     NoTarget,
 }
 
+/// The implicit recipient captured when a draft starts.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ComposerTarget {
+    pub agent: String,
+    pub session_id: Option<String>,
+}
+
+impl ComposerTarget {
+    pub fn implicit(data: &ThreadData) -> Option<Self> {
+        if let Some(session) = reply_target(data) {
+            return Some(Self { agent: session.agent_name.clone(), session_id: Some(session.id.clone()) });
+        }
+        data.last_agent_name.clone().map(|agent| Self { agent, session_id: None })
+    }
+
+    fn session<'a>(&self, data: &'a ThreadData) -> Option<&'a crate::model::LiveSession> {
+        let mut matches = data.live_sessions.iter().filter(|s| s.managed && s.agent_name.eq_ignore_ascii_case(&self.agent));
+        let first = matches.next()?;
+        match self.session_id.as_deref() {
+            Some(id) if first.id != id => matches.find(|s| s.id == id).or(Some(first)),
+            _ => Some(first),
+        }
+    }
+}
+
 /// Decide what `text` typed in the composer should do.
 ///
 /// `@name …` goes to that agent's live **managed** session on this thread as a
@@ -223,6 +248,10 @@ pub enum Dispatch {
 /// asked (a bare `@name` summons it with nothing to do yet).  Without a
 /// mention it goes to the live managed session whose agent replied last.
 pub fn dispatch(text: &str, data: &ThreadData) -> Dispatch {
+    dispatch_pinned(text, data, None)
+}
+
+pub fn dispatch_pinned(text: &str, data: &ThreadData, pin: Option<&ComposerTarget>) -> Dispatch {
     let text = text.trim();
     if let Some(rest) = text.strip_prefix('@') {
         let (name, rest) = match rest.find(char::is_whitespace) {
@@ -238,6 +267,12 @@ pub fn dispatch(text: &str, data: &ThreadData) -> Dispatch {
             let text = if rest.is_empty() { String::new() } else { text.to_string() };
             return Dispatch::Summon { agent: name.to_string(), text };
         }
+    }
+    if let Some(pin) = pin {
+        return match pin.session(data) {
+            Some(s) => Dispatch::Prompt { session_id: s.id.clone(), text: text.to_string() },
+            None => Dispatch::Summon { agent: pin.agent.clone(), text: text.to_string() },
+        };
     }
     if let Some(s) = reply_target(data) {
         return Dispatch::Prompt { session_id: s.id.clone(), text: text.to_string() };
@@ -260,10 +295,14 @@ pub fn reply_target(data: &ThreadData) -> Option<&crate::model::LiveSession> {
 /// Who `text` would reach, as the composer shows it: the agent's name, with
 /// `+` when it would be summoned onto the thread.
 pub fn target_label(text: &str, data: &ThreadData) -> Option<String> {
+    target_label_pinned(text, data, None)
+}
+
+fn target_label_pinned(text: &str, data: &ThreadData, pin: Option<&ComposerTarget>) -> Option<String> {
     if text.split_whitespace().next() == Some("/swarm") {
         return Some("swarm".into());
     }
-    match dispatch(text, data) {
+    match dispatch_pinned(text, data, pin) {
         Dispatch::Prompt { session_id, .. } => data.live_sessions.iter().find(|s| s.id == session_id).map(|s| s.agent_name.to_lowercase()),
         Dispatch::Summon { agent, .. } => Some(format!("+{}", agent.to_lowercase())),
         Dispatch::NoTarget => None,
@@ -290,6 +329,7 @@ pub struct ThreadView {
     pub composer: TextInput,
     /// Files dropped onto the composer, sent with the next message.
     pub attachments: Vec<PathBuf>,
+    draft_pin: Option<ComposerTarget>,
     /// Selected chip while `focus == Attachments`.
     pub attach_sel: usize,
     /// Dim status line under the composer (`sending…`, errors).
@@ -340,6 +380,7 @@ impl ThreadView {
             choice_checked: HashMap::new(),
             composer: TextInput::new(),
             attachments: Vec::new(),
+            draft_pin: None,
             attach_sel: 0,
             status: None,
             status_is_error: false,
@@ -386,6 +427,9 @@ impl ThreadView {
             self.set_status(t!("the agent read it before you saved · your text stays: Enter sends it as a new message"));
         }
         self.drop_returned_if_sent();
+        if self.draft_empty() {
+            self.draft_pin = None;
+        }
         self.clamp_queue_sel();
         let rows = self.rows();
         if self.follow {
@@ -751,6 +795,7 @@ impl ThreadView {
 
     /// Called by the app with the host's reply to the last send.
     pub fn on_reply(&mut self, reply: Result<SendReply, String>) {
+        let was_empty = self.draft_empty();
         self.sending = false;
         let in_flight = self.in_flight.take();
         let failed = matches!(reply, Err(_) | Ok(SendReply::Error { .. }));
@@ -788,9 +833,12 @@ impl ThreadView {
                 }
             }
             // A failed send gives the text back instead of losing it.
-            (Some(InFlight::Prompt { text, composer_text, attachments, .. }), _) if failed => {
+            (Some(InFlight::Prompt { text, composer_text, attachments, pin, .. }), _) if failed => {
                 if self.composer.is_empty() {
                     self.composer.set_text(composer_text);
+                    if was_empty {
+                        self.draft_pin = pin.clone();
+                    }
                     if self.attachments.is_empty() {
                         self.attachments = attachments.clone();
                     }
@@ -827,11 +875,27 @@ impl ThreadView {
             }),
             Err(e) => Some(t!("error: {message}", message = e)),
         };
+        if was_edit {
+            self.update_draft_pin(was_empty);
+        }
         self.status_is_error = failed && !was_edit;
         self.clamp_queue_sel();
     }
 
+    fn draft_empty(&self) -> bool {
+        self.composer.is_empty() && self.attachments.is_empty()
+    }
+
+    fn update_draft_pin(&mut self, was_empty: bool) {
+        if self.draft_empty() {
+            self.draft_pin = None;
+        } else if was_empty {
+            self.draft_pin = ComposerTarget::implicit(&self.data);
+        }
+    }
+
     pub fn handle_paste(&mut self, text: &str) {
+        let was_empty = self.draft_empty();
         match parse_dropped_paths(text) {
             Some(paths) => {
                 for p in paths {
@@ -844,9 +908,17 @@ impl ThreadView {
             None => self.composer.paste(text),
         }
         self.focus = Focus::Composer;
+        self.update_draft_pin(was_empty);
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> ThreadAction {
+        let was_empty = self.draft_empty();
+        let action = self.handle_key_inner(key);
+        self.update_draft_pin(was_empty);
+        action
+    }
+
+    fn handle_key_inner(&mut self, key: KeyEvent) -> ThreadAction {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('p') {
             return ThreadAction::OpenDirectory;
         }
@@ -975,11 +1047,23 @@ impl ThreadView {
         ThreadAction::None
     }
 
-    /// The managed session whose mode the prompt shows and Shift+Tab changes
-    /// (the newest live one).
     /// The session the composer talks to (and Shift+Tab switches the mode of).
     pub fn mode_session(&self) -> Option<&crate::model::LiveSession> {
-        reply_target(&self.data)
+        let text = self.composer.text();
+        let session_id = if let Some(editing) = &self.editing {
+            self.data.items.iter().find(|item| &item.id == editing)?.session_id.clone()
+        } else {
+            if text.split_whitespace().next() == Some("/swarm") {
+                return None;
+            }
+            let Dispatch::Prompt { session_id, .. } = self.composer_dispatch(&text) else { return None };
+            session_id
+        };
+        self.data.live_sessions.iter().find(|s| s.managed && s.id == session_id)
+    }
+
+    fn composer_dispatch(&self, text: &str) -> Dispatch {
+        dispatch_pinned(text, &self.data, self.draft_pin.as_ref())
     }
 
     /// Agents an `@name` can name: the thread's, then every other local agent.
@@ -1003,7 +1087,7 @@ impl ThreadView {
 
     pub(crate) fn refresh_slash(&mut self, store: &axel_store::Store) {
         let text = self.composer.text();
-        let target = || match dispatch(&text, &self.data) {
+        let target = || match self.composer_dispatch(&text) {
             Dispatch::Prompt { session_id, .. } => Some(session_id),
             _ => None,
         };
@@ -1021,7 +1105,7 @@ impl ThreadView {
 
     /// Who the composer's text would reach (see [`target_label`]).
     pub fn target(&self) -> Option<String> {
-        target_label(&self.composer.text(), &self.data)
+        target_label_pinned(&self.composer.text(), &self.data, self.draft_pin.as_ref())
     }
 
     /// Shift+Tab: next runtime mode, in Claude Code's order
@@ -1030,11 +1114,11 @@ impl ThreadView {
         if self.sending {
             return ThreadAction::None;
         }
-        let Some(i) = self.data.live_sessions.iter().position(|s| s.managed) else {
+        let Some(session_id) = self.mode_session().map(|s| s.id.clone()) else {
             self.set_status(t!("no managed session to switch modes on"));
             return ThreadAction::None;
         };
-        let s = &mut self.data.live_sessions[i];
+        let s = self.data.live_sessions.iter_mut().find(|s| s.id == session_id).expect("mode session is live");
         let next = match s.mode {
             RuntimeMode::Supervised => RuntimeMode::Edits,
             RuntimeMode::Edits => RuntimeMode::Plan,
@@ -1043,7 +1127,6 @@ impl ThreadView {
         };
         // Optimistic: the next refresh brings the stored mode.
         s.mode = next;
-        let session_id = s.id.clone();
         self.sending = true;
         self.in_flight = Some(InFlight::Other);
         self.status = None;
@@ -1158,6 +1241,9 @@ impl ThreadView {
             }
         } else {
             self.attach_sel = self.attach_sel.min(self.attachments.len() - 1);
+        }
+        if self.draft_empty() {
+            self.draft_pin = None;
         }
     }
 
@@ -1442,6 +1528,7 @@ impl ThreadView {
         match reply {
             Ok(status) => {
                 self.composer.clear();
+                self.draft_pin = None;
                 self.set_status(status);
             }
             Err(error) => self.set_error(error),
@@ -1477,7 +1564,7 @@ impl ThreadView {
             // Sent again: a copy that turns up now is not the failed one's.
             v.returned = None;
         };
-        match dispatch(&composer_text, &self.data) {
+        match self.composer_dispatch(&composer_text) {
             Dispatch::Prompt { session_id, text } => {
                 let redirect = self.awaiting_answer();
                 let steer = steer || redirect;
@@ -1498,6 +1585,7 @@ impl ThreadView {
                     text: text.clone(),
                     composer_text: composer_text.clone(),
                     attachments: attachments.clone(),
+                    pin: self.draft_pin.take().or_else(|| ComposerTarget::implicit(&self.data)),
                 });
                 ThreadAction::Send { session_id, cmd: SendCommand::Prompt { text, attachments, steer } }
             }
@@ -1510,6 +1598,7 @@ impl ThreadView {
                     text: text.clone(),
                     composer_text: composer_text.clone(),
                     attachments: attachments.clone(),
+                    pin: self.draft_pin.take().or_else(|| ComposerTarget::implicit(&self.data)),
                 });
                 self.sending = true;
                 self.set_status(t!("summoning @{agent}…", agent = agent));
@@ -2020,6 +2109,51 @@ mod tests {
         assert_eq!(dispatch("go", &d), Dispatch::Prompt { session_id: "S2".into(), text: "go".into() });
         let v = ThreadView::new("T1", d);
         assert_eq!(v.mode_session().map(|s| s.id.as_str()), Some("S2"), "Shift+Tab acts on the composer's target");
+        assert_eq!(v.target().as_deref(), Some("nova"));
+    }
+
+    #[test]
+    fn attachment_draft_keeps_its_recipient_until_the_last_chip_is_removed() {
+        let file = std::env::temp_dir().join(format!("axel-tui-pin-{}", std::process::id()));
+        std::fs::write(&file, b"attachment").unwrap();
+        let mut d = data();
+        let mut nova = d.live_sessions[0].clone();
+        nova.id = "S2".into();
+        nova.agent_name = "Nova".into();
+        nova.last_reply_at = None;
+        d.live_sessions[0].last_reply_at = Some(1);
+        d.live_sessions.insert(0, nova);
+        let mut v = ThreadView::new("T1", d.clone());
+        v.handle_paste(file.to_str().unwrap());
+        std::fs::remove_file(file).unwrap();
+        assert!(v.composer.is_empty());
+        assert_eq!(v.attachments.len(), 1);
+        d.live_sessions[0].last_reply_at = Some(2);
+        v.set_data(d.clone());
+        assert_eq!(v.target().as_deref(), Some("atlas"));
+
+        type_str(&mut v, "@nova hello");
+        assert_eq!(v.target().as_deref(), Some("nova"));
+        v.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(v.target().as_deref(), Some("atlas"));
+
+        assert!(matches!(v.handle_key(key(KeyCode::BackTab)), ThreadAction::Send { session_id, cmd: SendCommand::SetMode { .. } } if session_id == "S1"));
+        v.on_reply(Ok(SendReply::Ok));
+        assert!(matches!(v.handle_key(key(KeyCode::Enter)), ThreadAction::Send { session_id, cmd: SendCommand::Prompt { attachments, .. } } if session_id == "S1" && attachments.len() == 1));
+        v.on_reply(Err("offline".into()));
+        assert_eq!(v.target().as_deref(), Some("atlas"));
+        assert_eq!(v.attachments.len(), 1);
+
+        d.live_sessions[1].id = "replacement".into();
+        v.set_data(d.clone());
+        assert_eq!(v.mode_session().unwrap().id, "replacement");
+        d.live_sessions.pop();
+        v.set_data(d);
+        assert!(matches!(v.handle_key(key(KeyCode::Enter)), ThreadAction::Summon { agent, attachments, .. } if agent == "Atlas" && attachments.len() == 1));
+        v.on_reply(Err("summon failed".into()));
+        assert_eq!(v.target().as_deref(), Some("+atlas"));
+        v.handle_key(key(KeyCode::Backspace));
+        assert!(v.attachments.is_empty());
         assert_eq!(v.target().as_deref(), Some("nova"));
     }
 

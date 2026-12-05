@@ -28,6 +28,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use axel_i18n::t;
 use axel_tui::manage::Outcome;
+use axel_tui::model::ThreadData;
+use axel_tui::thread::{ComposerTarget, Dispatch, dispatch_pinned};
 use axel_tui::{SendCommand, SendReply};
 use serde_json::{Value, json};
 
@@ -219,6 +221,41 @@ impl UpdateState {
     }
 }
 
+fn message_dispatch(store: &axel_store::Store, data: &ThreadData, text: &str, target: Option<&Value>) -> Result<Dispatch> {
+    let Some(target) = target else { return Ok(dispatch_pinned(text, data, None)) };
+    let target = target.as_object().context("composer target must be an object")?;
+    let field = |key| match target.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_str().filter(|s| !s.is_empty()).map(Some).with_context(|| format!("invalid composer target {key}")),
+    };
+    let agent = field("agent")?;
+    let session_id = field("session_id")?;
+    let agent = if let Some(id) = session_id {
+        let session = store.get_session(id)?.with_context(|| t!("no session {id}", id = id))?;
+        if session.thread_id != data.thread_id {
+            bail!("{}", t!("that session is on another thread"));
+        }
+        let name = match data.live_sessions.iter().find(|s| s.id == id) {
+            Some(live) => live.agent_name.clone(),
+            None => store.agent_by_pubkey(&session.agent_pubkey)?.context("the target agent is unavailable")?.name,
+        };
+        if agent.is_some_and(|agent| !name.eq_ignore_ascii_case(agent)) {
+            bail!("composer target agent does not match the session");
+        }
+        name
+    } else {
+        let agent = agent.context("composer target needs an agent or session ID")?;
+        if !data.agents.iter().any(|(name, _, _)| name.eq_ignore_ascii_case(agent))
+            && !data.last_agent_name.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(agent))
+        {
+            bail!("the target agent is not on this thread");
+        }
+        agent.to_string()
+    };
+    let pin = ComposerTarget { agent, session_id: session_id.map(str::to_string) };
+    Ok(dispatch_pinned(text, data, Some(&pin)))
+}
+
 impl ThreadBackend {
     fn open(thread_id: &str, view: Pane) -> Result<ThreadBackend> {
         let ctx = Ctx::open()?;
@@ -241,16 +278,16 @@ impl ThreadBackend {
         }
         let steer = body["steer"].as_bool().unwrap_or(false);
         let data = axel_tui::load_thread_data(&ctx.store, &self.owner_pk, &self.thread_id)?;
-        match axel_tui::thread::dispatch(text, &data) {
-            axel_tui::thread::Dispatch::Prompt { session_id, text } => {
+        match message_dispatch(&ctx.store, &data, text, body.get("target"))? {
+            Dispatch::Prompt { session_id, text } => {
                 let reply = super::ui::send_to_session(ctx, &session_id, SendCommand::Prompt { text, attachments: files, steer })?;
                 reply_json(reply)
             }
-            axel_tui::thread::Dispatch::Summon { agent, text } => {
+            Dispatch::Summon { agent, text } => {
                 super::ui::summon(ctx, &self.thread_id, &agent, &text, &files)?;
                 Ok(json!({ "note": t!("summoning @{agent}…", agent = agent) }))
             }
-            axel_tui::thread::Dispatch::NoTarget => {
+            Dispatch::NoTarget => {
                 bail!("{}", t!("no agent is on this thread yet: start with @name and what you want done"))
             }
         }
@@ -363,6 +400,39 @@ impl server::Backend for ThreadBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_dispatch_validates_the_pinned_session_and_keeps_legacy_routing() {
+        use axel_store::{Harness, NewSession, RuntimeMode, SessionRuntime, Store};
+        use axel_tui::model::LiveSession;
+        let store = Store::open_memory().unwrap();
+        let owner = axel_identity::Keypair::generate();
+        let thread = store.create_thread(&owner, "here", "here", None).unwrap();
+        let other = store.create_thread(&owner, "elsewhere", "elsewhere", None).unwrap();
+        let environment = store.local_environment().unwrap();
+        let start = |thread_id: &str| store.start_session(&owner, &NewSession {
+            thread_id: thread_id.into(), agent_pubkey: owner.public().to_base58(),
+            environment_id: environment.id.clone(), environment_label: environment.label.clone(),
+            project_repo_key: None, harness: Harness::Claude, runtime_mode: RuntimeMode::default(),
+            resumed_from: None, runtime: SessionRuntime::Managed,
+        }).unwrap().id;
+        let pinned = start(&thread.id);
+        let foreign = start(&other.id);
+        let live = |id: &str, agent_name: &str, reply| LiveSession {
+            id: id.into(), agent_name: agent_name.into(), managed: true, started_at: 1,
+            mode: RuntimeMode::default(), host: None, last_reply_at: Some(reply),
+        };
+        let data = ThreadData {
+            thread_id: thread.id,
+            live_sessions: vec![live("newest", "Nova", 2), live(&pinned, "Atlas", 1)],
+            ..Default::default()
+        };
+        let prompt = |session_id: &str| Dispatch::Prompt { session_id: session_id.into(), text: "hi".into() };
+        assert_eq!(message_dispatch(&store, &data, "hi", Some(&json!({"session_id": pinned}))).unwrap(), prompt(&pinned));
+        assert_eq!(message_dispatch(&store, &data, "hi", None).unwrap(), prompt("newest"));
+        assert!(message_dispatch(&store, &data, "hi", Some(&json!({"session_id": foreign}))).is_err());
+        assert!(message_dispatch(&store, &data, "hi", Some(&json!({"session_id": pinned, "agent": "Nova"}))).is_err());
+    }
 
     #[test]
     fn a_retina_pane_draws_at_twice_the_pixels() {
