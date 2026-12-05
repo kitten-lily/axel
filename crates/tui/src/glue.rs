@@ -793,6 +793,7 @@ fn local_items(store: &Store, names: &mut Names, thread_id: &str, by_id: &HashMa
             attachments: attachments_of(&it.content),
             relay_to,
             steering: it.content.get("steering").and_then(|v| v.as_bool()).unwrap_or(false),
+            skills: it.content.get("skills").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(),
         });
     }
     Ok((items, sessions_with_items))
@@ -850,6 +851,7 @@ fn turn_summary_items(t: axel_store::Turn, agent: Option<(String, Option<AgentCo
         attachments: Vec::new(),
         relay_to: None,
         steering: false,
+        skills: Vec::new(),
     };
     let mut text = summary.assistant_text.clone();
     if summary.tool_calls > 0 {

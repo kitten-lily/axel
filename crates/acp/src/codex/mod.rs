@@ -42,6 +42,7 @@ use axel_i18n::t;
 use serde_json::{Value, json};
 
 use crate::agent_rpc::{Client, Lines, RpcError, RpcResult, bounded_lines};
+use crate::socket::{SkillRef, skill_invocations};
 use crate::usage::{CodexMeter, codex_limits, limits_params};
 
 /// codex-acp's `/init` prompt.
@@ -154,6 +155,120 @@ struct Session {
     turn: Mutex<Option<String>>,
     /// What each turn spent, from Codex's token reports.
     meter: Mutex<CodexMeter>,
+    skills: Mutex<Vec<ListedSkill>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ListedSkill {
+    reference: SkillRef,
+    description: String,
+}
+
+fn listed_skills(reply: &Value) -> Vec<ListedSkill> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for entry in reply.get("data").and_then(Value::as_array).into_iter().flatten() {
+        for skill in entry.get("skills").and_then(Value::as_array).into_iter().flatten() {
+            if skill.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            let (Some(name), Some(path)) = (skill.get("name").and_then(Value::as_str), skill.get("path").and_then(Value::as_str)) else {
+                continue;
+            };
+            if name.is_empty() || path.is_empty() || !seen.insert((name, path)) {
+                continue;
+            }
+            out.push(ListedSkill {
+                reference: SkillRef { name: name.into(), path: path.into() },
+                description: skill.get("description").and_then(Value::as_str).unwrap_or_default().into(),
+            });
+        }
+    }
+    out
+}
+
+fn list_skills(codex: &Codex, cwd: &Path, reload: bool) -> Vec<ListedSkill> {
+    match codex.request("skills/list", json!({ "cwds": [cwd], "forceReload": reload }), REQUEST_TIMEOUT) {
+        Ok(reply) => listed_skills(&reply),
+        Err(e) => {
+            eprintln!("[axel codex-acp] skills/list: {e}");
+            Vec::new()
+        }
+    }
+}
+
+impl Session {
+    fn give_skills(&self, params: &Value, mut input: Vec<Value>) -> Vec<Value> {
+        let skills = self.skills.lock().expect("skills lock");
+        add_skill_input(params, &mut input, &skills);
+        input
+    }
+}
+
+fn add_skill_input(params: &Value, input: &mut Vec<Value>, skills: &[ListedSkill]) {
+    let Some(first) = input.first_mut().filter(|i| i["type"] == "text") else { return };
+    let Some(text) = first["text"].as_str() else { return };
+    let meta = params.pointer("/_meta/axel");
+    let owner = match meta.and_then(|m| m.get("ownerTextBytes")) {
+        Some(size) => size.as_u64().and_then(|n| usize::try_from(n).ok())
+            .and_then(|n| text.len().checked_sub(n))
+            .and_then(|at| text.get(at..))
+            .unwrap_or_default(),
+        None => text, // Direct ACP clients supply only their own prompt.
+    };
+    let context = &text[..text.len() - owner.len()];
+    let selected: Option<Vec<SkillRef>> = meta.and_then(|m| m.get("skills")).map(|v| {
+        serde_json::from_value(v.clone()).unwrap_or_default()
+    });
+    let mut rewritten = owner.to_owned();
+    let mut typed = Vec::new();
+    let mut given = HashSet::new();
+    for (at, name) in skill_invocations(owner) {
+        if is_builtin(name) {
+            continue;
+        }
+        let mut available = skills.iter().filter(|skill| skill.reference.name == name);
+        let reference = if let Some(selected) = &selected {
+            available.find(|s| selected.contains(&s.reference))
+        } else {
+            // A manually typed ambiguous name needs a menu selection.
+            available.next().filter(|_| available.next().is_none())
+        };
+        if let Some(skill) = reference {
+            rewritten.replace_range(at..at + 1, "$");
+            if given.insert(name) {
+                typed.push(json!({ "type": "skill", "name": name, "path": skill.reference.path }));
+            }
+        } else if selected.as_ref().is_some_and(|refs| refs.iter().any(|r| r.name == name)) {
+            // A stale $name must not fall through to Codex's own name lookup.
+            rewritten.replace_range(at..at + 1, "/");
+        }
+    }
+    let context = quote_context_skill_mentions(context, skills);
+    first["text"] = json!(format!("{context}{rewritten}"));
+    input.extend(typed);
+}
+
+/// Codex scans dollar mentions even within quotes, backticks and parentheses.
+/// Quote catalog names and explicit skill links in prepended context while
+/// preserving shell variables, substitutions and other dollar signs.
+fn quote_context_skill_mentions(context: &str, skills: &[ListedSkill]) -> String {
+    let mut quoted = context.to_owned();
+    for (at, _) in context.rmatch_indices('$') {
+        let rest = &context[at + 1..];
+        let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | ':')).unwrap_or(rest.len());
+        let name = &rest[..end];
+        let path = context[..at].ends_with('[').then(|| {
+            let path = rest[end..].strip_prefix(']')?.trim_start().strip_prefix('(')?.split_once(')')?.0.trim();
+            Some(path.strip_prefix("skill://").unwrap_or(path))
+        }).flatten();
+        if skills.iter().any(|skill| skill.reference.name == name
+            || path.is_some_and(|path| skill.reference.path == Path::new(path)))
+        {
+            quoted.replace_range(at..at + 1, "&#36;");
+        }
+    }
+    quoted
 }
 
 struct Agent {
@@ -281,7 +396,7 @@ impl Agent {
                     return Ok(json!({ "accepted": false }));
                 };
                 let message_id = params.get("messageId").and_then(Value::as_str).unwrap_or("").to_string();
-                let steer = json!({ "threadId": s.id, "expectedTurnId": turn, "input": prompt_input(&params), "clientUserMessageId": message_id });
+                let steer = json!({ "threadId": s.id, "expectedTurnId": turn, "input": s.give_skills(&params, prompt_input(&params)), "clientUserMessageId": message_id });
                 match s.codex.request("turn/steer", steer, REQUEST_TIMEOUT) {
                     Ok(_) => {
                         self.client.notify("_axel/steered", json!({ "sessionId": s.id, "messageId": message_id }));
@@ -325,7 +440,8 @@ impl Agent {
     /// Start `codex app-server` and a thread on it (or resume one).
     fn open(self: &Arc<Self>, params: &Value, resume: Option<String>) -> RpcResult {
         let cwd = PathBuf::from(params.get("cwd").and_then(Value::as_str).unwrap_or("."));
-        let codex = spawn_codex(&cwd)?;
+        let (changed, refresh) = mpsc::sync_channel(1);
+        let codex = spawn_codex(&cwd, changed)?;
         codex
             .request("initialize", json!({ "clientInfo": { "name": "axel", "title": "Axel", "version": env!("CARGO_PKG_VERSION") } }), START_TIMEOUT)
             .map_err(RpcError::internal)?;
@@ -350,6 +466,7 @@ impl Agent {
             model: Mutex::new(None),
             turn: Mutex::new(None),
             meter: Mutex::new(CodexMeter::new(current_model.clone())),
+            skills: Mutex::new(list_skills(&codex, &cwd, false)),
         });
         self.sessions.lock().expect("sessions lock").insert(thread_id.clone(), session.clone());
         self.read_limits_later(&codex);
@@ -362,11 +479,13 @@ impl Agent {
             }
         }
         let models = list_models(&codex, current_model);
-        self.send_commands_later(&thread_id);
+        let catalog = command_catalog(&session.skills.lock().expect("skills lock"));
+        self.watch_skills(&session, cwd, refresh);
         Ok(json!({
             "sessionId": thread_id,
             "modes": modes(Mode::Default),
             "models": models,
+            "_meta": { "axel": { "availableCommands": catalog } },
         }))
     }
 
@@ -387,13 +506,27 @@ impl Agent {
         });
     }
 
-    /// codex-acp's slash commands, once the session reply is out.
-    fn send_commands_later(&self, session_id: &str) {
+    /// Publish the initial catalog after the session reply, then refresh it
+    /// on app-server notifications, including while no turn is running.
+    fn watch_skills(&self, session: &Arc<Session>, cwd: PathBuf, refresh: Receiver<()>) {
         let client = self.client.clone();
-        let sid = session_id.to_string();
+        let session = Arc::downgrade(session);
         std::thread::spawn(move || {
             std::thread::sleep(COMMANDS_DELAY);
-            client.update(&sid, json!({ "sessionUpdate": "available_commands_update", "availableCommands": commands() }));
+            let mut reload = false;
+            while let Some(s) = session.upgrade() {
+                if reload {
+                    let updated = list_skills(&s.codex, &cwd, true);
+                    *s.skills.lock().expect("skills lock") = updated;
+                }
+                let catalog = command_catalog(&s.skills.lock().expect("skills lock"));
+                client.update(&s.id, json!({ "sessionUpdate": "available_commands_update", "availableCommands": catalog }));
+                drop(s);
+                if refresh.recv().is_err() {
+                    break;
+                }
+                reload = true;
+            }
         });
     }
 
@@ -410,7 +543,7 @@ impl Agent {
         } else if let Some(target) = review_target(&text) {
             Some(s.codex.request("review/start", json!({ "threadId": s.id, "target": target }), START_TIMEOUT).map_err(RpcError::internal)?)
         } else {
-            let input = if slash(&text, "init").is_some() { vec![json!({ "type": "text", "text": INIT_PROMPT, "text_elements": [] })] } else { input };
+            let input = if slash(&text, "init").is_some() { vec![json!({ "type": "text", "text": INIT_PROMPT, "text_elements": [] })] } else { s.give_skills(params, input) };
             let mut turn = json!({ "threadId": s.id, "input": input, "approvalPolicy": approval, "sandboxPolicy": sandbox });
             if let Some(m) = s.model.lock().expect("model lock").clone() {
                 turn["model"] = json!(m);
@@ -781,7 +914,7 @@ fn user_questions(params: &Value) -> Result<&Vec<Value>, String> {
 }
 
 /// `codex app-server` in `cwd`, with a reader that routes its messages.
-fn spawn_codex(cwd: &PathBuf) -> Result<Arc<Codex>, RpcError> {
+fn spawn_codex(cwd: &Path, changed: mpsc::SyncSender<()>) -> Result<Arc<Codex>, RpcError> {
     let exe = std::env::var("CODEX_EXECUTABLE").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "codex".into());
     let mut child = Command::new(&exe)
         .arg("app-server")
@@ -795,12 +928,13 @@ fn spawn_codex(cwd: &PathBuf) -> Result<Arc<Codex>, RpcError> {
     let stdout = child.stdout.take().expect("stdout was set to piped above");
     let (tx, rx) = mpsc::channel();
     let codex = Arc::new(Codex { stdin: Lines::new(stdin), child: Mutex::new(child), next_id: AtomicU64::new(1), pending: Mutex::new(HashMap::new()), events: Mutex::new(rx) });
-    let reader = codex.clone();
+    let reader = Arc::downgrade(&codex);
     std::thread::spawn(move || {
         for line in bounded_lines(BufReader::new(stdout), "axel codex-acp").map_while(Result::ok) {
             let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
             if msg.get("method").is_none() {
                 let Some(id) = msg.get("id").and_then(Value::as_u64) else { continue };
+                let Some(reader) = reader.upgrade() else { break };
                 if let Some(waiter) = reader.pending.lock().expect("pending lock").remove(&id) {
                     // The requester timed out meanwhile: nobody to tell.
                     let _ = waiter.send(match msg.get("error") {
@@ -808,11 +942,15 @@ fn spawn_codex(cwd: &PathBuf) -> Result<Arc<Codex>, RpcError> {
                         None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
                     });
                 }
+            } else if msg.get("method").and_then(Value::as_str) == Some("skills/changed") {
+                let _ = changed.try_send(());
             } else if tx.send(msg).is_err() {
                 break;
             }
         }
-        reader.pending.lock().expect("pending lock").clear();
+        if let Some(reader) = reader.upgrade() {
+            reader.pending.lock().expect("pending lock").clear();
+        }
     });
     Ok(codex)
 }
@@ -974,19 +1112,48 @@ fn review_target(text: &str) -> Option<Value> {
 }
 
 /// codex-acp's built-in slash commands (less `logout`, which Axel doesn't offer).
-fn commands() -> Value {
-    json!([
-        { "name": "review", "description": "Review my current changes and find issues", "input": { "hint": "optional custom review instructions" } },
-        { "name": "review-branch", "description": "Review the code changes against a specific branch", "input": { "hint": "branch name" } },
-        { "name": "review-commit", "description": "Review the code changes introduced by a commit", "input": { "hint": "commit sha" } },
-        { "name": "init", "description": "create an AGENTS.md file with instructions for Codex", "input": null },
-        { "name": "compact", "description": "summarize conversation to prevent hitting the context limit", "input": null }
-    ])
+const BUILTINS: [(&str, &str, Option<&str>); 5] = [
+    ("review", "Review my current changes and find issues", Some("optional custom review instructions")),
+    ("review-branch", "Review the code changes against a specific branch", Some("branch name")),
+    ("review-commit", "Review the code changes introduced by a commit", Some("commit sha")),
+    ("init", "create an AGENTS.md file with instructions for Codex", None),
+    ("compact", "summarize conversation to prevent hitting the context limit", None),
+];
+
+pub(crate) fn is_builtin(name: &str) -> bool {
+    BUILTINS.iter().any(|(builtin, _, _)| *builtin == name)
+}
+
+fn command_catalog(skills: &[ListedSkill]) -> Vec<Value> {
+    let builtins = BUILTINS.iter().map(|(name, description, hint)| json!({
+        "name": name, "description": description, "input": hint.map(|hint| json!({ "hint": hint })),
+    }));
+    let skills = skills.iter().filter(|skill| !is_builtin(&skill.reference.name)).map(|skill| json!({
+        "name": skill.reference.name,
+        "description": skill.description,
+        "_meta": { "axel": { "kind": "skill", "path": skill.reference.path } },
+    }));
+    builtins.chain(skills).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skills_list_keeps_distinct_paths_and_only_enabled_complete_entries() {
+        let reply = json!({ "data": [{ "skills": [
+            { "name": "notes", "path": "/repo/SKILL.md", "description": "Repo notes", "enabled": true },
+            { "name": "notes", "path": "/repo/SKILL.md" },
+            { "name": "notes", "path": "/home/SKILL.md" },
+            { "name": "off", "path": "/off/SKILL.md", "enabled": false },
+            { "name": "broken" }
+        ] }] });
+        let skills = listed_skills(&reply);
+        assert_eq!(skills.len(), 2);
+        assert_eq!(skills[0].description, "Repo notes");
+        assert_eq!(skills[1].reference.path, PathBuf::from("/home/SKILL.md"));
+    }
 
     #[test]
     fn modes_map_to_policies() {

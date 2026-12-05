@@ -311,6 +311,8 @@ pub struct ThreadItem {
     /// A prompt sent into the running turn that the agent hasn't read yet
     /// (pending, `content.steering`); a queued one waits for the turn to end.
     pub steering: bool,
+    /// Explicit Codex skill selections carried with this queued or sent prompt.
+    pub skills: Vec<axel_acp::socket::SkillRef>,
 }
 
 /// A session of the thread that has not ended.

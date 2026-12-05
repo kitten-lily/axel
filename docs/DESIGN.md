@@ -847,6 +847,15 @@ and write the disk just like them), which also saves Claude a ToolSearch round t
 turn. No Node or npm is needed; `AXEL_ACP_CLAUDE=claude-code-acp` goes back to Zed's.
 `crates/acp/tests/claude_acp.rs` checks it against a fake `claude`.
 
+**Composer completion.** Tab opens the destination session's slash menu. Codex lists enabled skills
+for that session's cwd through app-server and refreshes the catalog on `skills/changed`, even while
+idle. The menu shows skill names and descriptions and distinguishes duplicate names by path. Codex
+skills can be completed at later word starts with `/` or `$`. The menu inserts `$name` and keeps the
+selected path with its name through edits, queuing, retries, and steering. Owners can also type an
+unambiguous `$name` or use `/name` in command position. Built-in command names are reserved.
+Axel resolves only the owner's invocations and sends typed skill input. If the selected path is disabled or removed, the reference goes
+through as ordinary text.
+
 **So is Codex's** (`axel codex-acp`, `axel-acp/src/codex/`). Zed's `codex-acp` compiles
 OpenAI's engine in (codex-core, pinned to one Codex release), so it lags the `codex` you
 have installed: it can't use models newer than its pin. Axel's drives your `codex` over
@@ -855,8 +864,7 @@ its own JSON-RPC protocol, `codex app-server` (`thread/start` or `thread/resume`
 `model/list`, `review/start`, `thread/compact/start`), and answers Codex's command,
 file-change and permission approvals from the host. Up to the host it sends what `codex-acp`
 0.16.0 sends: chunks, tool calls with its titles, kinds, locations and diffs, plans, usage,
-its slash commands and permission options, replay on `session/load`. On purpose, it differs
-in three ways:
+its slash commands and permission options, replay on `session/load`. It differs in three ways:
 
 - it takes the host's mode ids, each an approval policy and a sandbox:
   - `default` asks unless the action is known to be safe, in a workspace-write sandbox;

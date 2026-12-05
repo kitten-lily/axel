@@ -171,7 +171,7 @@ pub fn reply_for(item: &ThreadItem, answer: &Answer) -> Reply {
             }
         },
         Answer::Text(text) if text.trim().is_empty() => Reply::Leave,
-        Answer::Text(text) => Reply::Send(SendCommand::Prompt { text: text.clone(), attachments: Vec::new(), steer: true }),
+        Answer::Text(text) => Reply::Send(SendCommand::Prompt { text: text.clone(), attachments: Vec::new(), steer: true, skills: vec![] }),
         Answer::Unanswered(Unanswered::Busy) => Reply::Busy,
         Answer::Unanswered(why) if why.is_unreachable() => Reply::Unreachable(format!("{why:?}")),
         Answer::Unanswered(_) => Reply::Leave,
@@ -203,6 +203,7 @@ mod tests {
             attachments: Vec::new(),
             relay_to: None,
             steering: false,
+            skills: Vec::new(),
         }
     }
 
@@ -233,7 +234,7 @@ mod tests {
         let single = question(None);
         assert_eq!(answer_id(reply_for(&single, &Answer::Ids(vec!["answer:1".into()]))), "answer:1");
         let typed = reply_for(&single, &Answer::Text("MySQL".into()));
-        assert_eq!(typed, Reply::Send(SendCommand::Prompt { text: "MySQL".into(), attachments: vec![], steer: true }));
+        assert_eq!(typed, Reply::Send(SendCommand::Prompt { text: "MySQL".into(), attachments: vec![], steer: true, skills: vec![] }));
         assert_eq!(reply_for(&single, &Answer::Text("  ".into())), Reply::Leave);
         let multiple = question(Some((1, 2)));
         let both = Answer::Ids(vec!["answer:0".into(), "answer:1".into()]);

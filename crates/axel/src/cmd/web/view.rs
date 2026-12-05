@@ -185,6 +185,7 @@ mod tests {
             attachments: vec![],
             relay_to: None,
             steering: false,
+            skills: Vec::new(),
         }
     }
 

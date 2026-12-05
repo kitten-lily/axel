@@ -1475,6 +1475,7 @@ fn move_here(ctx: &Ctx, s: &axel_store::Session, agent: &axel_store::Agent, from
         runtime: Some(axel_store::SessionRuntime::Managed),
         prompt: Some(prompt),
         attachments: vec![],
+        skills: vec![],
         work_dir: Some(work_dir),
         resume: Some(transcript.native_id),
     };
@@ -1868,6 +1869,7 @@ fn start_job(ctx: &Ctx, job: &Job) -> Result<String> {
         runtime: Some(axel_store::SessionRuntime::Managed),
         prompt: Some(job.prompt.clone()),
         attachments,
+        skills: vec![],
         work_dir: Some(work_dir.clone()),
         resume,
     };

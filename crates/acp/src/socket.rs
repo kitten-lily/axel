@@ -41,6 +41,8 @@ pub enum Command {
         /// Another agent wrote this (`axel send`), not the owner.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<Sender>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skills: Vec<SkillRef>,
     },
     /// A note from another agent that needs no reply: it shows on the thread
     /// and the agent reads it with its next turn, but it starts no turn.
@@ -52,7 +54,12 @@ pub enum Command {
     /// taken in).
     Dequeue { item_id: String },
     /// Change the text of a prompt not read yet; an error once the agent has.
-    Edit { item_id: String, text: String },
+    Edit {
+        item_id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skills: Vec<SkillRef>,
+    },
     /// Switch the session's runtime mode (policy and the adapter's native mode).
     SetMode { mode: axel_store::RuntimeMode },
     /// Cancel the running turn (`session/cancel`); also rejects pending permissions.
@@ -101,6 +108,39 @@ pub struct SlashCommand {
     pub name: String,
     pub description: String,
     pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_path: Option<PathBuf>,
+}
+
+/// The identity of one Codex skill, independent of catalog refreshes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillRef {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+impl SkillRef {
+    /// Whether this skill still appears as a token in the edited text.
+    pub fn is_named_in(&self, text: &str) -> bool {
+        skill_invocations(text).any(|(_, name)| name == self.name)
+    }
+}
+
+/// Byte starts and names of $skill references, or /skill in command position.
+pub(crate) fn skill_invocations(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.char_indices().filter_map(move |(at, sigil)| {
+        if !matches!(sigil, '/' | '$') || (at != 0 && !text[..at].ends_with(char::is_whitespace)) {
+            return None;
+        }
+        let head = text[..at].trim();
+        if sigil == '/' && !head.is_empty() && !(head.starts_with('@') && !head.contains(char::is_whitespace)) {
+            return None;
+        }
+        let rest = &text[at + 1..];
+        let end = rest.find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | ':' | '.')).unwrap_or(rest.len());
+        let name = rest[..end].trim_end_matches(['.', ':']);
+        (!name.is_empty() && !rest[end..].starts_with('/')).then_some((at, name))
+    })
 }
 
 /// Send one command and wait for its reply (blocking, [`TIMEOUT`]).
@@ -177,11 +217,11 @@ mod tests {
         );
         // `steer` is omitted when false so old hosts still parse plain prompts.
         assert_eq!(
-            serde_json::to_value(Command::Prompt { text: "x".into(), attachments: vec![], steer: false, from: None }).unwrap(),
+            serde_json::to_value(Command::Prompt { text: "x".into(), attachments: vec![], steer: false, from: None, skills: vec![] }).unwrap(),
             serde_json::json!({"cmd": "prompt", "text": "x"})
         );
         let c: Command = serde_json::from_str(r#"{"cmd":"prompt","text":"x","steer":true}"#).unwrap();
-        assert_eq!(c, Command::Prompt { text: "x".into(), attachments: vec![], steer: true, from: None });
+        assert_eq!(c, Command::Prompt { text: "x".into(), attachments: vec![], steer: true, from: None, skills: vec![] });
         assert_eq!(
             serde_json::to_string(&Reply::Ok).unwrap(),
             r#"{"reply":"ok"}"#
@@ -200,7 +240,7 @@ mod tests {
             reader.read_line(&mut line).unwrap();
             let cmd: Command = serde_json::from_str(line.trim()).unwrap();
             let reply = match cmd {
-                Command::Prompt { text, attachments, steer: false, from: None } if text == "hi" && attachments.is_empty() => {
+                Command::Prompt { text, attachments, steer: false, from: None, .. } if text == "hi" && attachments.is_empty() => {
                     Reply::Ok
                 }
                 Command::Status => Reply::Status {
@@ -224,6 +264,7 @@ mod tests {
                 attachments: vec![],
                 steer: false,
                 from: None,
+                skills: vec![],
             },
         )
         .unwrap();

@@ -5,6 +5,7 @@
 //! delete by character, word (Option / Ctrl) and line (Cmd, ^A ^E ^U ^K),
 //! yank what was killed (^Y), undo and redo (⌘Z / ^Z, ⇧⌘Z).
 
+use axel_acp::socket::SkillRef;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::util::{cells, char_width};
@@ -42,14 +43,17 @@ pub fn is_name_char(c: char) -> bool {
 /// Steps kept for undo.
 const UNDO_DEPTH: usize = 200;
 
+type Snapshot = (Vec<char>, usize, Vec<SkillRef>);
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TextInput {
     chars: Vec<char>,
     /// Cursor position in characters, `0..=chars.len()`.
     cursor: usize,
-    /// (text, cursor) before each undoable step, oldest first.
-    undo: Vec<(Vec<char>, usize)>,
-    redo: Vec<(Vec<char>, usize)>,
+    skills: Vec<SkillRef>,
+    /// Before each undoable step, oldest first.
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
     /// The last edit, to group typing; `None` after a move.
     last: Option<Edit>,
     /// What ^U ^K ^W ⌥⌫ last removed, for ^Y.
@@ -83,9 +87,31 @@ impl TextInput {
 
     /// Replace the text (a recalled prompt, a reset): one undoable step.
     pub fn set_text(&mut self, text: &str) {
+        self.set_text_with_skills(text, Vec::new());
+    }
+
+    pub(crate) fn set_text_with_skills(&mut self, text: &str, skills: Vec<SkillRef>) {
         self.save(Edit::Other);
         self.chars = text.chars().collect();
         self.cursor = self.chars.len();
+        self.skills = skills;
+    }
+
+    pub(crate) fn skills(&self) -> &[SkillRef] {
+        &self.skills
+    }
+
+    pub(crate) fn prune_skills(&mut self) {
+        if !self.skills.is_empty() {
+            let text = self.text();
+            self.skills.retain(|skill| skill.is_named_in(&text));
+        }
+    }
+
+    pub(crate) fn complete_skill(&mut self, at: usize, end: usize, skill: SkillRef) {
+        self.complete_token(at, end, '$', &skill.name);
+        self.skills.retain(|other| other.name != skill.name);
+        self.skills.push(skill);
     }
 
     pub fn clear(&mut self) {
@@ -93,6 +119,7 @@ impl TextInput {
             self.save(Edit::Other);
         }
         self.chars.clear();
+        self.skills.clear();
         self.cursor = 0;
     }
 
@@ -103,7 +130,7 @@ impl TextInput {
         if edit == Edit::Typing && self.last == Some(Edit::Typing) {
             return;
         }
-        self.undo.push((self.chars.clone(), self.cursor));
+        self.undo.push((self.chars.clone(), self.cursor, self.skills.clone()));
         if self.undo.len() > UNDO_DEPTH {
             self.undo.remove(0);
         }
@@ -118,8 +145,8 @@ impl TextInput {
 
     pub fn undo(&mut self) {
         self.vertical_goal = None;
-        if let Some((chars, cursor)) = self.undo.pop() {
-            self.redo.push((std::mem::replace(&mut self.chars, chars), self.cursor));
+        if let Some((chars, cursor, skills)) = self.undo.pop() {
+            self.redo.push((std::mem::replace(&mut self.chars, chars), self.cursor, std::mem::replace(&mut self.skills, skills)));
             self.cursor = cursor;
             debug_assert!(self.cursor <= self.chars.len(), "a saved cursor fits its saved text");
         }
@@ -128,8 +155,8 @@ impl TextInput {
 
     pub fn redo(&mut self) {
         self.vertical_goal = None;
-        if let Some((chars, cursor)) = self.redo.pop() {
-            self.undo.push((std::mem::replace(&mut self.chars, chars), self.cursor));
+        if let Some((chars, cursor, skills)) = self.redo.pop() {
+            self.undo.push((std::mem::replace(&mut self.chars, chars), self.cursor, std::mem::replace(&mut self.skills, skills)));
             self.cursor = cursor;
             debug_assert!(self.cursor <= self.chars.len(), "a saved cursor fits its saved text");
         }
@@ -179,20 +206,18 @@ impl TextInput {
         self.complete_token(at, end, '@', name);
     }
 
-    pub(crate) fn slash_at_cursor(&self) -> Option<(usize, usize, String)> {
-        let mut at = self.chars.iter().position(|c| !c.is_whitespace())?;
-        if self.chars[at] == '@' {
-            let after_mention = self.chars[at..].iter().position(|c| c.is_whitespace())? + at;
-            at = self.chars[after_mention..].iter().position(|c| !c.is_whitespace())? + after_mention;
-        }
-        if self.chars[at] != '/' {
+    /// The token under the cursor and whether it can also name a command.
+    pub(crate) fn slash_at_cursor(&self) -> Option<(usize, usize, String, bool)> {
+        let start = self.chars[..self.cursor].iter().rposition(|c| c.is_whitespace()).map_or(0, |i| i + 1);
+        let sigil = *self.chars.get(start)?;
+        if self.cursor == start || !matches!(sigil, '/' | '$') {
             return None;
         }
-        let end = self.chars[at..].iter().position(|c| c.is_whitespace()).map_or(self.chars.len(), |n| at + n);
-        if self.cursor <= at || self.cursor > end {
-            return None;
-        }
-        Some((at, end, self.chars[at + 1..self.cursor].iter().collect()))
+        let end = self.chars[start..].iter().position(|c| c.is_whitespace()).map_or(self.chars.len(), |n| start + n);
+        let head = self.chars[..start].iter().collect::<String>();
+        let head = head.trim();
+        let commands = sigil == '/' && (head.is_empty() || (head.starts_with('@') && !head.contains(char::is_whitespace)));
+        Some((start, end, self.chars[start + 1..self.cursor].iter().collect(), commands))
     }
 
     pub(crate) fn complete_token(&mut self, at: usize, end: usize, prefix: char, name: &str) {

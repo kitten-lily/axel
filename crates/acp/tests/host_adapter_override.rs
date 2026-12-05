@@ -80,6 +80,7 @@ fn host(harness: Harness, effort: Effort, agent_env: &[(&str, &str)]) -> Hosted 
         env: agent_env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
         initial_prompt: None,
         initial_attachments: vec![],
+        initial_skills: vec![],
         resume_native_id: None,
         initial_from: None,
         reply_with: None,

@@ -30,8 +30,27 @@ fn note(method: &str, params: Value) {
 
 const THREAD: &str = "01a19a8d-4998-7773-9f60-9dc35e9afdaa";
 
+const SKILLS_CHANGED: &str = ".fake-codex-skills-changed";
+
+fn skills(params: &Value) -> Value {
+    let changed = std::path::Path::new(SKILLS_CHANGED).exists();
+    json!({ "data": [{ "cwd": params["cwds"][0], "skills": [
+        { "name": "format-notes", "description": "Format workshop notes", "path": "/project/format-notes/SKILL.md", "enabled": !changed },
+        { "name": "format-notes", "description": "Format personal notes", "path": "/personal/format-notes/SKILL.md", "enabled": true },
+        { "name": "check-notes", "description": "Check the notes", "path": "/project/check-notes/SKILL.md", "enabled": true },
+        { "name": "disabled", "description": "A disabled skill", "path": "/project/disabled/SKILL.md", "enabled": false },
+        { "name": "review", "description": "A conflicting skill", "path": "/project/review/SKILL.md", "enabled": true }
+    ] }] })
+}
+
 fn main() {
     assert_eq!(std::env::args().nth(1).as_deref(), Some("app-server"));
+    std::thread::spawn(|| {
+        while !std::path::Path::new(SKILLS_CHANGED).exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        note("skills/changed", json!({}));
+    });
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
     let mut turns = 0;
@@ -56,6 +75,7 @@ fn main() {
             "account/rateLimits/read" => reply(json!({ "rateLimits": { "limitId": "codex", "planType": "plus",
                 "primary": { "usedPercent": 42.0, "windowDurationMins": 300, "resetsAt": 1000 },
                 "secondary": { "usedPercent": 7.0, "windowDurationMins": 10080, "resetsAt": 2000 } } })),
+            "skills/list" => reply(skills(&params)),
             "model/list" => reply(json!({ "data": [
                 { "id": "gpt-test", "displayName": "GPT Test", "description": "fast", "hidden": false, "isDefault": true },
                 { "id": "gpt-big", "displayName": "GPT Big", "description": "smart", "hidden": false, "isDefault": false },
@@ -89,9 +109,21 @@ fn main() {
                     while let Some(Ok(l)) = lines.next() {
                         let Ok(m) = serde_json::from_str::<Value>(&l) else { continue };
                         log(&json!({ "method": m.get("method"), "params": m.get("params") }));
-                        if m["method"] == "turn/interrupt" {
-                            send(json!({ "id": m["id"], "result": {} }));
-                            break;
+                        match m["method"].as_str() {
+                            Some("turn/interrupt") => {
+                                send(json!({ "id": m["id"], "result": {} }));
+                                break;
+                            }
+                            Some("skills/list") => send(json!({ "id": m["id"], "result": skills(&m["params"]) })),
+                            Some("turn/steer") => {
+                                let text = m["params"]["input"][0]["text"].as_str().unwrap_or("");
+                                if text.starts_with("queue ") {
+                                    send(json!({ "id": m["id"], "error": { "code": -32602, "message": "turn not accepting this prompt" } }));
+                                } else {
+                                    send(json!({ "id": m["id"], "result": { "turnId": turn } }));
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     note("turn/completed", json!({ "threadId": THREAD, "turn": { "id": turn, "status": "interrupted" } }));

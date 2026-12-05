@@ -34,6 +34,7 @@ pub struct LaunchOptions {
     pub prompt: Option<String>,
     /// Files dropped into the prompt field, sent with the first message.
     pub attachments: Vec<PathBuf>,
+    pub skills: Vec<axel_acp::socket::SkillRef>,
     /// Work here instead of the thread's project (a remote job's worktree).
     pub work_dir: Option<PathBuf>,
     /// Continue this harness conversation (its native session id) instead of
@@ -119,7 +120,7 @@ pub fn runtime_label(harness: &axel_store::Harness) -> String {
 /// its own session's in its environment, and a host started from there would
 /// take them for its own (the caller's intent sent as the first prompt).  A
 /// spec that wants one sets it again.
-pub const LAUNCH_INPUTS: &[&str] = &["AXEL_PROMPT", "AXEL_PROMPT_FROM", "AXEL_ATTACHMENTS", "AXEL_CWD", "AXEL_RESUME"];
+pub const LAUNCH_INPUTS: &[&str] = &["AXEL_PROMPT", "AXEL_PROMPT_FROM", "AXEL_ATTACHMENTS", "AXEL_PROMPT_SKILLS", "AXEL_CWD", "AXEL_RESUME"];
 
 /// Longest [`spawn_detached`] waits for a host's socket before it returns
 /// with a warning; also how long a new session may go without recording its
@@ -277,6 +278,9 @@ pub fn launch(ctx: &Ctx, req: LaunchRequest, opts: LaunchOptions) -> Result<Laun
         // Resuming with nothing new to say: the conversation picks up where it
         // was, without the thread's intent sent again.
         let first = if resume.is_some() && opts.prompt.is_none() { None } else { Some(prompt.as_str()) };
+        if !opts.skills.is_empty() {
+            spec.env.push(("AXEL_PROMPT_SKILLS".into(), serde_json::to_string(&opts.skills)?));
+        }
         return start_managed(ctx, started, &spec, first, &attachments, resume, opts.target);
     }
     match (&ctx.rex, opts.target) {

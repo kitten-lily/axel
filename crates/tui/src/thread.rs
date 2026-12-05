@@ -8,6 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use std::path::PathBuf;
 
+use axel_acp::socket::SkillRef;
 use axel_i18n::t;
 
 use crate::attach::parse_dropped_paths;
@@ -24,13 +25,13 @@ pub enum SendCommand {
     /// While a turn runs the host sends the prompt into it (the agent reads it
     /// at its next step) or, when the harness can't take it, queues it;
     /// `steer` instead interrupts the running turn and starts this one.
-    Prompt { text: String, attachments: Vec<PathBuf>, steer: bool },
+    Prompt { text: String, attachments: Vec<PathBuf>, steer: bool, skills: Vec<SkillRef> },
     /// Send a queued prompt now (into the running turn, or interrupting it).
     Steer { item_id: String },
     /// Withdraw a prompt the agent hasn't read yet.
     Dequeue { item_id: String },
     /// Change the text of a prompt the agent hasn't read yet.
-    Edit { item_id: String, text: String },
+    Edit { item_id: String, text: String, skills: Vec<SkillRef> },
     /// Switch the session's runtime mode.
     SetMode { mode: RuntimeMode },
     Cancel,
@@ -156,10 +157,10 @@ pub enum Focus {
 /// What the last [`ThreadAction::Send`] was, so its reply can be applied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum InFlight {
-    Prompt { session_id: String, text: String, composer_text: String, attachments: Vec<PathBuf>, pin: Option<ComposerTarget> },
+    Prompt { session_id: String, text: String, composer_text: String, attachments: Vec<PathBuf>, pin: Option<ComposerTarget>, skills: Vec<SkillRef> },
     Dequeue { text: String },
     /// An edit of a not-yet-read prompt.
-    Edit { item_id: String, text: String },
+    Edit { item_id: String, text: String, skills: Vec<SkillRef> },
     Other,
 }
 
@@ -350,10 +351,10 @@ pub struct ThreadView {
     /// Selected row while `focus == Queue`.
     pub queue_sel: usize,
     /// Prompts sent from this view, oldest first (history before the store catches up).
-    sent: Vec<String>,
+    sent: Vec<(String, Vec<SkillRef>)>,
     /// ↑/↓ history browsing: index into `history()` and the draft it replaced.
     hist_pos: Option<usize>,
-    hist_draft: String,
+    hist_draft: (String, Vec<SkillRef>),
     /// Text columns last reported by the terminal layout.
     composer_width: usize,
     in_flight: Option<InFlight>,
@@ -396,7 +397,7 @@ impl ThreadView {
             queue_sel: 0,
             sent: Vec::new(),
             hist_pos: None,
-            hist_draft: String::new(),
+            hist_draft: Default::default(),
             composer_width: usize::MAX,
             in_flight: None,
             returned: None,
@@ -713,34 +714,31 @@ impl ThreadView {
     /// The owner's previous prompts on this thread, oldest first, without duplicates
     /// (the latest occurrence wins).
     pub fn history(&self) -> Vec<String> {
-        let mut all: Vec<String> = self
-            .data
-            .items
-            .iter()
-            .filter(|it| it.kind == ItemKind::UserMessage && it.author.is_none() && it.agent.is_none())
-            .filter_map(|it| match &it.body {
-                ItemBody::Text(t) if !t.trim().is_empty() => Some(t.trim().to_string()),
-                _ => None,
-            })
-            .collect();
-        all.extend(self.sent.iter().cloned());
-        let mut out: Vec<String> = Vec::with_capacity(all.len());
-        for t in all {
-            out.retain(|o| *o != t);
-            out.push(t);
+        self.history_entries().into_iter().map(|(text, _)| text).collect()
+    }
+
+    fn history_entries(&self) -> Vec<(String, Vec<SkillRef>)> {
+        let stored = self.data.items.iter().filter(|it| is_own_message(it)).filter_map(|it| match &it.body {
+            ItemBody::Text(t) if !t.trim().is_empty() => Some((t.trim().to_string(), it.skills.clone())),
+            _ => None,
+        });
+        let mut out: Vec<(String, Vec<SkillRef>)> = Vec::new();
+        for (text, skills) in stored.chain(self.sent.iter().cloned()) {
+            out.retain(|(old, _)| old != &text);
+            out.push((text, skills));
         }
         out
     }
 
     /// ↑ (older) / ↓ (newer) through `history()`; past the newest restores the draft.
     fn history_step(&mut self, older: bool) {
-        let hist = self.history();
+        let hist = self.history_entries();
         if hist.is_empty() {
             return;
         }
         let next = match (self.hist_pos, older) {
             (None, true) => {
-                self.hist_draft = self.composer.text();
+                self.hist_draft = (self.composer.text(), self.composer.skills().to_vec());
                 Some(hist.len() - 1)
             }
             (None, false) => return,
@@ -749,13 +747,8 @@ impl ThreadView {
             (Some(_), false) => None,
         };
         self.hist_pos = next;
-        match next {
-            Some(p) => self.composer.set_text(&hist[p]),
-            None => {
-                let draft = std::mem::take(&mut self.hist_draft);
-                self.composer.set_text(&draft);
-            }
-        }
+        let (text, skills) = next.map_or_else(|| std::mem::take(&mut self.hist_draft), |p| hist[p].clone());
+        self.composer.set_text_with_skills(&text, skills);
     }
 
     pub fn current_row(&self) -> Option<Row> {
@@ -809,7 +802,7 @@ impl ThreadView {
         let failed = matches!(reply, Err(_) | Ok(SendReply::Error { .. }));
         match (&in_flight, &reply) {
             // Show the queued prompt right away; the next refresh brings the stored item.
-            (Some(InFlight::Prompt { session_id, text, attachments, .. }), Ok(SendReply::Queued { item_id } | SendReply::Steering { item_id }))
+            (Some(InFlight::Prompt { session_id, text, attachments, skills, .. }), Ok(SendReply::Queued { item_id } | SendReply::Steering { item_id }))
                 if !self.data.items.iter().any(|it| it.id == *item_id) => {
                     let steering = matches!(reply, Ok(SendReply::Steering { .. }));
                     self.data.items.push(ThreadItem {
@@ -826,24 +819,26 @@ impl ThreadView {
                         attachments: attachments.clone(),
                         relay_to: None,
                         steering,
+                        skills: skills.clone(),
                     });
                 }
             // The edit is saved: the strip shows the new text before the store does.
-            (Some(InFlight::Edit { item_id, text }), Ok(SendReply::Ok)) => {
+            (Some(InFlight::Edit { item_id, text, skills }), Ok(SendReply::Ok)) => {
                 if let Some(it) = self.data.items.iter_mut().find(|it| it.id == *item_id) {
                     it.body = ItemBody::Text(text.clone());
+                    it.skills = skills.clone();
                 }
             }
             // Read before the edit got there: keep the text, to send as a new message.
-            (Some(InFlight::Edit { text, .. }), _) if failed => {
+            (Some(InFlight::Edit { text, skills, .. }), _) if failed => {
                 if self.composer.is_empty() {
-                    self.composer.set_text(text);
+                    self.composer.set_text_with_skills(text, skills.clone());
                 }
             }
             // A failed send gives the text back instead of losing it.
-            (Some(InFlight::Prompt { text, composer_text, attachments, pin, .. }), _) if failed => {
+            (Some(InFlight::Prompt { text, composer_text, attachments, pin, skills, .. }), _) if failed => {
                 if self.composer.is_empty() {
-                    self.composer.set_text(composer_text);
+                    self.composer.set_text_with_skills(composer_text, skills.clone());
                     self.draft_pin = pin.clone();
                     if self.attachments.is_empty() {
                         self.attachments = attachments.clone();
@@ -920,6 +915,7 @@ impl ThreadView {
     pub fn handle_key(&mut self, key: KeyEvent) -> ThreadAction {
         let was_empty = self.draft_empty();
         let action = self.handle_key_inner(key);
+        self.composer.prune_skills();
         self.update_draft_pin(was_empty);
         action
     }
@@ -1188,7 +1184,7 @@ impl ThreadView {
             _ => String::new(),
         };
         if edit {
-            self.composer.set_text(&text);
+            self.composer.set_text_with_skills(&text, it.skills.clone());
             for p in &it.attachments {
                 if !self.attachments.contains(p) {
                     self.attachments.push(p.clone());
@@ -1216,7 +1212,7 @@ impl ThreadView {
             _ => String::new(),
         };
         self.editing = Some(it.id.clone());
-        self.composer.set_text(&text);
+        self.composer.set_text_with_skills(&text, it.skills.clone());
         self.focus = Focus::Composer;
         self.set_status(t!("editing a message not read yet · Enter saves · Esc cancels"));
         ThreadAction::None
@@ -1237,11 +1233,12 @@ impl ThreadView {
         let Some(session_id) = self.data.items.iter().find(|it| it.id == item_id).map(|it| it.session_id.clone()) else {
             return ThreadAction::None;
         };
+        let skills = self.composer.skills().to_vec();
         self.composer.clear();
         self.sending = true;
-        self.in_flight = Some(InFlight::Edit { item_id: item_id.clone(), text: text.clone() });
+        self.in_flight = Some(InFlight::Edit { item_id: item_id.clone(), text: text.clone(), skills: skills.clone() });
         self.set_status(t!("saving…"));
-        ThreadAction::Send { session_id, cmd: SendCommand::Edit { item_id, text } }
+        ThreadAction::Send { session_id, cmd: SendCommand::Edit { item_id, text, skills } }
     }
 
     /// Remove chip `i`; the selection moves to its neighbour.
@@ -1565,17 +1562,18 @@ impl ThreadView {
             self.set_status("starting swarm…");
             return ThreadAction::StartSwarm { command: composer_text };
         }
+        let skills = self.composer.skills().to_vec();
         let remember = |v: &mut Self| {
             let t = composer_text.trim().to_string();
             if !t.is_empty() {
-                v.sent.retain(|s| *s != t);
-                v.sent.push(t);
+                v.sent.retain(|(old, _)| *old != t);
+                v.sent.push((t, skills.clone()));
                 if v.sent.len() > SENT_HISTORY_MAX {
                     v.sent.remove(0);
                 }
             }
             v.hist_pos = None;
-            v.hist_draft.clear();
+            v.hist_draft = Default::default();
             // Sent again: a copy that turns up now is not the failed one's.
             v.returned = None;
         };
@@ -1601,8 +1599,9 @@ impl ThreadView {
                     composer_text: composer_text.clone(),
                     attachments: attachments.clone(),
                     pin: self.draft_pin.take().or_else(|| ComposerTarget::implicit(&self.data)),
+                    skills: skills.clone(),
                 });
-                ThreadAction::Send { session_id, cmd: SendCommand::Prompt { text, attachments, steer } }
+                ThreadAction::Send { session_id, cmd: SendCommand::Prompt { text, attachments, steer, skills } }
             }
             Dispatch::Summon { agent, text } => {
                 remember(self);
@@ -1614,6 +1613,7 @@ impl ThreadView {
                     composer_text: composer_text.clone(),
                     attachments: attachments.clone(),
                     pin: self.draft_pin.take().or_else(|| ComposerTarget::implicit(&self.data)),
+                    skills: skills.clone(),
                 });
                 self.sending = true;
                 self.set_status(t!("summoning @{agent}…", agent = agent));
@@ -1723,6 +1723,7 @@ pub mod fixtures {
             attachments: Vec::new(),
             relay_to: None,
             steering: false,
+            skills: Vec::new(),
         }
     }
 
@@ -2054,7 +2055,7 @@ mod tests {
         let mut v = ThreadView::new("T1", data());
         v.compose_only = true;
         v.set_composer_width(6); // Four text columns beside the prompt.
-        v.sent.push("abcdefghijklmnop".into());
+        v.sent.push(("abcdefghijklmnop".into(), vec![]));
         v.handle_paste("new");
         v.handle_compose_key(key(KeyCode::Up));
         assert_eq!(v.composer.text(), "abcdefghijklmnop");
@@ -2210,7 +2211,7 @@ mod tests {
         assert_eq!(v.help()[0], ("Enter", "decline & redirect"));
         assert_eq!(
             v.handle_key(key(KeyCode::Enter)),
-            ThreadAction::Send { session_id: "S1".into(), cmd: SendCommand::Prompt { text: "run the tests".into(), attachments: vec![], steer: true } }
+            ThreadAction::Send { session_id: "S1".into(), cmd: SendCommand::Prompt { text: "run the tests".into(), attachments: vec![], steer: true, skills: vec![] } }
         );
         assert!(v.composer.is_empty() && v.sending);
         assert_eq!(v.status.as_deref(), Some("declining · redirecting…"));
@@ -2455,7 +2456,7 @@ mod tests {
         type_str(&mut v, "also check logout");
         assert_eq!(
             v.handle_key(key(KeyCode::Enter)),
-            ThreadAction::Send { session_id: "S1".into(), cmd: SendCommand::Prompt { text: "also check logout".into(), attachments: vec![], steer: false } }
+            ThreadAction::Send { session_id: "S1".into(), cmd: SendCommand::Prompt { text: "also check logout".into(), attachments: vec![], steer: false, skills: vec![] } }
         );
         v.on_reply(Ok(SendReply::Queued { item_id: "q1".into() }));
         let q = v.queued();
@@ -2566,7 +2567,7 @@ mod tests {
         type_str(&mut v, "stop, do this instead");
         assert_eq!(
             v.handle_key(ctrl_s),
-            ThreadAction::Send { session_id: "S1".into(), cmd: SendCommand::Prompt { text: "stop, do this instead".into(), attachments: vec![], steer: true } }
+            ThreadAction::Send { session_id: "S1".into(), cmd: SendCommand::Prompt { text: "stop, do this instead".into(), attachments: vec![], steer: true, skills: vec![] } }
         );
         v.on_reply(Ok(SendReply::Queued { item_id: "q3".into() }));
         // Empty composer: steer the oldest queued message.
@@ -2630,6 +2631,26 @@ mod tests {
     }
 
     #[test]
+    fn a_skill_survives_queue_edit_and_a_failed_send() {
+        let mut v = ThreadView::new("T1", busy_data());
+        let skill = SkillRef { name: "notes".into(), path: "/project/notes/SKILL.md".into() };
+        v.composer.set_text_with_skills("Use $notes", vec![skill.clone()]);
+        assert!(matches!(v.handle_key(key(KeyCode::Enter)),
+            ThreadAction::Send { cmd: SendCommand::Prompt { skills, .. }, .. } if skills == [skill.clone()]));
+        v.on_reply(Ok(SendReply::Error { message: "offline".into() }));
+        assert_eq!(v.composer.skills(), std::slice::from_ref(&skill));
+        assert!(matches!(v.handle_key(key(KeyCode::Enter)),
+            ThreadAction::Send { cmd: SendCommand::Prompt { skills, .. }, .. } if skills == [skill.clone()]));
+        v.on_reply(Ok(SendReply::Queued { item_id: "queued-skill".into() }));
+        let i = v.data.items.iter().position(|it| it.id == "queued-skill").unwrap();
+        v.edit_queued(i);
+        v.handle_paste(" on this draft");
+        assert!(matches!(v.handle_key(key(KeyCode::Enter)),
+            ThreadAction::Send { cmd: SendCommand::Edit { text, skills, .. }, .. }
+            if text == "Use $notes on this draft" && skills == [skill]));
+    }
+
+    #[test]
     fn queue_focus_selects_steers_edits_and_removes() {
         let mut d = busy_data();
         d.items.push(queued_item("q1", "first"));
@@ -2659,7 +2680,7 @@ mod tests {
         assert!(v.help().contains(&("Enter", "save edit")));
         // Enter saves it over the message: no new message is sent.
         v.composer.set_text("first, fixed");
-        assert_eq!(v.handle_key(key(KeyCode::Enter)), ThreadAction::Send { session_id: "S1".into(), cmd: SendCommand::Edit { item_id: "q1".into(), text: "first, fixed".into() } });
+        assert_eq!(v.handle_key(key(KeyCode::Enter)), ThreadAction::Send { session_id: "S1".into(), cmd: SendCommand::Edit { item_id: "q1".into(), text: "first, fixed".into(), skills: vec![] } });
         v.on_reply(Ok(SendReply::Ok));
         assert!(v.editing.is_none() && v.composer.is_empty());
         assert!(v.data.items.iter().any(|it| it.id == "q1" && it.body == ItemBody::Text("first, fixed".into())), "shown at once");

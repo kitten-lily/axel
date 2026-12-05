@@ -345,7 +345,7 @@ fn deliver(ctx: &Ctx, thread_id: &str, session_id: &str, text: &str) -> Result<&
     let session = ctx.store.get_session(session_id)?.context(t!("no such session"))?;
     let live = session.ended_at.is_none() && session.runtime == axel_store::SessionRuntime::Managed;
     if live {
-        let cmd = axel_tui::SendCommand::Prompt { text: text.to_string(), attachments: vec![], steer: false };
+        let cmd = axel_tui::SendCommand::Prompt { text: text.to_string(), attachments: vec![], steer: false, skills: vec![] };
         match super::ui::send_to_session(ctx, session_id, cmd)? {
             axel_tui::SendReply::Error { message } => bail!("{message}"),
             axel_tui::SendReply::Queued { .. } => return Ok(t!("queued for its next turn")),
