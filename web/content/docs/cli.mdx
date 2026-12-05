@@ -58,8 +58,9 @@ Thread and session ids accept any unique prefix.
 
 | | |
 |---|---|
-| `axel session ls [--all]` | Sessions, with their state and where they run. |
+| `axel session ls [--all]` | Sessions, with their state and where they run. A host older than the database is marked `stale host`. |
 | `axel session stop SESSION` | End one session and close its pane. |
+| `axel session restart SESSION` | Stop a session's host and start one on this `axel` that continues the same conversation. |
 | `axel session move SESSION --to HOST\|local` | Move a running Claude Code session to a host, or home. |
 | `axel log SESSION [-f]` | The raw frames of a managed session. |
 

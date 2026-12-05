@@ -942,6 +942,21 @@ thread view (TUI, any pane) ──unix socket──▶ axel session host <id> �
   item with `Pending` status; the thread view answers it through the socket. Every frame
   is logged to `~/.axel/logs/SESSION.jsonl`, and the host pane prints a readable, coloured
   line per event. That pane is the raw altitude.
+- **A host older than the database** (issue #26): a host runs for days, and a newer
+  `axel` may migrate `~/.axel/axel.db` meanwhile. Every store write checks `user_version`
+  inside its `BEGIN IMMEDIATE`, under the write lock a migration also takes, so the old
+  build's SQL never runs against the new schema: once the database is newer the store
+  refuses every write (`SchemaUpgraded`, latched). The host then starts no turns (new
+  prompts, `steer`, and the queue after a turn ends; queued prompts stay pending), stops
+  printing one `store:` line per failed write, and says once, in its pane and as an
+  OSC 7501 `error`, to restart it. It can't say so on the thread, since that is a write.
+  Instead the host records its build's `SCHEMA_VERSION` with its socket (local column
+  `sessions.host_schema`), and `axel session ls`, the thread view's footer, the agents
+  pane and the web pane compare it with the database: **stale** when older, **unknown**
+  for a host from before hosts recorded it. `axel session restart SESSION` stops the host,
+  waits for its socket to close, ends the session and starts a new one on the running
+  `axel` that `session/load`s that session's own conversation, in its mode or narrower.
+  Restarting by itself at the end of a turn is a later change.
 - **Thread view**: the timeline at *conversation* altitude (your messages, agent prose,
   questions inline), tool bursts folded into one line; Space expands a fold into the
   *tools* altitude; `l` focuses the host pane (raw); Esc back. A composer at the bottom:
