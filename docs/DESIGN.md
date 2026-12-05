@@ -284,11 +284,12 @@ $ axel                               # in any Rex terminal
 `thread new --no-launch` prepares and records the workspace without starting a
 session. A later `thread spawn` or `thread resume` uses that recorded worktree
 regardless of the current directory. If the recorded worktree is missing, Axel
-restores it from the named branch in a matching local checkout or fetches that
-branch from a configured Git remote. Recovery fetches preserve custom SSH
-commands and allow up to 60 seconds per remote. The restored worktree reflects the branch
-as this device sees it. An existing local branch is used without fetching, and
-unpushed commits from another device cannot be restored. If restoration fails,
+restores it from the named branch in a matching local checkout. It tries the
+local branch first, then cached remote-tracking refs in upstream, origin, and
+remaining remote order. Only when none is available does it fetch in the same
+order. Recovery fetches preserve custom SSH commands and allow up to 60 seconds
+per remote. The restored worktree reflects the branch as this device sees it.
+Unpushed commits from another device cannot be restored. If restoration fails,
 the launch names the missing path.
 
 ## Web panes (RFD 0007)

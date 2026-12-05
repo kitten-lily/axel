@@ -94,7 +94,7 @@ pub fn branch_exists(repo: &Path, branch: &str) -> bool {
 }
 
 /// Find the configured upstream first, then origin, then the remaining remotes.
-fn remote_branch(repo: &Path, branch: &str, fetch: bool) -> Option<String> {
+fn remote_branch(repo: &Path, branch: &str, on_fetch: FetchProgress<'_>) -> Option<String> {
     let remotes = run_git(repo, ["remote"]).ok()?;
     let upstream = run_git(repo, ["config", "--get", &format!("branch.{branch}.remote")])
         .ok()
@@ -115,11 +115,17 @@ fn remote_branch(repo: &Path, branch: &str, fetch: bool) -> Option<String> {
         }
     }
 
+    for &(remote, branch) in &candidates {
+        let tracking = format!("refs/remotes/{remote}/{branch}");
+        if run_git(repo, ["show-ref", "--verify", "--quiet", &tracking]).is_ok() {
+            return Some(tracking);
+        }
+    }
+    let on_fetch = on_fetch?;
     for (remote, branch) in candidates {
         let tracking = format!("refs/remotes/{remote}/{branch}");
-        if run_git(repo, ["show-ref", "--verify", "--quiet", &tracking]).is_ok()
-            || (fetch && fetch_branch(repo, remote, branch, &tracking))
-        {
+        on_fetch(remote, branch);
+        if fetch_branch(repo, remote, branch, &tracking) {
             return Some(tracking);
         }
     }
@@ -218,15 +224,27 @@ fn same_path(a: &Path, b: &Path) -> bool {
 ///
 /// A relative `dest` is resolved against the current directory.
 pub fn ensure_worktree(repo: &Path, branch: &str, dest: &Path) -> Result<PathBuf, Error> {
-    ensure_worktree_inner(repo, branch, dest, true)
+    ensure_worktree_inner(repo, branch, dest, None)
 }
 
 /// Restore a worktree from an existing branch, fetching it if needed.
 pub fn restore_worktree(repo: &Path, branch: &str, dest: &Path) -> Result<PathBuf, Error> {
-    ensure_worktree_inner(repo, branch, dest, false)
+    restore_worktree_with_progress(repo, branch, dest, |_, _| {})
 }
 
-fn ensure_worktree_inner(repo: &Path, branch: &str, dest: &Path, create_branch: bool) -> Result<PathBuf, Error> {
+/// Restore a worktree and call `on_fetch(remote, branch)` before each fetch.
+pub fn restore_worktree_with_progress(
+    repo: &Path,
+    branch: &str,
+    dest: &Path,
+    mut on_fetch: impl FnMut(&str, &str),
+) -> Result<PathBuf, Error> {
+    ensure_worktree_inner(repo, branch, dest, Some(&mut on_fetch))
+}
+
+type FetchProgress<'a> = Option<&'a mut dyn FnMut(&str, &str)>;
+
+fn ensure_worktree_inner(repo: &Path, branch: &str, dest: &Path, on_fetch: FetchProgress<'_>) -> Result<PathBuf, Error> {
     let branch = branch.trim();
     if branch.is_empty() {
         return Err(Error::Invalid("branch name is empty".into()));
@@ -255,7 +273,7 @@ fn ensure_worktree_inner(repo: &Path, branch: &str, dest: &Path, create_branch: 
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
     }
-    add_worktree(&root, branch, &dest, create_branch)?;
+    add_worktree(&root, branch, &dest, on_fetch)?;
     link_manifest(&root, &dest);
     Ok(dest)
 }
@@ -286,7 +304,8 @@ fn check_dest_is_free(worktrees: &[(PathBuf, String)], dest: &Path) -> Result<()
 
 /// `git worktree add` at `dest`: on the local `branch` when it exists, else tracking
 /// a remote branch of that name, else on a new branch forked from `HEAD`.
-fn add_worktree(root: &Path, branch: &str, dest: &Path, create_branch: bool) -> Result<(), Error> {
+fn add_worktree(root: &Path, branch: &str, dest: &Path, on_fetch: FetchProgress<'_>) -> Result<(), Error> {
+    let create_branch = on_fetch.is_none();
     let dest_arg = dest.as_os_str();
     if branch_exists(root, branch) {
         run_git(
@@ -298,7 +317,7 @@ fn add_worktree(root: &Path, branch: &str, dest: &Path, create_branch: bool) -> 
                 OsStr::new(branch),
             ],
         )?;
-    } else if let Some(remote) = remote_branch(root, branch, !create_branch) {
+    } else if let Some(remote) = remote_branch(root, branch, on_fetch) {
         run_git(
             root,
             [
@@ -334,7 +353,6 @@ const FETCH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Fetch only the requested branch without changing the configured refspec.
 fn fetch_branch(root: &Path, remote: &str, branch: &str, tracking: &str) -> bool {
-    eprintln!("fetching {branch} from {remote}");
     let refspec = format!("refs/heads/{branch}:{tracking}");
     let mut command = Command::new("git");
     command
@@ -492,12 +510,34 @@ mod tests {
             run_git(&repo, ["remote", "add", remote, "."]).unwrap();
             run_git(&repo, ["update-ref", &format!("refs/remotes/{remote}/feat"), "HEAD"]).unwrap();
         }
-        assert_eq!(remote_branch(&repo, "feat", true).as_deref(), Some("refs/remotes/origin/feat"));
+        assert_eq!(remote_branch(&repo, "feat", Some(&mut |_, _| panic!("unexpected fetch"))).as_deref(), Some("refs/remotes/origin/feat"));
 
         run_git(&repo, ["config", "branch.feat.remote", "fork"]).unwrap();
         run_git(&repo, ["config", "branch.feat.merge", "refs/heads/review"]).unwrap();
         run_git(&repo, ["update-ref", "refs/remotes/fork/review", "HEAD"]).unwrap();
-        assert_eq!(remote_branch(&repo, "feat", true).as_deref(), Some("refs/remotes/fork/review"));
+        assert_eq!(remote_branch(&repo, "feat", Some(&mut |_, _| panic!("unexpected fetch"))).as_deref(), Some("refs/remotes/fork/review"));
+    }
+
+    #[test]
+    fn restoration_uses_a_cached_fork_without_contacting_origin() {
+        let Some((dir, repo)) = temp_repo() else { return };
+        fs::write(repo.join("record-ssh"), "echo attempt >> fetch-attempts\nexit 1\n").unwrap();
+        run_git(&repo, ["config", "core.sshCommand", "sh ./record-ssh"]).unwrap();
+        run_git(&repo, ["remote", "add", "origin", "ssh://offline.invalid/repo"]).unwrap();
+        run_git(&repo, ["remote", "add", "fork", "./missing-repo"]).unwrap();
+        run_git(&repo, ["update-ref", "refs/remotes/fork/feat", "HEAD"]).unwrap();
+        let dest = dir.path().join("restored");
+        let mut attempts = Vec::new();
+
+        let restored = restore_worktree_with_progress(&repo, "feat", &dest, |remote, branch| {
+            attempts.push((remote.to_owned(), branch.to_owned()));
+        }).unwrap();
+
+        assert_eq!(restored, dest);
+        assert_eq!(current_branch(&restored).as_deref(), Some("feat"));
+        assert!(!repo.join("fetch-attempts").exists());
+        assert!(attempts.is_empty());
+        assert_eq!(run_git(&restored, ["config", "branch.feat.remote"]).unwrap(), "fork");
     }
 
     #[cfg(unix)]
@@ -515,7 +555,11 @@ mod tests {
         let Some((dir, repo)) = temp_repo() else { return };
         run_git(&repo, ["remote", "add", "origin", "./missing-repo"]).unwrap();
         let dest = dir.path().join("worktree");
-        assert!(restore_worktree(&repo, "missing", &dest).is_err());
+        let mut attempts = Vec::new();
+        assert!(restore_worktree_with_progress(&repo, "missing", &dest, |remote, branch| {
+            attempts.push((remote.to_owned(), branch.to_owned()));
+        }).is_err());
+        assert_eq!(attempts, [("origin".into(), "missing".into())]);
         assert!(!branch_exists(&repo, "missing"));
         assert!(!dest.exists());
     }
