@@ -287,7 +287,7 @@ impl Store {
     pub fn insert_agent(&self, a: &NewAgent) -> Result<Agent, Error> {
         assert!(!a.pubkey.is_empty(), "an agent instance has a key");
         let created_at = now();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         let profile_id = match &a.profile_id {
             Some(id) if profile_exists(&tx, id)? => {
                 self.check_same_owner(&tx, id, a.auth_tag.as_ref())?;
@@ -487,7 +487,7 @@ impl Store {
         if from == into {
             return Err(Error::Invalid(format!("profile {from} can't merge into itself")));
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         for id in [from, into] {
             let profile = self.profile(id)?.ok_or_else(|| Error::NotFound(format!("profile {id}")))?;
             if profile.archived_at.is_some() {

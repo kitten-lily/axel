@@ -46,7 +46,7 @@ impl Store {
     /// for that session (from 1), assigned inside a transaction.
     pub fn push_item(&self, item: &NewItem) -> Result<ConversationItem, Error> {
         let content_json = serde_json::to_string(&item.content)?;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         let seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM conversation_items WHERE session_id = ?1",
             [&item.session_id],
@@ -94,7 +94,7 @@ impl Store {
         status: Option<ItemStatus>,
         content_patch: Option<Value>,
     ) -> Result<(), Error> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         let current: Option<String> = tx
             .query_row(
                 "SELECT content_json FROM conversation_items WHERE id = ?1",
@@ -105,31 +105,32 @@ impl Store {
         let Some(current) = current else {
             return Err(Error::NotFound(format!("conversation item {id}")));
         };
-        if let Some(patch) = content_patch {
-            let mut content: Value = serde_json::from_str(&current)?;
-            match (&mut content, patch) {
-                (Value::Object(base), Value::Object(patch)) => {
-                    for (k, v) in patch {
-                        if v.is_null() {
-                            base.remove(&k);
-                        } else {
-                            base.insert(k, v);
+        let content_json = match content_patch {
+            Some(patch) => {
+                let mut content: Value = serde_json::from_str(&current)?;
+                match (&mut content, patch) {
+                    (Value::Object(base), Value::Object(patch)) => {
+                        for (k, v) in patch {
+                            if v.is_null() {
+                                base.remove(&k);
+                            } else {
+                                base.insert(k, v);
+                            }
                         }
                     }
+                    (slot, patch) => *slot = patch,
                 }
-                (slot, patch) => *slot = patch,
+                Some(serde_json::to_string(&content)?)
             }
-            tx.execute(
-                "UPDATE conversation_items SET content_json = ?2 WHERE id = ?1",
-                params![id, serde_json::to_string(&content)?],
-            )?;
-        }
-        if let Some(status) = status {
-            tx.execute(
-                "UPDATE conversation_items SET status = ?2 WHERE id = ?1",
-                params![id, status.as_str()],
-            )?;
-        }
+            None => None,
+        };
+        // One statement: a status and the content it closes land together or not at all.
+        tx.execute(
+            "UPDATE conversation_items
+                SET content_json = COALESCE(?2, content_json), status = COALESCE(?3, status)
+              WHERE id = ?1",
+            params![id, content_json, status.map(ItemStatus::as_str)],
+        )?;
         tx.commit()?;
         Ok(())
     }

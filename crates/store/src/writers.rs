@@ -455,7 +455,7 @@ impl Store {
     /// agent reports for any more has its windows forgotten, as no one will
     /// bring them up to date (local-only).
     pub fn set_plan_account(&self, harness: &Harness, agent: &str, account: &str) -> Result<(), Error> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         let before: Option<String> = tx
             .query_row(
                 "SELECT account FROM plan_accounts WHERE harness = ?1 AND agent_pubkey = ?2",

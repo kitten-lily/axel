@@ -575,6 +575,7 @@ pub async fn run_host(cfg: HostConfig, store: axel_store::Store, signer: axel_id
 //   - stores native session id via store.update_session(harness_session_id)
 //   - serves socket commands; `prompt` sends session/prompt and streams updates into store items; `cancel` → session/cancel
 //   - on every session/update: push/update ConversationItem; on prompt completion: store.record_turn(..)
+//   - streamed text (AssistantMessage/Thought): every write carries the whole text so far; closing the item writes Completed with its full text in one update (or inserts it whole if its inserts all failed), so a closed text item always holds its full text
 //   - session/request_permission → policy::decide(mode, tool_call, disallowed, guard) → Allow(option)/Deny(option)/Ask → Ask = Pending Permission item; wait for socket `answer`
 //   - fs/read_text_file and fs/write_text_file client methods implemented against cwd (write respects plan mode: deny)
 //   - prints one coloured line per event to `out`; appends {ts, dir, frame} JSON lines to log_path
@@ -626,7 +627,9 @@ pub struct ConversationItem { pub id: String, pub session_id: String, pub thread
 pub struct NewItem { pub session_id: String, pub thread_id: String, pub turn: i64, pub kind: ItemKind, pub status: Option<ItemStatus>, pub ref_id: Option<String>, pub content: serde_json::Value }
 impl Store {
     pub fn push_item(&self, item: &NewItem) -> Result<ConversationItem, Error>;
-    pub fn update_item(&self, id: &str, status: Option<ItemStatus>, content_patch: Option<serde_json::Value>) -> Result<(), Error>;  // patch = shallow JSON merge
+    pub fn update_item(&self, id: &str, status: Option<ItemStatus>, content_patch: Option<serde_json::Value>) -> Result<(), Error>;  // patch = shallow JSON merge; status and patch land in one statement
+    // push_item/update_item (and every other read-then-write store method) run in IMMEDIATE transactions:
+    // a deferred one fails at once with SQLITE_BUSY when another connection wrote after its read.
     pub fn item_by_ref(&self, session_id: &str, ref_id: &str) -> Result<Option<ConversationItem>, Error>;
     pub fn items(&self, session_id: &str, after_seq: i64, limit: usize) -> Result<Vec<ConversationItem>, Error>;
     pub fn thread_items(&self, thread_id: &str, limit: usize) -> Result<Vec<ConversationItem>, Error>;   // all sessions, by (at, seq), newest last
