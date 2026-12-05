@@ -1084,8 +1084,8 @@ thread view (TUI, any pane) ──unix socket──▶ axel session host <id> �
   on call timestamps. The pane labels Axel's rolling 24-hour estimates with `~$`;
   external tools can include work outside Axel and use calendar-day windows.
   `axel usage --refresh` reconciles explicitly and prints per-agent 24-hour totals.
-- **Tokens and cache reads.** Every token figure (pane, thread header, controls,
-  CLI, web, charts) is input + cache writes + output. Cache reads stand beside
+- **Tokens and cache reads.** Every token figure (pane, dashboard, thread header,
+  controls, CLI, web, charts) is input + cache writes + output. Cache reads stand beside
   it, dimmed, as "cached": a Claude call re-reads the whole conversation from the
   cache, so they are most of the raw sum and would make a session look many
   times heavier than it is. They are still recorded, sent in usage events and

@@ -37,7 +37,7 @@ claude   5h ▰▰▰▰▱  84% ↻2h    wk ▱▱▱▱▱   9% ↻5d
 Tokens are input, cache writes and output. Cache reads are not in that number: each
 Claude call re-reads the whole conversation from the cache, so a typical session reads
 millions of tokens that way, and adding them would make it look far heavier than it is.
-They show beside it instead, dimmed, as `4.0M cached`: in the pane, the thread header,
+They show beside it instead, dimmed, as `4.0M cached`: in the pane, the dashboard, the thread header,
 the thread controls (Ctrl+D), the web panes (hover a figure to see what it counts) and
 `axel usage --refresh`. They still count toward the estimated cost. The charts follow
 the tokens, so an agent that only read from the cache keeps its row with a quiet chart.

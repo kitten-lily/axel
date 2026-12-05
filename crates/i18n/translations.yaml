@@ -504,8 +504,8 @@
   zh-Hans: "还没有智能体 — 按 n 创建一个。"
 "tokens (1h)":
   zh-Hans: "token（1 小时）"
-"in {input}  out {output}  cache {cache}":
-  zh-Hans: "输入 {input}  输出 {output}  缓存 {cache}"
+"in {input}  out {output}  write {write}  cached {cached}":
+  zh-Hans: "输入 {input}  输出 {output}  缓存写入 {write}  缓存读取 {cached}"
 "${cost} est":
   zh-Hans: "约 ${cost}"
 "{n} unread":

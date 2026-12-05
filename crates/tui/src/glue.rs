@@ -16,7 +16,6 @@ use crate::model::{
     AgentRow, ChoiceOption, DashAgentRow, DashboardData, InboxData, ItemBody, ItemKind, ItemStatus, LiveSession, MessageRow,
     NewAgentSpec, ProjectRow, RequestKind, RequestRow, StatusRow, ThreadData, ThreadItem, ThreadRow, TokensPanel,
 };
-use crate::util::bucket_series;
 
 /// The newest items a thread view reads: the window docs/CONTRACTS.md names
 /// for the thread view. Older items stay in the store.
@@ -262,8 +261,14 @@ pub fn mark_all_read(store: &Store, owner_pk: &str, data: &InboxData) -> Result<
     }
 }
 
-fn samples_to_pairs(samples: Vec<axel_store::UsageSample>) -> Vec<(i64, i64)> {
-    samples.into_iter().map(|s| (s.at, s.input_tokens + s.output_tokens)).collect()
+/// A store series (headline tokens, cache writes in, cache reads out) as a sparkline's bars.
+fn bars(series: Vec<i64>) -> Vec<u64> {
+    series.into_iter().map(|n| u64::try_from(n).unwrap_or(0)).collect()
+}
+
+/// The width of each of `buckets` slices between `since` and `now`.
+fn bucket_secs(since: i64, now: i64, buckets: i64) -> i64 {
+    ((now - since) / buckets).max(1)
 }
 
 /// Status state for a session that has no status row yet.
@@ -324,7 +329,7 @@ fn thread_rows(
     let summaries = store.thread_summaries(ThreadFilter { states: Some(states), ..Default::default() }).map_err(se)?;
     let mut threads = Vec::with_capacity(summaries.len());
     for s in &summaries {
-        let samples = samples_to_pairs(store.thread_usage_samples(&s.thread.id, since).map_err(se)?);
+        let spark = bars(store.usage_series(None, Some(&s.thread.id), now, bucket_secs(since, now, 20), 20).map_err(se)?);
         let agents = s.agents.iter().map(|pk| names.lookup(pk)).collect();
         let projects = s
             .projects
@@ -340,8 +345,9 @@ fn thread_rows(
             environments: s.environments.clone(),
             sessions_total: s.sessions_total,
             sessions_live: s.sessions_live.len(),
-            tokens: s.usage.input_tokens + s.usage.output_tokens,
-            spark: bucket_series(&samples, since, now, 20),
+            tokens: s.usage.tokens(),
+            cache_read: s.usage.cache_read(),
+            spark,
             updated_at: s.thread.updated_at,
             focus_session: focus_session(s, statuses),
             settled: s.thread.state == ThreadState::Done,
@@ -398,7 +404,8 @@ fn dashboard_agents(
         let sessions = store
             .list_sessions(SessionFilter { agent_pubkey: Some(a.pubkey.clone()), ..Default::default() })
             .map_err(se)?;
-        let tokens: i64 = sessions.iter().filter_map(|s| usages.get(&s.id)).map(|u| u.input_tokens + u.output_tokens).sum();
+        let spent: Vec<&axel_store::Usage> = sessions.iter().filter_map(|s| usages.get(&s.id)).collect();
+        let (tokens, cache_read) = (spent.iter().map(|u| u.tokens()).sum::<i64>(), spent.iter().map(|u| u.cache_read()).sum::<i64>());
         let thread_id = latest.as_ref().map(|s| s.thread_id.clone());
         let (thread_title, environment, spark, active, status) = match &latest {
             Some(sess) => {
@@ -407,12 +414,12 @@ fn dashboard_agents(
                     .entry(sess.thread_id.clone())
                     .or_insert_with(|| store.get_thread(&sess.thread_id).ok().flatten().map(|t| t.title))
                     .clone();
-                let samples = samples_to_pairs(store.usage_samples(Some(&sess.id), since).map_err(se)?);
+                let spark = bars(store.session_usage_series(&sess.id, now, bucket_secs(since, now, 20), 20).map_err(se)?);
                 let live = sess.ended_at.is_none();
                 (
                     title,
                     sess.environment_label.clone(),
-                    bucket_series(&samples, since, now, 20),
+                    spark,
                     if live { Some(sess.id.clone()) } else { None },
                     if live { statuses.get(&sess.id) } else { None },
                 )
@@ -435,6 +442,7 @@ fn dashboard_agents(
             thread_title,
             environment,
             tokens,
+            cache_read,
             spark,
             last_event_at: status.map(|s| s.updated_at).or(latest.as_ref().map(|s| s.started_at)),
             active_session_id: active,
@@ -445,8 +453,8 @@ fn dashboard_agents(
 
 /// Every session's tokens together, and a minute-by-minute series since `since`.
 fn tokens_panel(store: &Store, usages: &HashMap<String, axel_store::Usage>, since: i64, now: i64) -> Result<TokensPanel> {
-    let samples = samples_to_pairs(store.usage_samples(None, since).map_err(se)?);
-    let mut tokens = TokensPanel { series: bucket_series(&samples, since, now, 60), ..Default::default() };
+    let series = bars(store.usage_series(None, None, now, bucket_secs(since, now, 60), 60).map_err(se)?);
+    let mut tokens = TokensPanel { series, ..Default::default() };
     for u in usages.values() {
         tokens.input += u.input_tokens;
         tokens.output += u.output_tokens;
@@ -1011,6 +1019,23 @@ mod tests {
         assert_eq!(b.agents[0].last_hour.input_tokens,300);
         assert_eq!(b.agents[0].spark.iter().sum::<i64>(),300,"the chart counts only this thread");
         assert!(b.threads.is_empty(),"no list of threads on one thread");
+    }
+
+    #[test]
+    fn dashboard_rows_count_the_headline_and_show_cache_reads_apart() {
+        let store = Store::open_memory().unwrap();
+        let owner = axel_identity::Keypair::generate();
+        let pk = owner.public().to_string();
+        store.insert_agent(&NewAgent {pubkey:pk.clone(),name:"atlas".into(),harness:axel_store::Harness::Claude,model:None,effort:None,skills:vec![],prompt:None,color:None,runtime_mode:Default::default(),auth_tag:None,profile_id:None,device:None}).unwrap();
+        let thread=store.create_thread(&owner,"cached","",None).unwrap();
+        let session=store.start_session(&owner,&axel_store::NewSession {thread_id:thread.id.clone(),agent_pubkey:pk.clone(),environment_id:"local".into(),environment_label:"local".into(),project_repo_key:None,harness:axel_store::Harness::Claude,runtime_mode:Default::default(),resumed_from:None,runtime:SessionRuntime::Managed}).unwrap();
+        store.add_usage(&owner,&session.id,&axel_store::UsageDelta {input_tokens:5,cache_write_tokens:150_000,output_tokens:30_000,cache_read_tokens:4_000_000,..Default::default()},None).unwrap();
+        let now=chrono::Utc::now().timestamp();
+        let d=load_dashboard(&store,&pk,now).unwrap();
+        let (t,a)=(&d.threads[0],&d.agents[0]);
+        assert_eq!((t.tokens,t.cache_read,t.spark.iter().sum::<u64>()),(180_005,4_000_000,180_005));
+        assert_eq!((a.tokens,a.cache_read,a.spark.iter().sum::<u64>()),(180_005,4_000_000,180_005));
+        assert_eq!((d.tokens.tokens(),d.tokens.series.iter().sum::<u64>()),(180_005,180_005));
     }
 
     #[test]

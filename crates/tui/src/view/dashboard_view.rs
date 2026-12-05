@@ -123,7 +123,7 @@ fn render_compact(frame: &mut Frame, d: &Dashboard, area: Rect) {
         Layout::vertical([Constraint::Min(3), Constraint::Length(u16::from(has_footer))]).areas(area);
 
     let t = &d.data.tokens;
-    let mut title = t!("agents · {tokens} · ${cost}", tokens = format_tokens(t.input + t.output), cost = format!("{:.2}", t.cost_usd));
+    let mut title = t!("agents · {tokens} · ${cost}", tokens = format_tokens(t.tokens()), cost = format!("{:.2}", t.cost_usd));
     if !d.data.requests.is_empty() {
         title.push_str(&format!(" · ? {}", d.data.requests.len()));
     }
@@ -262,11 +262,13 @@ pub(crate) struct ThreadCols {
     sessions: bool,
     spark: bool,
     tokens: usize,
+    /// `4.0M cached`, the last column to join.
+    cached: Option<usize>,
     age: usize,
 }
 
 pub(crate) fn plan_thread_cols(width: usize) -> ThreadCols {
-    let mut c = ThreadCols { title: 14, agents: None, projects: None, env: None, sessions: false, spark: false, tokens: 6, age: 7 };
+    let mut c = ThreadCols { title: 14, agents: None, projects: None, env: None, sessions: false, spark: false, tokens: 6, cached: None, age: 7 };
     let mut used = 2 + c.title + 1 + c.tokens + 1 + c.age;
     let try_add = |cost: usize, used: &mut usize| -> bool {
         if *used + cost <= width {
@@ -290,6 +292,9 @@ pub(crate) fn plan_thread_cols(width: usize) -> ThreadCols {
     }
     if try_add(1 + 8, &mut used) {
         c.env = Some(8);
+    }
+    if try_add(1 + CACHED_W, &mut used) {
+        c.cached = Some(CACHED_W);
     }
     let mut spare = width.saturating_sub(used);
     let grow = spare.min(16);
@@ -380,6 +385,9 @@ pub(crate) fn render_thread_row(frame: &mut Frame, t: &ThreadRow, row: Rect, col
         spans.push(Span::styled(format!(" {}", pad_end(&ellipsize(&e, w), w)), dim));
     }
     spans.push(Span::styled(format!(" {:>w$}", format_tokens(t.tokens), w = cols.tokens), base));
+    if let Some(w) = cols.cached {
+        spans.push(Span::styled(format!(" {}", cached(t.cache_read, w)), dim));
+    }
     spans.push(Span::styled(format!(" {}", pad_start(&ellipsize(&relative_time(t.updated_at, now), cols.age), cols.age)), dim));
     finish_row(frame, row, spans, base, spark_x.map(|x| (x, t.spark.as_slice())));
 }
@@ -393,10 +401,12 @@ struct AgentCols {
     env: Option<usize>,
     spark: bool,
     tokens: usize,
+    /// `4.0M cached`, the last column to join.
+    cached: Option<usize>,
 }
 
 fn plan_agent_cols(width: usize) -> AgentCols {
-    let mut c = AgentCols { name: 8, harness: None, thread: None, env: None, spark: false, tokens: 6 };
+    let mut c = AgentCols { name: 8, harness: None, thread: None, env: None, spark: false, tokens: 6, cached: None };
     let mut used = 2 + c.name + 1 + c.tokens;
     if used + 1 + 6 <= width {
         c.harness = Some(6);
@@ -413,6 +423,10 @@ fn plan_agent_cols(width: usize) -> AgentCols {
     if used + 1 + 7 <= width {
         c.env = Some(7);
         used += 8;
+    }
+    if used + 1 + CACHED_W <= width {
+        c.cached = Some(CACHED_W);
+        used += 1 + CACHED_W;
     }
     let mut spare = width.saturating_sub(used);
     let g = spare.min(4);
@@ -475,7 +489,19 @@ fn render_agent_row(frame: &mut Frame, a: &DashAgentRow, row: Rect, cols: &Agent
         spans.push(Span::styled(format!(" {}", pad_end(&ellipsize(&a.environment, w), w)), dim));
     }
     spans.push(Span::styled(format!(" {:>w$}", format_tokens(a.tokens), w = cols.tokens), base));
+    if let Some(w) = cols.cached {
+        spans.push(Span::styled(format!(" {}", cached(a.cache_read, w)), dim));
+    }
     finish_row(frame, row, spans, base, spark_x.map(|x| (x, a.spark.as_slice())));
+}
+
+/// Width of a row's `4.0M cached` column.
+const CACHED_W: usize = 11;
+
+/// A row's cache reads, `w` wide; blank when there are none.
+fn cached(n: i64, w: usize) -> String {
+    let text = if n > 0 { t!("{n} cached", n = format_tokens(n)).to_string() } else { String::new() };
+    pad_start(&ellipsize(&text, w), w)
 }
 
 // ---------------------------------------------------------------- tokens
@@ -496,12 +522,14 @@ fn render_tokens(frame: &mut Frame, d: &Dashboard, area: Rect) {
         frame.render_widget(Sparkline::default().data(&data).style(Style::default().fg(color)), spark);
     }
     let mut spans = template_spans(
-        t!("in {input}  out {output}  cache {cache}"),
+        t!("in {input}  out {output}  write {write}  cached {cached}"),
         theme::dim(),
         &[
             ("input", Span::styled(format_tokens(t.input), theme::bold())),
             ("output", Span::styled(format_tokens(t.output), theme::bold())),
-            ("cache", Span::styled(format_tokens(t.cache_read + t.cache_write), theme::bold())),
+            ("write", Span::styled(format_tokens(t.cache_write), theme::bold())),
+            // Not in the headline: dimmed like everywhere else.
+            ("cached", Span::styled(format_tokens(t.cache_read), theme::dim())),
         ],
     );
     spans.push(Span::styled(format!("  {}", t!("${cost} est", cost = format!("{:.2}", t.cost_usd))), theme::accent()));
