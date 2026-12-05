@@ -88,6 +88,7 @@ fn fixture(mode: RuntimeMode, harness: Harness, initial_prompt: Option<&str>) ->
         env: vec![],
         initial_prompt: initial_prompt.map(str::to_string),
         initial_attachments: vec![],
+        initial_skills: vec![],
         resume_native_id: None,
         initial_from: None,
         reply_with: None,
@@ -260,6 +261,7 @@ fn supervised_session_asks_streams_and_records_turns() {
             attachments: vec![],
             steer: false,
             from: None,
+            skills: vec![],
         },
     );
     wait_until("turn 2 permission", Duration::from_secs(20), || {
@@ -422,6 +424,7 @@ fn fs_methods_serve_the_workspace() {
             attachments: vec![],
             steer: false,
             from: None,
+            skills: vec![],
         },
     );
     wait_until("turn 1", Duration::from_secs(20), || {
@@ -440,6 +443,7 @@ fn fs_methods_serve_the_workspace() {
             attachments: vec![],
             steer: false,
             from: None,
+            skills: vec![],
         },
     );
     wait_until("turn 2", Duration::from_secs(20), || {
@@ -493,6 +497,7 @@ fn attachments_become_prompt_blocks_and_land_on_the_item() {
             attachments: vec![png.clone(), md.clone()],
             steer: false,
             from: None,
+            skills: vec![],
         },
     );
     wait_until("turn", Duration::from_secs(20), || {
@@ -686,7 +691,7 @@ fn prompts_sent_mid_turn_queue_and_steer_interrupts() {
         )
     });
     let prompt = |text: &str, steer: bool| {
-        socket::send(&sock, &Command::Prompt { text: text.into(), attachments: vec![], steer, from: None }).unwrap()
+        socket::send(&sock, &Command::Prompt { text: text.into(), attachments: vec![], steer, from: None, skills: vec![] }).unwrap()
     };
     // Two prompts mid-turn are queued as pending user messages, in order.
     let Reply::Queued { .. } = prompt("sleep", false) else { panic!("expected queued") };
@@ -806,7 +811,7 @@ fn set_mode_mid_session_reaches_policy_writes_and_the_session_row() {
     });
     send_ok(
         &sock,
-        Command::Prompt { text: "writefile:nope.txt:x".into(), attachments: vec![], steer: false, from: None },
+        Command::Prompt { text: "writefile:nope.txt:x".into(), attachments: vec![], steer: false, from: None, skills: vec![] },
     );
     wait_until("turn", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 1);
     assert_eq!(f.store.turns(&f.thread_id).unwrap()[0].summary.assistant_text, "write denied");
@@ -815,7 +820,7 @@ fn set_mode_mid_session_reaches_policy_writes_and_the_session_row() {
     send_ok(&sock, Command::SetMode { mode: RuntimeMode::Autopilot });
     send_ok(
         &sock,
-        Command::Prompt { text: "writefile:yes.txt:ok".into(), attachments: vec![], steer: false, from: None },
+        Command::Prompt { text: "writefile:yes.txt:ok".into(), attachments: vec![], steer: false, from: None, skills: vec![] },
     );
     wait_until("turn 2", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 2);
     assert_eq!(std::fs::read_to_string(f.cfg.cwd.join("yes.txt")).unwrap(), "ok");
@@ -851,7 +856,7 @@ fn prompts_from_another_agent_are_framed_for_the_agent_and_tagged_on_the_item() 
     let from = axel_acp::socket::Sender::new("PKnova", "nova");
     send_ok(
         &sock,
-        Command::Prompt { text: "can you check auth.rs?".into(), attachments: vec![], steer: false, from: Some(from) },
+        Command::Prompt { text: "can you check auth.rs?".into(), attachments: vec![], steer: false, from: Some(from), skills: vec![] },
     );
     wait_until("turn", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 1);
     // The thread shows the message as written, tagged with its sender.
@@ -932,7 +937,7 @@ fn each_turn_starts_with_what_the_agent_missed_and_notes_wait_for_it() {
     wait_until("idle after setup", Duration::from_secs(10), || {
         f.store.get_session(&f.session_id).unwrap().unwrap().state == SessionState::Idle
     });
-    send_ok(&sock, Command::Prompt { text: "@atlas what do you think?".into(), attachments: vec![], steer: false, from: None });
+    send_ok(&sock, Command::Prompt { text: "@atlas what do you think?".into(), attachments: vec![], steer: false, from: None, skills: vec![] });
     wait_until("turn 1", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 1);
 
     // The agent read nova's answer and who else is here before the question.
@@ -956,7 +961,7 @@ fn each_turn_starts_with_what_the_agent_missed_and_notes_wait_for_it() {
     said(ItemKind::AssistantMessage, "Second finding: A2 needs the two-run form.");
 
     // The next turn carries only what's new: the note and nova's new reply.
-    send_ok(&sock, Command::Prompt { text: "and now?".into(), attachments: vec![], steer: false, from: None });
+    send_ok(&sock, Command::Prompt { text: "and now?".into(), attachments: vec![], steer: false, from: None, skills: vec![] });
     wait_until("turn 2", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 2);
     let log = std::fs::read_to_string(&f.cfg.log_path).unwrap();
     assert!(log.contains("Since your last turn on this thread"), "{log}");
@@ -981,7 +986,7 @@ fn the_host_reports_program_status_to_its_pane_as_osc_7501() {
     wait_until("idle after setup", Duration::from_secs(10), || {
         f.store.get_session(&f.session_id).unwrap().unwrap().state == SessionState::Idle
     });
-    send_ok(&sock, Command::Prompt { text: "fix the login bug".into(), attachments: vec![], steer: false, from: None });
+    send_ok(&sock, Command::Prompt { text: "fix the login bug".into(), attachments: vec![], steer: false, from: None, skills: vec![] });
     wait_until("turn", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 1);
     // Finished: done, a result the owner hasn't seen, with the reply's first line.
     // (Recorded just after the turn: wait for it.)
@@ -1017,7 +1022,7 @@ fn a_question_waits_for_the_owner_even_in_autopilot() {
     wait_until("idle after setup", Duration::from_secs(10), || {
         f.store.get_session(&f.session_id).unwrap().unwrap().state == SessionState::Idle
     });
-    send_ok(&sock, Command::Prompt { text: "ask".into(), attachments: vec![], steer: false, from: None });
+    send_ok(&sock, Command::Prompt { text: "ask".into(), attachments: vec![], steer: false, from: None, skills: vec![] });
     // Autopilot would allow a permission at once; a question waits for the owner.
     let question = || f.store.items(&f.session_id, 0, 1000).unwrap().into_iter().find(|i| i.kind == ItemKind::Question);
     wait_until("the question", Duration::from_secs(10), || question().is_some_and(|q| q.status == Some(ItemStatus::Pending)));
@@ -1059,12 +1064,12 @@ fn a_turn_another_agent_started_returns_its_answer_to_that_agent() {
         f.store.get_session(&f.session_id).unwrap().unwrap().state == SessionState::Idle
     });
     // The owner's prompt: nothing to return.
-    send_ok(&sock, Command::Prompt { text: "hi".into(), attachments: vec![], steer: false, from: None });
+    send_ok(&sock, Command::Prompt { text: "hi".into(), attachments: vec![], steer: false, from: None, skills: vec![] });
     wait_until("turn 1", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 1);
     assert!(!log.exists(), "the owner reads the answer on the thread");
     // nova's message: the answer goes back to nova, as this agent, on this thread.
     let nova = axel_acp::socket::Sender::new("PKnova", "nova");
-    send_ok(&sock, Command::Prompt { text: "can you check?".into(), attachments: vec![], steer: false, from: Some(nova.clone()) });
+    send_ok(&sock, Command::Prompt { text: "can you check?".into(), attachments: vec![], steer: false, from: Some(nova.clone()), skills: vec![] });
     wait_until("the answer returned", Duration::from_secs(20), || log.exists());
     let called = std::fs::read_to_string(&log).unwrap();
     // The turn's last message, not the working-out-loud before its tool call.
@@ -1073,7 +1078,7 @@ fn a_turn_another_agent_started_returns_its_answer_to_that_agent() {
     // nova's answer starts a turn: nothing goes back, or they'd answer each other forever.
     std::fs::remove_file(&log).unwrap();
     let answer = axel_acp::socket::Sender { reply: true, ..nova };
-    send_ok(&sock, Command::Prompt { text: "here you go".into(), attachments: vec![], steer: false, from: Some(answer) });
+    send_ok(&sock, Command::Prompt { text: "here you go".into(), attachments: vec![], steer: false, from: Some(answer), skills: vec![] });
     wait_until("turn 3", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 3);
     std::thread::sleep(Duration::from_millis(200));
     assert!(!log.exists(), "an answer isn't answered");
@@ -1112,7 +1117,7 @@ fn a_message_sent_mid_turn_goes_into_it_and_can_be_edited_until_read() {
     let host = spawn_host(&f);
     let sock = f.cfg.socket_path.clone();
     running_turn(&sock, 1);
-    let prompt = |text: &str| socket::send(&sock, &Command::Prompt { text: text.into(), attachments: vec![], steer: false, from: None }).unwrap();
+    let prompt = |text: &str| socket::send(&sock, &Command::Prompt { text: text.into(), attachments: vec![], steer: false, from: None, skills: vec![] }).unwrap();
 
     // Into the running turn, not after it: pending until the agent reads it.
     let Reply::Steering { item_id: first } = prompt("also this") else { panic!("expected steering") };
@@ -1121,7 +1126,7 @@ fn a_message_sent_mid_turn_goes_into_it_and_can_be_edited_until_read() {
     assert!(matches!(socket::send(&sock, &Command::Status), Ok(Reply::Status { turn: 1, queued: 1, .. })), "no new turn");
 
     // Not read yet: it can be edited, in place.
-    send_ok(&sock, Command::Edit { item_id: first.clone(), text: "also this, edited".into() });
+    send_ok(&sock, Command::Edit { item_id: first.clone(), text: "also this, edited".into(), skills: vec![] });
     assert_eq!(item_of(&f, &first).unwrap().content["text"], "also this, edited");
     assert!(std::fs::read_to_string(&claude_log).unwrap().contains("cancel_async_message"), "withdrawn from Claude's queue, then sent again");
 
@@ -1138,7 +1143,7 @@ fn a_message_sent_mid_turn_goes_into_it_and_can_be_edited_until_read() {
         assert_eq!(it.content.get("queued"), None);
     }
     // Read: too late to edit.
-    assert!(matches!(socket::send(&sock, &Command::Edit { item_id: first, text: "x".into() }), Ok(Reply::Error { .. })));
+    assert!(matches!(socket::send(&sock, &Command::Edit { item_id: first, text: "x".into(), skills: vec![] }), Ok(Reply::Error { .. })));
 
     // Withdrawn before it's read: gone.
     let Reply::Ok = prompt("work") else { panic!("a new turn") };
@@ -1160,7 +1165,7 @@ fn a_message_sent_mid_turn_goes_into_it_and_can_be_edited_until_read() {
     let Reply::Ok = prompt("work") else { panic!("a new turn") };
     running_turn(&sock, 4);
     let from = axel_acp::socket::Sender::new("PKnova", "nova");
-    let reply = socket::send(&sock, &Command::Prompt { text: "from nova".into(), attachments: vec![], steer: false, from: Some(from) }).unwrap();
+    let reply = socket::send(&sock, &Command::Prompt { text: "from nova".into(), attachments: vec![], steer: false, from: Some(from), skills: vec![] }).unwrap();
     assert!(matches!(reply, Reply::Queued { .. }), "{reply:?}");
     send_ok(&sock, Command::Stop);
     host.join().unwrap().unwrap();
@@ -1183,7 +1188,7 @@ fn a_turns_spend_and_context_fill_land_in_the_store() {
     assert_eq!((limits[0].account.as_str(), limits[0].agents.as_slice()), ("", std::slice::from_ref(&f.cfg.agent_pubkey)), "under the session's account, its agent reporting");
 
     // Usage not in Axel's terms isn't summed.
-    send_ok(&sock, Command::Prompt { text: "spend-unmarked".into(), attachments: vec![], steer: false, from: None });
+    send_ok(&sock, Command::Prompt { text: "spend-unmarked".into(), attachments: vec![], steer: false, from: None, skills: vec![] });
     wait_until("turn 2", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 2);
     assert_eq!(f.store.usage(&f.session_id).unwrap().unwrap().turns, 1);
     send_ok(&sock, Command::Stop);
@@ -1210,7 +1215,7 @@ fn standard_usage_records_cumulative_usd_cost_once_without_billing_context_token
     let f = fixture(RuntimeMode::Autopilot, fake_harness(), Some("spend-standard:0.125"));
     let host = spawn_host(&f);
     wait_until("first cost", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 1);
-    send_ok(&f.cfg.socket_path, Command::Prompt { text: "spend-standard:0.2".into(), attachments: vec![], steer: false, from: None });
+    send_ok(&f.cfg.socket_path, Command::Prompt { text: "spend-standard:0.2".into(), attachments: vec![], steer: false, from: None, skills: vec![] });
     wait_until("second cost", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 2);
     let usage = f.store.usage(&f.session_id).unwrap().unwrap();
     assert!((usage.cost_usd_est - 0.2).abs() < 1e-9);
@@ -1274,11 +1279,11 @@ fn a_turn_in_a_git_workspace_leaves_checkpoints_and_what_it_changed() {
         f.store.get_session(&f.session_id).unwrap().unwrap().state == SessionState::Idle
     });
     // Turn 1: the agent rewrites notes.md through the client's fs (no edit tool call).
-    send_ok(&sock, Command::Prompt { text: "writefile:notes.md:one\ntwo\n".into(), attachments: vec![], steer: false, from: None });
+    send_ok(&sock, Command::Prompt { text: "writefile:notes.md:one\ntwo\n".into(), attachments: vec![], steer: false, from: None, skills: vec![] });
     wait_until("turn 1", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 1);
     // The owner adds a file between turns; turn 2 changes nothing itself.
     std::fs::write(f.cfg.cwd.join("between.txt"), "owner\n").unwrap();
-    send_ok(&sock, Command::Prompt { text: "fix the login bug".into(), attachments: vec![], steer: false, from: None });
+    send_ok(&sock, Command::Prompt { text: "fix the login bug".into(), attachments: vec![], steer: false, from: None, skills: vec![] });
     wait_until("turn 2", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 2);
     send_ok(&sock, Command::Stop);
     host.join().unwrap().unwrap();
@@ -1549,7 +1554,7 @@ fn antigravitys_buckets_are_read_when_its_session_starts_and_kept_beside_claudes
 
     // A turn ending within five minutes of the last read does not read again.
     wait_until("turn 1", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 1);
-    send_ok(&f.cfg.socket_path, Command::Prompt { text: "again".into(), attachments: vec![], steer: false, from: None });
+    send_ok(&f.cfg.socket_path, Command::Prompt { text: "again".into(), attachments: vec![], steer: false, from: None, skills: vec![] });
     wait_until("turn 2", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 2);
     send_ok(&f.cfg.socket_path, Command::Stop);
     host.join().unwrap().unwrap();
@@ -1642,7 +1647,7 @@ fn slash_commands_wait_and_keep_unseen_context_for_the_next_prompt() {
             matches!(socket::send(sock, &Command::Commands), Ok(Reply::Commands { commands })
                 if commands.iter().any(|entry| entry.name == name && entry.hint.is_some()))
         });
-        let prompt = |text: &str, attachments| Command::Prompt { text: text.into(), attachments, steer: false, from: None };
+        let prompt = |text: &str, attachments| Command::Prompt { text: text.into(), attachments, steer: false, from: None, skills: vec![] };
         if is_codex {
             assert!(matches!(socket::send(sock, &prompt(command, vec!["notes.txt".into()])),
                 Ok(Reply::Error { message }) if message.contains("attachments")));
@@ -1652,7 +1657,7 @@ fn slash_commands_wait_and_keep_unseen_context_for_the_next_prompt() {
         };
         assert!(matches!(socket::send(sock, &Command::Steer { item_id }), Ok(Reply::Error { .. })));
         send_ok(sock, Command::Note {
-            text: "Unseen context for the next ordinary prompt.".into(),
+            text: "Unseen context for the next ordinary prompt. /check-notes $check-notes".into(),
             from: socket::Sender::new("PKnova", "nova"),
         });
         if is_codex {
@@ -1670,19 +1675,86 @@ fn slash_commands_wait_and_keep_unseen_context_for_the_next_prompt() {
         }), "{log}");
         assert!(!log.contains("Unseen context for the next ordinary prompt."), "{log}");
         if is_codex {
-            let adapter_log = std::fs::read_to_string(adapter_log).unwrap();
+            let adapter_log = std::fs::read_to_string(&adapter_log).unwrap();
             assert!(adapter_log.contains(r#""method":"review/start""#), "{adapter_log}");
             assert!(adapter_log.contains(r#""instructions":"focus on parsing""#), "{adapter_log}");
         } else {
-            let adapter_log = std::fs::read_to_string(adapter_log).unwrap();
+            let adapter_log = std::fs::read_to_string(&adapter_log).unwrap();
             assert!(adapter_log.contains(r#""text":"/compact keep the conclusion""#), "{adapter_log}");
         }
         send_ok(sock, prompt("continue normally", vec![]));
         wait_until("ordinary turn finished", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 3);
         assert!(std::fs::read_to_string(&f.cfg.log_path).unwrap().contains("Unseen context for the next ordinary prompt."));
+        if is_codex {
+            let log = std::fs::read_to_string(&adapter_log).unwrap();
+            let turn = log.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .rfind(|request| request["method"] == "turn/start").unwrap();
+            assert!(turn["params"]["input"][0]["text"].as_str().unwrap().contains("/check-notes &#36;check-notes"));
+            assert_eq!(turn["params"]["input"].as_array().unwrap().len(), 1);
+        }
         send_ok(sock, Command::Stop);
         host.join().unwrap().unwrap();
     }
+}
+
+#[test]
+fn codex_queue_edits_and_steering_keep_the_selected_skill_path() {
+    const CHILD: &str = "AXEL_TEST_CODEX_SKILL_QUEUE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "codex_queue_edits_and_steering_keep_the_selected_skill_path", "--nocapture"])
+            .env(CHILD, "1")
+            .env("AXEL_ACP_CODEX", env!("CARGO_BIN_EXE_codex_acp"))
+            .output().unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let mut f = fixture(RuntimeMode::Autopilot, Harness::Codex, Some("sleep"));
+    let log = f._dir.path().join("codex.jsonl");
+    f.cfg.env = vec![
+        ("CODEX_EXECUTABLE".into(), env!("CARGO_BIN_EXE_fake_codex").into()),
+        ("FAKE_CODEX_LOG".into(), log.display().to_string()),
+    ];
+    let host = spawn_host(&f);
+    let sock = &f.cfg.socket_path;
+    running_turn(sock, 1);
+    let project_skill = socket::SkillRef {
+        name: "format-notes".into(),
+        path: "/project/format-notes/SKILL.md".into(),
+    };
+    let Reply::Steering { item_id } = socket::send(sock, &Command::Prompt {
+        text: "queue /format-notes".into(), attachments: vec![], steer: false, from: None,
+        skills: vec![project_skill.clone()],
+    }).unwrap() else { panic!("expected steering") };
+    wait_until("prompt falls back to queue", Duration::from_secs(5), || {
+        matches!(socket::send(sock, &Command::Status), Ok(Reply::Status { queued: 1, .. }))
+            && item_of(&f, &item_id).is_some_and(|it| it.content.get("steering").is_none())
+    });
+    let wire = || {
+        std::fs::read_to_string(&log).unwrap().lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|frame| frame["method"] == "turn/steer")
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(wire()[0]["params"]["input"][1]["path"], "/project/format-notes/SKILL.md");
+
+    std::fs::write(f.cfg.cwd.join(".fake-codex-skills-changed"), "").unwrap();
+    wait_until("disabled skill leaves catalog", Duration::from_secs(5), || {
+        matches!(socket::send(sock, &Command::Commands), Ok(Reply::Commands { commands })
+            if commands.iter().filter(|c| c.name == "format-notes").count() == 1)
+    });
+    send_ok(sock, Command::Edit { item_id: item_id.clone(), text: "Use /format-notes here.".into(), skills: vec![] });
+    assert_eq!(item_of(&f, &item_id).unwrap().content["skills"], serde_json::json!([project_skill]));
+    assert!(matches!(socket::send(sock, &Command::Steer { item_id: item_id.clone() }), Ok(Reply::Steering { .. })));
+    wait_until("steered edit is read", Duration::from_secs(5), || {
+        item_of(&f, &item_id).is_some_and(|it| it.status == Some(ItemStatus::Completed))
+    });
+    assert_eq!(wire()[1]["params"]["input"], serde_json::json!([
+        { "type": "text", "text": "Use /format-notes here.", "text_elements": [] }
+    ]));
+    send_ok(sock, Command::Cancel);
+    send_ok(sock, Command::Stop);
+    host.join().unwrap().unwrap();
 }
 
 #[test]
@@ -1778,7 +1850,7 @@ fn a_host_refuses_new_turns_once_a_newer_axel_upgraded_the_database() {
     let sock = f.cfg.socket_path.clone();
     wait_until("turn 1 recorded", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 1);
     f.store.connection().pragma_update(None, "user_version", axel_store::SCHEMA_VERSION + 1).unwrap();
-    let reply = socket::send(&sock, &Command::Prompt { text: "again".into(), attachments: vec![], steer: false, from: None }).unwrap();
+    let reply = socket::send(&sock, &Command::Prompt { text: "again".into(), attachments: vec![], steer: false, from: None, skills: vec![] }).unwrap();
     let Reply::Error { message } = reply else { panic!("expected an error, got {reply:?}") };
     assert!(message.contains(&format!("axel session restart {}", f.session_id)), "{message}");
     assert_eq!(f.store.turns(&f.thread_id).unwrap().len(), 1, "no second turn started");
@@ -1797,7 +1869,7 @@ fn a_host_older_than_the_database_stops_writing_mid_turn_and_says_so_once() {
     });
     assert_eq!(f.store.get_session(&f.session_id).unwrap().unwrap().host_schema, Some(axel_store::SCHEMA_VERSION), "recorded with the socket");
     let Reply::Queued { item_id: queued } =
-        socket::send(&sock, &Command::Prompt { text: "hello later".into(), attachments: vec![], steer: false, from: None }).unwrap()
+        socket::send(&sock, &Command::Prompt { text: "hello later".into(), attachments: vec![], steer: false, from: None, skills: vec![] }).unwrap()
     else {
         panic!("expected queued")
     };
@@ -1847,7 +1919,7 @@ fn a_queued_prompt_whose_admission_fails_stays_queued_and_unsent() {
         matches!(socket::send(&sock, &Command::Status), Ok(Reply::Status { state: SessionState::Running, turn: 1, .. }))
     });
     let Reply::Queued { item_id: queued } =
-        socket::send(&sock, &Command::Prompt { text: "hello later".into(), attachments: vec![], steer: false, from: None }).unwrap()
+        socket::send(&sock, &Command::Prompt { text: "hello later".into(), attachments: vec![], steer: false, from: None, skills: vec![] }).unwrap()
     else {
         panic!("expected queued")
     };
@@ -1913,7 +1985,7 @@ fn codex_question_blocks_autopilot_and_emits_osc_until_the_owner_answers() {
     wait_until("codex idle", Duration::from_secs(10), || {
         f.store.get_session(&f.session_id).unwrap().unwrap().state == SessionState::Idle
     });
-    send_ok(&f.cfg.socket_path, Command::Prompt { text: "ask".into(), attachments: vec![], steer: false, from: None });
+    send_ok(&f.cfg.socket_path, Command::Prompt { text: "ask".into(), attachments: vec![], steer: false, from: None, skills: vec![] });
     let question = || f.store.items(&f.session_id, 0, 100).unwrap().into_iter().find(|item| item.kind == ItemKind::Question);
     wait_until("codex question and OSC", Duration::from_secs(10), || {
         question().is_some_and(|item| item.status == Some(ItemStatus::Pending))

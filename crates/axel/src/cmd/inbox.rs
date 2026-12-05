@@ -227,7 +227,7 @@ fn deliver(
     };
     let prompt = match &note {
         Some(f) => axel_acp::socket::Command::Note { text: text.to_string(), from: f.clone() },
-        None => axel_acp::socket::Command::Prompt { text: text.to_string(), attachments: vec![], steer: false, from: from.clone() },
+        None => axel_acp::socket::Command::Prompt { text: text.to_string(), attachments: vec![], steer: false, from: from.clone(), skills: vec![] },
     };
     let landed = if note.is_some() { Outcome::Noted } else { Outcome::Delivered };
     if !on_remote_host

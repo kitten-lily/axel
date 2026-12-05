@@ -30,7 +30,7 @@ use crate::usage::{AgyWindow, TurnUsage, agy_limits};
 use crate::attach::{self, PromptCaps};
 use crate::log::FrameLog;
 use crate::policy::{self, Decision, ToolKind};
-use crate::socket::{self, Command, Reply, Sender};
+use crate::socket::{self, Command, Reply, Sender, SkillRef, skill_words};
 use crate::transport;
 
 /// Everything `run_host` needs to know about the session it hosts.
@@ -58,6 +58,7 @@ pub struct HostConfig {
     pub initial_prompt: Option<String>,
     /// Attachments for the initial prompt.
     pub initial_attachments: Vec<PathBuf>,
+    pub initial_skills: Vec<SkillRef>,
     /// The agent that summoned this session with the initial prompt, if any.
     pub initial_from: Option<Sender>,
     /// The `axel` binary: a turn another agent's message started ends by
@@ -555,13 +556,13 @@ type PromptFuture = Pin<Box<dyn Future<Output = Result<acp::PromptResponse, acp:
 enum Action {
     None,
     /// A prompt already admitted (`Host::admit_turn`): start its turn.
-    StartPrompt(String, Vec<PathBuf>, Option<Sender>),
+    StartPrompt(Prompt),
     SetMode(RuntimeMode),
     /// Send this prompt (in `steering`) into the running turn.
     Steer(String),
     /// Withdraw a prompt sent into the turn; then put `edit` in, or drop it.
     /// The reply waits for the adapter's answer.
-    Withdraw { item_id: String, edit: Option<String>, reply: oneshot::Sender<Reply> },
+    Withdraw { item_id: String, edit: Option<(String, Vec<SkillRef>)>, reply: oneshot::Sender<Reply> },
     Stop,
 }
 
@@ -624,13 +625,37 @@ struct TextItem {
     text: String,
 }
 
-/// A prompt that arrived while a turn was running, persisted as a `pending`
-/// `UserMessage` item so every viewer of the thread sees it.
-struct Queued {
-    item_id: String,
+#[derive(Clone)]
+struct Prompt {
     text: String,
     files: Vec<PathBuf>,
     from: Option<Sender>,
+    skills: Vec<SkillRef>,
+}
+
+impl Prompt {
+    fn content(&self) -> Value {
+        let mut content = json!({ "text": self.text, "attachments": attach::attachment_paths(&self.files) });
+        if let Some(from) = &self.from {
+            content["from"] = json!(from.pubkey);
+        }
+        if !self.skills.is_empty() {
+            content["skills"] = json!(self.skills);
+        }
+        content
+    }
+
+    fn skill_meta(&self) -> Value {
+        let owner = self.from.is_none().then_some(self.text.len());
+        json!({ "ownerTextBytes": owner, "skills": self.skills })
+    }
+}
+
+/// A prompt that arrived while a turn was running, persisted as a pending
+/// UserMessage item so every viewer of the thread sees it.
+struct Queued {
+    item_id: String,
+    prompt: Prompt,
 }
 
 struct PendingPermission {
@@ -1009,9 +1034,15 @@ impl<W: Write> Host<W> {
         let mut in_flight: Option<PromptFuture> = None;
         match self.setup(cx).await {
             Ok(Some((text, files))) => {
-                let from = self.cfg.initial_from.clone();
-                if self.admit_turn(&text, &files, from.as_ref(), None) {
-                    in_flight = Some(self.start_turn(cx, text, files, from));
+                let mut prompt = Prompt {
+                    text,
+                    files,
+                    from: self.cfg.initial_from.clone(),
+                    skills: std::mem::take(&mut self.cfg.initial_skills),
+                };
+                prompt.skills = self.resolve_skills(&prompt.text, prompt.from.as_ref(), &prompt.skills);
+                if self.admit_turn(&prompt, None) {
+                    in_flight = Some(self.start_turn(cx, prompt));
                 }
             }
             Ok(None) => {}
@@ -1066,9 +1097,9 @@ impl<W: Write> Host<W> {
     async fn act(&mut self, cx: &ConnectionTo<Agent>, action: Action, in_flight: &mut Option<PromptFuture>) -> Option<String> {
         match action {
             Action::None => {}
-            Action::StartPrompt(text, files, from) => {
+            Action::StartPrompt(prompt) => {
                 assert!(in_flight.is_none(), "a prompt starts only between turns");
-                *in_flight = Some(self.start_turn(cx, text, files, from));
+                *in_flight = Some(self.start_turn(cx, prompt));
             }
             Action::SetMode(mode) => self.set_mode(cx, mode).await,
             Action::Steer(item_id) => self.send_steer(cx, &item_id).await,
@@ -1092,9 +1123,9 @@ impl<W: Write> Host<W> {
     /// prompts stay queued, and pending on the thread.
     fn start_queued(&mut self, cx: &ConnectionTo<Agent>, in_flight: &mut Option<PromptFuture>) {
         if in_flight.is_none()
-            && let Some((text, files, from)) = self.take_queued(None)
+            && let Some(prompt) = self.take_queued(None)
         {
-            *in_flight = Some(self.start_turn(cx, text, files, from));
+            *in_flight = Some(self.start_turn(cx, prompt));
         }
     }
 
@@ -1120,6 +1151,12 @@ impl<W: Write> Host<W> {
     async fn setup(&mut self, cx: &ConnectionTo<Agent>) -> Result<Option<(String, Vec<PathBuf>)>> {
         let can_load = self.initialize(cx).await?;
         let (sid, modes, raw) = self.open_session(cx, can_load).await?;
+        if self.cfg.harness == Harness::Codex
+            && let Some(commands) = raw.pointer("/_meta/axel/availableCommands")
+            && let Ok(commands) = serde_json::from_value(commands.clone())
+        {
+            self.update_commands(commands);
+        }
         self.apply_native_mode(cx, &sid, modes.as_ref()).await;
         let options = self.apply_model(cx, &sid, &raw).await;
         self.apply_effort(cx, &sid, options.as_ref().or(raw.get("configOptions"))).await;
@@ -1427,8 +1464,8 @@ impl<W: Write> Host<W> {
             }
             // Changing or withdrawing a prompt sent into the turn asks the
             // adapter first: the reply waits for its answer.
-            Event::Command { cmd: Command::Edit { item_id, text }, reply } if self.steering.iter().any(|q| q.item_id == item_id) => {
-                Action::Withdraw { item_id, edit: Some(text), reply }
+            Event::Command { cmd: Command::Edit { item_id, text, skills }, reply } if self.steering.iter().any(|q| q.item_id == item_id) => {
+                Action::Withdraw { item_id, edit: Some((text, skills)), reply }
             }
             Event::Command { cmd: Command::Dequeue { item_id }, reply } if self.steering.iter().any(|q| q.item_id == item_id) => {
                 Action::Withdraw { item_id, edit: None, reply }
@@ -1463,11 +1500,13 @@ impl<W: Write> Host<W> {
         in_turn: bool,
     ) -> (Reply, Action) {
         match cmd {
-            Command::Prompt { text, attachments, steer, from } => self.on_prompt(cx, text, attachments, steer, from, in_turn),
+            Command::Prompt { text, attachments, steer, from, skills } => {
+                self.on_prompt(cx, Prompt { text, files: attachments, from, skills }, steer, in_turn)
+            }
             Command::Note { text, from } => (self.on_note(&text, &from), Action::None),
             Command::Steer { item_id } => self.on_steer(cx, &item_id, in_turn),
             Command::Dequeue { item_id } => (self.on_dequeue(&item_id), Action::None),
-            Command::Edit { item_id, text } => (self.on_edit(&item_id, text), Action::None),
+            Command::Edit { item_id, text, skills } => (self.on_edit(&item_id, text, skills), Action::None),
             Command::SetMode { mode } => (Reply::Ok, Action::SetMode(mode)),
             Command::Cancel => {
                 self.cancel_pending("cancelled");
@@ -1494,8 +1533,29 @@ impl<W: Write> Host<W> {
         }
     }
 
+    fn update_commands(&mut self, commands: Vec<acp::AvailableCommand>) {
+        self.commands = commands.into_iter().map(|command| {
+            let skill_path = command.meta.as_ref().and_then(|meta| {
+                let axel = meta.get("axel")?;
+                if self.cfg.harness == Harness::Codex && axel.get("kind")?.as_str()? == "skill" {
+                    return Some(PathBuf::from(axel.get("path")?.as_str()?));
+                }
+                None
+            });
+            socket::SlashCommand {
+                name: command.name,
+                description: command.description,
+                hint: command.input.and_then(|input| match input {
+                    acp::AvailableCommandInput::Unstructured(input) => Some(input.hint),
+                    _ => None,
+                }),
+                skill_path,
+            }
+        }).collect();
+    }
+
     fn command_body<'a>(&self, text: &'a str, from: Option<&Sender>) -> Option<&'a str> {
-        if from.is_some() || self.commands.is_empty() {
+        if from.is_some() {
             return None;
         }
         let text = text.trim();
@@ -1515,7 +1575,8 @@ impl<W: Write> Host<W> {
             text
         };
         let token = body.split_whitespace().next()?.strip_prefix('/')?;
-        self.commands.iter().any(|cmd| cmd.name == token).then_some(body)
+        let builtin = self.cfg.harness == Harness::Codex && crate::codex::is_builtin(token);
+        (builtin || self.commands.iter().any(|cmd| cmd.skill_path.is_none() && cmd.name == token)).then_some(body)
     }
 
     fn command_rejects_files(&self, body: Option<&str>, files: &[PathBuf]) -> bool {
@@ -1525,46 +1586,55 @@ impl<W: Write> Host<W> {
                 Some("/compact" | "/review" | "/review-branch" | "/review-commit" | "/init"))
     }
 
+    /// Keep a selected path even if the latest catalog no longer lists it.
+    /// A hand-typed name binds only when it identifies a single skill.
+    fn resolve_skills(&self, text: &str, from: Option<&Sender>, selections: &[SkillRef]) -> Vec<SkillRef> {
+        if self.cfg.harness != Harness::Codex || from.is_some() || self.command_body(text, from).is_some() {
+            return Vec::new();
+        }
+        let mut seen = std::collections::HashSet::new();
+        skill_words(text).filter_map(|(_, name)| {
+            if crate::codex::is_builtin(name) || !seen.insert(name) {
+                return None;
+            }
+            if let Some(selected) = selections.iter().find(|s| s.name == name) {
+                return Some(selected.clone());
+            }
+            let mut paths = self.commands.iter().filter(|cmd| cmd.name == name).filter_map(|cmd| cmd.skill_path.as_ref());
+            let path = paths.next().filter(|_| paths.next().is_none())?;
+            Some(SkillRef { name: name.into(), path: path.clone() })
+        }).collect()
+    }
+
     /// A prompt: it starts a turn, goes into the running one, or waits.
-    fn on_prompt(
-        &mut self,
-        cx: &ConnectionTo<Agent>,
-        text: String,
-        attachments: Vec<PathBuf>,
-        steer: bool,
-        from: Option<Sender>,
-        in_turn: bool,
-    ) -> (Reply, Action) {
-        if text.trim().is_empty() && attachments.is_empty() {
+    fn on_prompt(&mut self, cx: &ConnectionTo<Agent>, mut prompt: Prompt, steer: bool, in_turn: bool) -> (Reply, Action) {
+        if prompt.text.trim().is_empty() && prompt.files.is_empty() {
             return (error_reply("empty prompt"), Action::None);
         }
-        // A newer axel migrated the database after this host opened it: its
-        // writes are refused (and a permission it can't record strands). Say
-        // so instead of queueing or steering into a turn that half works.  A
-        // new turn is refused by its admission (`admit_turn`), whose write
-        // the store checks under its lock.
+        // A host with an older schema cannot queue or steer. A new turn
+        // checks the schema in its admission write.
         if in_turn && let Some(reply) = self.schema_upgraded_reply() {
             return (reply, Action::None);
         }
-        let command = self.command_body(&text, from.as_ref());
-        if self.command_rejects_files(command, &attachments) {
+        let command = self.command_body(&prompt.text, prompt.from.as_ref());
+        if self.command_rejects_files(command, &prompt.files) {
             return (error_reply(t!("this command cannot take attachments")), Action::None);
         }
+        prompt.skills = self.resolve_skills(&prompt.text, prompt.from.as_ref(), &prompt.skills);
         if !in_turn {
-            if !self.admit_turn(&text, &attachments, from.as_ref(), None) {
+            if !self.admit_turn(&prompt, None) {
                 return (self.stale_reply(), Action::None);
             }
-            return (Reply::Ok, Action::StartPrompt(text, attachments, from));
+            return (Reply::Ok, Action::StartPrompt(prompt));
         }
-        // Ordinary owner prompts can steer. Commands and agent messages
-        // need their own turn.
-        if !steer && self.can_steer && from.is_none() && command.is_none() {
-            return match self.record_steer(text, attachments) {
+        // Commands and agent messages need their own turn.
+        if !steer && self.can_steer && prompt.from.is_none() && command.is_none() {
+            return match self.record_steer(prompt) {
                 Ok(item_id) => (Reply::Steering { item_id: item_id.clone() }, Action::Steer(item_id)),
                 Err(e) => (error_reply(format!("store: {e}")), Action::None),
             };
         }
-        match self.enqueue(text, attachments, steer, from) {
+        match self.enqueue(prompt, steer) {
             Ok(item_id) => {
                 if steer && let Err(e) = self.cancel_turn(cx) {
                     return (error_reply(e), Action::None);
@@ -1602,21 +1672,21 @@ impl<W: Write> Host<W> {
             return (reply, Action::None);
         }
         let queued = &self.queue[pos];
-        let command = self.command_body(&queued.text, queued.from.as_ref());
-        if self.command_rejects_files(command, &queued.files) {
+        let command = self.command_body(&queued.prompt.text, queued.prompt.from.as_ref());
+        if self.command_rejects_files(command, &queued.prompt.files) {
             return (error_reply(t!("this command cannot take attachments")), Action::None);
         }
         if in_turn && command.is_some() {
             return (error_reply(t!("slash commands run after the current turn")), Action::None);
         }
         if !in_turn {
-            let Some((text, files, from)) = self.take_queued(Some(pos)) else {
+            let Some(prompt) = self.take_queued(Some(pos)) else {
                 return (self.stale_reply(), Action::None);
             };
-            return (Reply::Ok, Action::StartPrompt(text, files, from));
+            return (Reply::Ok, Action::StartPrompt(prompt));
         }
         // Into the running turn, rather than cancelling it.
-        if self.can_steer && self.queue[pos].from.is_none() {
+        if self.can_steer && self.queue[pos].prompt.from.is_none() {
             let q = self.queue.remove(pos).expect("position checked");
             self.patch_item(&q.item_id, json!({ "steering": true }));
             let id = q.item_id.clone();
@@ -1645,7 +1715,7 @@ impl<W: Write> Host<W> {
     }
 
     /// Change the text of a queued prompt.
-    fn on_edit(&mut self, item_id: &str, text: String) -> Reply {
+    fn on_edit(&mut self, item_id: &str, text: String, skills: Vec<SkillRef>) -> Reply {
         if text.trim().is_empty() {
             return error_reply("empty message: remove it instead");
         }
@@ -1653,13 +1723,20 @@ impl<W: Write> Host<W> {
             return error_reply("the agent has read that message already");
         };
         let queued = &self.queue[pos];
-        if self.command_rejects_files(self.command_body(&text, queued.from.as_ref()), &queued.files) {
+        if self.command_rejects_files(self.command_body(&text, queued.prompt.from.as_ref()), &queued.prompt.files) {
             return error_reply(t!("this command cannot take attachments"));
         }
-        self.queue[pos].text = text.clone();
-        self.patch_item(item_id, json!({ "text": text }));
+        let skills = self.resolve_edit_skills(queued, &text, skills);
+        self.patch_item(item_id, json!({ "text": text, "skills": skills }));
+        self.queue[pos].prompt.text = text;
+        self.queue[pos].prompt.skills = skills;
         self.dim(&t!("edited {item}", item = item_id));
         Reply::Ok
+    }
+
+    fn resolve_edit_skills(&self, queued: &Queued, text: &str, mut skills: Vec<SkillRef>) -> Vec<SkillRef> {
+        skills.extend(queued.prompt.skills.iter().cloned());
+        self.resolve_skills(text, queued.prompt.from.as_ref(), &skills)
     }
 
     // --- turns ---
@@ -1678,21 +1755,13 @@ impl<W: Write> Host<W> {
 
     /// Persist a prompt sent mid-turn as a pending `UserMessage` and queue it
     /// (first when steering).  Returns the item id.
-    fn enqueue(&mut self, text: String, files: Vec<PathBuf>, steer: bool, from: Option<Sender>) -> Result<String> {
+    fn enqueue(&mut self, prompt: Prompt, steer: bool) -> Result<String> {
         self.ensure_room_to_queue()?;
-        let paths = attach::attachment_paths(&files);
-        let mut content = json!({ "text": text, "attachments": paths, "queued": true });
-        if let Some(f) = &from {
-            content["from"] = json!(f.pubkey);
-        }
+        let mut content = prompt.content();
+        content["queued"] = json!(true);
         let item = self.push(ItemKind::UserMessage, Some(ItemStatus::Pending), None, content)?;
-        let q = Queued {
-            item_id: item.id.clone(),
-            text,
-            files,
-            from,
-        };
-        let text = format!("{DIM}{}{RESET}", head(&q.text, 100));
+        let q = Queued { item_id: item.id.clone(), prompt };
+        let text = format!("{DIM}{}{RESET}", head(&q.prompt.text, 100));
         self.line(BLUE, "…", &if steer { t!("steering  {text}", text = text) } else { t!("queued  {text}", text = text) });
         if steer {
             self.queue.push_front(q);
@@ -1704,13 +1773,14 @@ impl<W: Write> Host<W> {
 
     /// Record a prompt sent into the running turn, as a pending `UserMessage`
     /// (it shows as not read yet until the agent takes it in). Its item id.
-    fn record_steer(&mut self, text: String, files: Vec<PathBuf>) -> Result<String> {
+    fn record_steer(&mut self, prompt: Prompt) -> Result<String> {
         self.ensure_room_to_queue()?;
-        let paths = attach::attachment_paths(&files);
-        let content = json!({ "text": text, "attachments": paths, "queued": true, "steering": true });
+        let mut content = prompt.content();
+        content["queued"] = json!(true);
+        content["steering"] = json!(true);
         let item = self.push(ItemKind::UserMessage, Some(ItemStatus::Pending), None, content)?;
-        self.line(BLUE, "↳", &t!("into the turn  {text}", text = format!("{DIM}{}{RESET}", head(&text, 100))));
-        self.steering.push_back(Queued { item_id: item.id.clone(), text, files, from: None });
+        self.line(BLUE, "↳", &t!("into the turn  {text}", text = format!("{DIM}{}{RESET}", head(&prompt.text, 100))));
+        self.steering.push_back(Queued { item_id: item.id.clone(), prompt });
         Ok(item.id)
     }
 
@@ -1728,10 +1798,13 @@ impl<W: Write> Host<W> {
     /// can't take it (the turn just ended), it waits in the queue instead.
     async fn send_steer(&mut self, cx: &ConnectionTo<Agent>, item_id: &str) {
         let Some(q) = self.steering.iter().find(|q| q.item_id == item_id) else { return };
-        let (text, files) = (q.text.clone(), q.files.clone());
-        let blocks = self.prompt_blocks(&text, &files);
+        let prompt = q.prompt.clone();
+        let blocks = self.prompt_blocks(&prompt.text, &prompt.files);
         let Some(sid) = self.native_session_id.clone() else { return };
-        let params = json!({ "sessionId": sid.to_string(), "messageId": item_id, "prompt": blocks });
+        let mut params = json!({ "sessionId": sid.to_string(), "messageId": item_id, "prompt": blocks });
+        if self.cfg.harness == Harness::Codex {
+            params["_meta"]["axel"] = prompt.skill_meta();
+        }
         let accepted = match self.raw_request(cx, "_axel/steer", params).await {
             Ok(v) => v.get("accepted").and_then(Value::as_bool).unwrap_or(false),
             Err(e) => {
@@ -1760,14 +1833,14 @@ impl<W: Write> Host<W> {
 
     /// Withdraw a prompt sent into the turn, if the agent hasn't taken it in;
     /// with `edit`, send the new text in its place.
-    async fn withdraw(&mut self, cx: &ConnectionTo<Agent>, item_id: &str, edit: Option<String>) -> Reply {
-        if edit.as_deref().is_some_and(|t| t.trim().is_empty()) {
+    async fn withdraw(&mut self, cx: &ConnectionTo<Agent>, item_id: &str, edit: Option<(String, Vec<SkillRef>)>) -> Reply {
+        if edit.as_ref().is_some_and(|(text, _)| text.trim().is_empty()) {
             return Reply::Error { message: "empty message: remove it instead".into() };
         }
-        let command = edit.as_deref().and_then(|text| self.command_body(text, None));
+        let command = edit.as_ref().and_then(|(text, _)| self.command_body(text, None));
         let queue_edit = command.is_some();
         if let Some(q) = self.steering.iter().find(|q| q.item_id == item_id)
-            && self.command_rejects_files(command, &q.files)
+            && self.command_rejects_files(command, &q.prompt.files)
         {
             return error_reply(t!("this command cannot take attachments"));
         }
@@ -1785,11 +1858,12 @@ impl<W: Write> Host<W> {
             return Reply::Error { message: "the agent has read that message already".into() };
         }
         match edit {
-            Some(text) => {
-                if let Some(q) = self.steering.iter_mut().find(|q| q.item_id == item_id) {
-                    q.text = text.clone();
-                }
-                self.patch_item(item_id, json!({ "text": text }));
+            Some((text, skills)) => {
+                let pos = self.steering.iter().position(|q| q.item_id == item_id).expect("item is still steering");
+                let skills = self.resolve_edit_skills(&self.steering[pos], &text, skills);
+                self.patch_item(item_id, json!({ "text": text, "skills": skills }));
+                self.steering[pos].prompt.text = text;
+                self.steering[pos].prompt.skills = skills;
                 self.dim(&t!("edited {item}", item = item_id));
                 if queue_edit {
                     self.unsteer_to_queue(item_id, false);
@@ -1820,7 +1894,7 @@ impl<W: Write> Host<W> {
                 if let Err(e) = self.store.update_item(id, Some(ItemStatus::Completed), Some(json!({ "queued": null, "steering": null }))) {
                     self.store_failed(&e);
                 }
-                self.line(BLUE, "↳", &t!("read  {text}", text = format!("{DIM}{}{RESET}", head(&q.text, 100))));
+                self.line(BLUE, "↳", &t!("read  {text}", text = format!("{DIM}{}{RESET}", head(&q.prompt.text, 100))));
             }
             // Spend so far in a running turn: tokens now, the turn counted
             // with its reply.
@@ -1919,21 +1993,19 @@ impl<W: Write> Host<W> {
     /// `on_steer`. A catalog update can make an older queued item invalid;
     /// keep it available for editing while other items run.
     /// `start_turn` records the message at its real place in the timeline.
-    fn take_queued(&mut self, pos: Option<usize>) -> Option<(String, Vec<PathBuf>, Option<Sender>)> {
+    fn take_queued(&mut self, pos: Option<usize>) -> Option<Prompt> {
         let pos = pos.or_else(|| self.queue.iter().position(|q| {
-            !self.command_rejects_files(self.command_body(&q.text, q.from.as_ref()), &q.files)
+            !self.command_rejects_files(self.command_body(&q.prompt.text, q.prompt.from.as_ref()), &q.prompt.files)
         }))?;
         // Its pending item becomes the turn's message in one write; refused,
         // the prompt stays queued (and pending on the thread).
-        let (text, files, from, item_id) = {
-            let q = &self.queue[pos];
-            (q.text.clone(), q.files.clone(), q.from.clone(), q.item_id.clone())
-        };
-        if !self.admit_turn(&text, &files, from.as_ref(), Some(&item_id)) {
+        let q = &self.queue[pos];
+        let (prompt, item_id) = (q.prompt.clone(), q.item_id.clone());
+        if !self.admit_turn(&prompt, Some(&item_id)) {
             return None;
         }
         self.queue.remove(pos).expect("position checked");
-        Some((text, files, from))
+        Some(prompt)
     }
 
     /// Admit the next turn: store its prompt as the thread's user message.
@@ -1946,12 +2018,7 @@ impl<W: Write> Host<W> {
     /// waiting.  For a new prompt another store failure is said and the turn
     /// goes ahead, as before.  Every turn is admitted before
     /// [`Host::start_turn`] sends it.
-    fn admit_turn(&mut self, text: &str, files: &[PathBuf], from: Option<&Sender>, replacing: Option<&str>) -> bool {
-        let paths = attach::attachment_paths(files);
-        let mut content = json!({ "text": text, "attachments": paths });
-        if let Some(f) = from {
-            content["from"] = json!(f.pubkey);
-        }
+    fn admit_turn(&mut self, prompt: &Prompt, replacing: Option<&str>) -> bool {
         let item = NewItem {
             session_id: self.cfg.session_id.clone(),
             thread_id: self.cfg.thread_id.clone(),
@@ -1959,7 +2026,7 @@ impl<W: Write> Host<W> {
             kind: ItemKind::UserMessage,
             status: Some(ItemStatus::Completed),
             ref_id: None,
-            content,
+            content: prompt.content(),
         };
         let stored = match replacing {
             Some(old) => self.store.replace_item(old, &item),
@@ -2079,13 +2146,8 @@ impl<W: Write> Host<W> {
         crate::catchup::render(&entries, &peers, self.seen_through.is_none())
     }
 
-    fn start_turn(
-        &mut self,
-        cx: &ConnectionTo<Agent>,
-        text: String,
-        files: Vec<PathBuf>,
-        from: Option<Sender>,
-    ) -> PromptFuture {
+    fn start_turn(&mut self, cx: &ConnectionTo<Agent>, prompt: Prompt) -> PromptFuture {
+        let Prompt { text, files, from, .. } = &prompt;
         // Text Claude was streaming on its own between turns ends here.
         self.finalize_text();
         self.turn += 1;
@@ -2096,22 +2158,22 @@ impl<W: Write> Host<W> {
         // snapshots or context preparation.
         // The thread shows the message as written; the agent also reads who
         // wrote it, and first what it missed on the thread.
-        let wire_text = if let Some(command) = self.command_body(&text, from.as_ref()) {
+        let wire_text = if let Some(command) = self.command_body(text, from.as_ref()) {
             // The harness needs the leading slash. Leave catch-up unread for
             // the next ordinary prompt.
             command.to_string()
         } else {
-            let framed = from.as_ref().map_or_else(|| text.clone(), |f| f.frame(&text));
+            let framed = from.as_ref().map_or_else(|| text.clone(), |f| f.frame(text));
             let catch_up = self.catch_up();
             self.seen_through = Some(chrono::Utc::now().timestamp_millis());
             crate::catchup::prepend(catch_up.as_deref(), &framed)
         };
         self.reset_turn_tallies();
-        self.announce_turn_start(&text);
+        self.announce_turn_start(text);
         // Still before session/prompt, so the agent's first edit cannot enter
         // the before snapshot. Only message visibility moves ahead of this I/O.
         self.turn_before = self.checkpoint(checkpoint::Which::Before);
-        let shown = format!("{DIM}{}{RESET}", head(&text, 100));
+        let shown = format!("{DIM}{}{RESET}", head(text, 100));
         let line = if files.is_empty() {
             t!("prompt {turn}  {text}", turn = self.turn, text = shown)
         } else {
@@ -2119,14 +2181,16 @@ impl<W: Write> Host<W> {
             t!("prompt {turn}  {text} {files}", turn = self.turn, text = shown, files = attached)
         };
         self.line(BOLD, "▶", &line);
-        let blocks = self.prompt_blocks(&wire_text, &files);
+        let blocks = self.prompt_blocks(&wire_text, files);
         let sid = self
             .native_session_id
             .clone()
             .expect("session created before prompting");
-        let fut = cx
-            .send_request(acp::PromptRequest::new(sid, blocks))
-            .block_task();
+        let mut req = acp::PromptRequest::new(sid, blocks);
+        if self.cfg.harness == Harness::Codex {
+            req = req.meta(serde_json::Map::from_iter([("axel".into(), prompt.skill_meta())]));
+        }
+        let fut = cx.send_request(req).block_task();
         Box::pin(fut)
     }
 
@@ -2352,14 +2416,7 @@ impl<W: Write> Host<W> {
             acp::SessionUpdate::AvailableCommandsUpdate(update)
                 if matches!(self.cfg.harness, Harness::Claude | Harness::Codex) =>
             {
-                self.commands = update.available_commands.into_iter().map(|command| socket::SlashCommand {
-                    name: command.name,
-                    description: command.description,
-                    hint: command.input.and_then(|input| match input {
-                        acp::AvailableCommandInput::Unstructured(input) => Some(input.hint),
-                        _ => None,
-                    }),
-                }).collect();
+                self.update_commands(update.available_commands);
                 Ok(())
             }
             acp::SessionUpdate::Plan(plan) => self.on_plan(&plan),

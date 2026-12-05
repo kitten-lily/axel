@@ -286,7 +286,7 @@ impl ThreadBackend {
         let data = axel_tui::load_thread_data(&ctx.store, &self.owner_pk, &self.thread_id)?;
         match message_dispatch(&ctx.store, &data, text, body.get("target"))? {
             Dispatch::Prompt { session_id, text } => {
-                let reply = super::ui::send_to_session(ctx, &session_id, SendCommand::Prompt { text, attachments: files, steer })?;
+                let reply = super::ui::send_to_session(ctx, &session_id, SendCommand::Prompt { text, attachments: files, steer, skills: vec![] })?;
                 reply_json(reply)
             }
             Dispatch::Summon { agent, text } => {

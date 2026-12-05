@@ -360,6 +360,7 @@ mod tests {
             attachments: Vec::new(),
             relay_to: None,
             steering: false,
+            skills: Vec::new(),
         }
     }
 

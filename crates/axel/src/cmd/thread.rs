@@ -139,7 +139,7 @@ fn new_thread(ctx: &Ctx, args: NewThread) -> Result<()> {
         return Ok(());
     }
     let req = LaunchRequest { title, projects, agent_pubkey: a.pubkey, workspace, branch, thread_id: None, attachments: vec![] };
-    let opts = launch::LaunchOptions { mode_cap: None, target: target(here), runtime: runtime.map(rt), prompt: None, attachments: vec![], work_dir: None, resume: None };
+    let opts = launch::LaunchOptions { mode_cap: None, target: target(here), runtime: runtime.map(rt), prompt: None, attachments: vec![], skills: vec![], work_dir: None, resume: None };
     report(ctx, launch::launch(ctx, req, opts)?, here)
 }
 
@@ -153,7 +153,7 @@ fn spawn(ctx: &Ctx, thread: &str, agent: &str, prompt: Option<String>, runtime: 
         return Ok(());
     }
     let req = LaunchRequest { title: t.title.clone(), projects: vec![], agent_pubkey: a.pubkey, workspace: WorkspaceKind::InPlace, branch: None, thread_id: Some(t.id), attachments: vec![] };
-    let opts = launch::LaunchOptions { mode_cap: None, target: target(here), runtime: runtime.map(rt), prompt, attachments: vec![], work_dir: None, resume: None };
+    let opts = launch::LaunchOptions { mode_cap: None, target: target(here), runtime: runtime.map(rt), prompt, attachments: vec![], skills: vec![], work_dir: None, resume: None };
     report(ctx, launch::launch(ctx, req, opts)?, here)
 }
 

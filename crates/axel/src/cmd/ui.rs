@@ -1545,10 +1545,10 @@ pub(super) fn send_to_session(ctx: &Ctx, session_id: &str, cmd: SendCommand) -> 
         return Ok(SendReply::Error { message: t!("the session host is not ready yet").into() });
     }
     let cmd = match cmd {
-        SendCommand::Prompt { text, attachments, steer } => axel_acp::socket::Command::Prompt { text, attachments, steer, from: None },
+        SendCommand::Prompt { text, attachments, steer, skills } => axel_acp::socket::Command::Prompt { text, attachments, steer, from: None, skills },
         SendCommand::Steer { item_id } => axel_acp::socket::Command::Steer { item_id },
         SendCommand::Dequeue { item_id } => axel_acp::socket::Command::Dequeue { item_id },
-        SendCommand::Edit { item_id, text } => axel_acp::socket::Command::Edit { item_id, text },
+        SendCommand::Edit { item_id, text, skills } => axel_acp::socket::Command::Edit { item_id, text, skills },
         SendCommand::SetMode { mode } => axel_acp::socket::Command::SetMode { mode },
         SendCommand::Cancel => axel_acp::socket::Command::Cancel,
         SendCommand::Answer { item_id, option_id } => axel_acp::socket::Command::Answer { item_id, option_id },
@@ -1562,7 +1562,7 @@ pub(super) fn send_to_session(ctx: &Ctx, session_id: &str, cmd: SendCommand) -> 
             // A message brings the agent back, resuming its conversation.
             Err(e) if host_gone(&e) => {
                 return match cmd {
-                    axel_acp::socket::Command::Prompt { text, attachments, .. } => revive(ctx, &session, &text, &attachments),
+                    axel_acp::socket::Command::Prompt { text, attachments, skills, .. } => revive(ctx, &session, &text, &attachments, skills),
                     _ => {
                         end_dead_session(ctx, &session);
                         Ok(SendReply::Error { message: t!("its session had stopped; send a message to resume it").into() })
@@ -1599,7 +1599,7 @@ fn end_dead_session(ctx: &Ctx, session: &axel_store::Session) {
 /// A message for a session whose host has died: end that session, and
 /// resume the agent on the thread (its harness conversation, when it has
 /// one) with the message as the first prompt.
-fn revive(ctx: &Ctx, session: &axel_store::Session, text: &str, attachments: &[std::path::PathBuf]) -> Result<SendReply> {
+fn revive(ctx: &Ctx, session: &axel_store::Session, text: &str, attachments: &[std::path::PathBuf], skills: Vec<axel_acp::socket::SkillRef>) -> Result<SendReply> {
     end_dead_session(ctx, session);
     let thread = ctx.store.get_thread(&session.thread_id)?.with_context(|| t!("no thread {id}", id = session.thread_id))?;
     let req = axel_tui::LaunchRequest {
@@ -1616,6 +1616,7 @@ fn revive(ctx: &Ctx, session: &axel_store::Session, text: &str, attachments: &[s
         runtime: Some(SessionRuntime::Managed),
         prompt: Some(text.to_string()),
         attachments: attachments.to_vec(),
+        skills,
         work_dir: None,
         resume: session.harness_session_id.clone(),
     };
@@ -1658,7 +1659,7 @@ pub(crate) fn summon_with(ctx: &Ctx, thread_id: &str, agent_name: &str, text: &s
         thread_id: Some(thread.id),
         attachments: vec![],
     };
-    let opts = launch::LaunchOptions { mode_cap: None, target: launch::Target::NewWindow, runtime: Some(SessionRuntime::Managed), prompt: Some(text.to_string()), attachments: files.to_vec(), work_dir: None, resume };
+    let opts = launch::LaunchOptions { mode_cap: None, target: launch::Target::NewWindow, runtime: Some(SessionRuntime::Managed), prompt: Some(text.to_string()), attachments: files.to_vec(), skills: vec![], work_dir: None, resume };
     match launch::launch(ctx, req, opts)? {
         // No Rex to host it in (e.g. summoned from an agent's process): run detached.
         launch::Launched::Managed { session_id, host_spec: Some(spec), .. } => {

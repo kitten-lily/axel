@@ -594,10 +594,21 @@ pub async fn run_host(cfg: HostConfig, store: axel_store::Store, signer: axel_id
 //   - exits when socket `stop`, adapter exits, or stdin closes; then store.end_session(reason)
 
 pub mod socket {  // JSON lines over a unix socket
-    pub enum Command { Prompt { text: String, attachments, steer: bool, from: Option<Sender> }, Note { .. }, Steer { item_id }, Dequeue { item_id }, Edit { item_id, text }, SetMode { mode }, Cancel, Answer { item_id: String, option_id: String }, Status, Commands, Stop }
+    pub enum Command { Prompt { text: String, attachments, steer: bool, from: Option<Sender>, skills: Vec<SkillRef> }, Note { .. }, Steer { item_id }, Dequeue { item_id }, Edit { item_id, text, skills: Vec<SkillRef> }, SetMode { mode }, Cancel, Answer { item_id: String, option_id: String }, Status, Commands, Stop }
     pub enum Reply { Ok, Queued { item_id }, Steering { item_id }, Status { state: axel_store::SessionState, turn: i64, pending: usize, queued: usize }, Commands { commands: Vec<SlashCommand> }, Error { message: String } }
-    pub struct SlashCommand { pub name: String, pub description: String, pub hint: Option<String> }
+    pub struct SlashCommand { pub name: String, pub description: String, pub hint: Option<String>, pub skill_path: Option<PathBuf> }
+    pub struct SkillRef { pub name: String, pub path: PathBuf }
+    impl SkillRef { pub fn is_named_in(&self, text: &str) -> bool; }
     // Commands reads the command catalog advertised by this running session.
+    // Codex lists enabled skills for the session cwd (skills/list), refreshing on skills/changed.
+    // Codex session responses carry the initial catalog in _meta.axel.availableCommands.
+    // ACP commands mark a skill with _meta.axel { kind: "skill", path }; socket entries carry skill_path.
+    // Prompt/Edit selections are name/path pairs and UserMessage content persists them under skills.
+    // The host resolves owner tokens before catch-up. An explicit selection keeps its path on edits
+    // and retries while the token remains. A disabled or missing selection goes through as text.
+    // The host sends _meta.axel { ownerTextBytes, skills } to session/prompt and _axel/steer.
+    // The composer and queued item model carry SkillRefs; managed relaunch passes them as initial_skills.
+    // Codex checks the exact pair, rewrites only the owner text, and appends typed skill input. Built-in slash commands take priority.
     // Owner slash commands wait for their own turn.
     // Prompt mid-turn: the owner's goes into the turn (`Steering`, pending until read; see
     // DESIGN "A message sent while the agent works"), another agent's waits (`Queued`).

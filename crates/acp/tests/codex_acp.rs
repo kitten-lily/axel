@@ -312,3 +312,83 @@ fn user_questions_reach_the_client_and_answers_return_by_question_id() {
         assert_eq!(answer["answers"]["launch"]["answers"], expected);
     }
 }
+
+#[test]
+fn the_catalog_refreshes_at_idle_and_typed_skill_input_keeps_the_selected_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = Agent::start(dir.path());
+    init(&mut agent);
+    let (_, new) = agent.call("session/new", json!({ "cwd": dir.path(), "mcpServers": [] }), |_| json!({}));
+    let sid = &new["result"]["sessionId"];
+    let catalog = || loop {
+        let msg = agent.rx.recv_timeout(Duration::from_secs(5)).expect("command catalog update");
+        if msg["params"]["update"]["sessionUpdate"] == "available_commands_update" {
+            break msg["params"]["update"]["availableCommands"].as_array().unwrap().clone();
+        }
+    };
+    let initial = catalog();
+    assert_eq!(initial.iter().filter(|c| c["name"] == "format-notes").count(), 2);
+    assert_eq!(initial.iter().filter(|c| c["name"] == "review").count(), 1);
+    assert!(!initial.iter().any(|c| c["name"] == "disabled"));
+    assert!(initial.iter().any(|c| c["description"] == "Format workshop notes" && c["_meta"]["axel"]["kind"] == "skill"));
+
+    let (_, reply) = agent.call("session/prompt", json!({
+        "sessionId": sid, "prompt": [{ "type": "text", "text": "Use /check-notes, /disabled and /unknown." }],
+    }), allow("approved"));
+    assert_eq!(reply["result"]["stopReason"], "end_turn");
+
+    std::fs::write(dir.path().join(".fake-codex-skills-changed"), "").unwrap();
+    let updated = loop {
+        let msg = agent.rx.recv_timeout(Duration::from_secs(5)).expect("refreshed command catalog");
+        if msg["params"]["update"]["sessionUpdate"] == "available_commands_update" {
+            break msg["params"]["update"]["availableCommands"].as_array().unwrap().clone();
+        }
+    };
+    assert_eq!(updated.iter().filter(|c| c["name"] == "format-notes").count(), 1);
+    assert!(!updated.iter().any(|c| c["_meta"]["axel"]["path"] == "/project/format-notes/SKILL.md"));
+    let owner = "Use $format-notes.";
+    let (_, reply) = agent.call("session/prompt", json!({
+        "sessionId": sid, "prompt": [{ "type": "text", "text": format!("Earlier: /check-notes and $check-notes.\n{owner}") }],
+        "_meta": { "axel": { "ownerTextBytes": owner.len(), "skills": [
+            { "name": "format-notes", "path": "/project/format-notes/SKILL.md" }
+        ] } }
+    }), allow("approved"));
+    assert_eq!(reply["result"]["stopReason"], "end_turn");
+
+    agent.send(json!({ "jsonrpc": "2.0", "id": 1000, "method": "session/prompt", "params": {
+        "sessionId": sid, "prompt": [{ "type": "text", "text": "sleep" }]
+    }}));
+    // The adapter publishes its steer target after the turn/start response.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, reply) = agent.call("_axel/steer", json!({
+            "sessionId": sid, "messageId": "steer-test",
+            "prompt": [{ "type": "text", "text": "Try /format-notes." }],
+            "_meta": { "axel": { "ownerTextBytes": "Try /format-notes.".len(), "skills": [
+                { "name": "format-notes", "path": "/personal/format-notes/SKILL.md" }
+            ] } },
+        }), |_| json!({}));
+        if reply["result"]["accepted"] == true {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "turn became steerable");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let log = codex_log(dir.path());
+    let lists = logged(&log, "skills/list");
+    assert_eq!(lists[0], &json!({ "cwds": [dir.path()], "forceReload": false }));
+    assert_eq!(lists[1], &json!({ "cwds": [dir.path()], "forceReload": true }));
+    let starts = logged(&log, "turn/start");
+    assert_eq!(starts[0]["input"], json!([
+        { "type": "text", "text": "Use $check-notes, /disabled and /unknown.", "text_elements": [] },
+        { "type": "skill", "name": "check-notes", "path": "/project/check-notes/SKILL.md" }
+    ]));
+    assert_eq!(starts[1]["input"], json!([
+        { "type": "text", "text": "Earlier: /check-notes and &#36;check-notes.\nUse /format-notes.", "text_elements": [] }
+    ]));
+    assert_eq!(logged(&log, "turn/steer")[0]["input"], json!([
+        { "type": "text", "text": "Try $format-notes.", "text_elements": [] },
+        { "type": "skill", "name": "format-notes", "path": "/personal/format-notes/SKILL.md" }
+    ]));
+    agent.send(json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": sid } }));
+}

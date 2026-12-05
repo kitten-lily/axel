@@ -283,6 +283,7 @@ fn resume(session_id: &str) -> Result<()> {
         runtime: Some(latest.runtime),
         prompt: None,
         attachments: vec![],
+        skills: vec![],
         work_dir: Some(std::env::current_dir()?),
         resume: latest.harness_session_id.clone(),
     };
@@ -350,6 +351,7 @@ fn host(session_id: &str, single_turn: bool, timeout_seconds: Option<u64>) -> Re
         .ok()
         .map(|v| v.lines().filter(|l| !l.trim().is_empty()).map(PathBuf::from).collect())
         .unwrap_or_default();
+    let initial_skills = std::env::var("AXEL_PROMPT_SKILLS").ok().and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
     let initial_from = prompt_sender(&ctx);
     // Consumed: the adapter and harness inherit this process's environment,
     // and an agent's shell that kept these would hand them to every host it
@@ -387,6 +389,7 @@ fn host(session_id: &str, single_turn: bool, timeout_seconds: Option<u64>) -> Re
         env,
         initial_prompt,
         initial_attachments,
+        initial_skills,
         initial_from,
         reply_with: axel_acp::self_exe().ok(),
         resume_native_id: session.harness_session_id.clone(),
