@@ -315,7 +315,11 @@ fn clear_agent(ctx: &Ctx, req: &LaunchRequest) -> Result<Cleared> {
         .with_context(|| t!("refusing to launch {name}: its key is missing from the keystore", name = agent.name))?;
     // Reach, loops, depth and budget; a summoned session never runs broader
     // than the session that summoned it.
-    let (parent_session, mode_cap) = super::policy::check_summon(ctx, &agent.pubkey)
+    let destination = match req.thread_id.as_deref() {
+        Some(id) => axel_store::SummonDestination::Existing(id),
+        None => axel_store::SummonDestination::Fresh,
+    };
+    let (parent_session, mode_cap) = super::policy::check_summon(ctx, &agent.pubkey, destination)
         .with_context(|| t!("refusing to launch {name}", name = agent.name))?;
     let runtime_mode = mode_cap.map_or(agent.runtime_mode, |cap| axel_store::narrower(agent.runtime_mode, cap));
     Ok(Cleared { agent, agent_kp, parent_session, runtime_mode })
@@ -369,9 +373,9 @@ fn resolve_work_dir(
         // A remote job: the worktree was prepared by the caller.
         Some((dir.clone(), repo_key(dir)))
     } else if req.thread_id.is_none() {
-        attach_projects(ctx, req, owner, environment_id, &thread.id)?
+        attach_projects(ctx, owner, environment_id, thread, &req.projects, req.workspace, req.branch.as_deref())?
     } else {
-        existing_project_dir(ctx, &thread.id)?
+        existing_project_dir(ctx, &thread.id, false)?
     };
     if let Some(found) = primary {
         return Ok(found);
@@ -388,21 +392,23 @@ fn resolve_work_dir(
 
 /// A new thread: record and attach each requested project, preparing its
 /// workspace.  The first one is where the agent works.
-fn attach_projects(
+pub(super) fn attach_projects(
     ctx: &Ctx,
-    req: &LaunchRequest,
     owner: &axel_identity::Keypair,
     environment_id: &str,
-    thread_id: &str,
+    thread: &axel_store::Thread,
+    projects: &[PathBuf],
+    workspace: WorkspaceKind,
+    branch: Option<&str>,
 ) -> Result<Option<(PathBuf, Option<String>)>> {
     let mut primary = None;
-    for p in &req.projects {
+    for p in projects {
         // A path that can't be canonicalized is still the user's choice; keep it as given.
         let path = std::fs::canonicalize(p).unwrap_or(p.clone());
         let key = repo_key(&path);
         ctx.store.upsert_project(environment_id, &path, key.as_deref())?;
-        let (work_dir, ws) = prepare_workspace(&path, req.workspace, req.branch.as_deref(), &axel_tui::util::title_line(&req.title))?;
-        ctx.store.attach_project(owner, thread_id, key.as_deref(), &path, &ws)?;
+        let (work_dir, ws) = prepare_workspace(&path, workspace, branch, &thread.title)?;
+        ctx.store.attach_project(owner, &thread.id, key.as_deref(), &path, &ws)?;
         if primary.is_none() {
             primary = Some((work_dir, key));
         }
@@ -411,18 +417,36 @@ fn attach_projects(
 }
 
 /// Spawning onto a thread: its first project that exists on this replica.
-fn existing_project_dir(ctx: &Ctx, thread_id: &str) -> Result<Option<(PathBuf, Option<String>)>> {
+pub(super) fn existing_project_dir(ctx: &Ctx, thread_id: &str, skip_scratch: bool) -> Result<Option<(PathBuf, Option<String>)>> {
     for tp in ctx.store.thread_projects(thread_id)? {
-        let local = tp
+        if skip_scratch && tp.workspace.kind == WorkspaceKind::Scratch {
+            continue;
+        }
+        let Some(local) = tp
             .local_project_id
             .as_deref()
             .and_then(|id| ctx.store.get_project(id).ok().flatten())
             .map(|p| p.path)
-            .or_else(|| tp.path_hint.is_dir().then(|| tp.path_hint.clone()));
-        if let Some(path) = local {
-            let dir = tp.workspace.worktree_path.clone().filter(|w| w.is_dir()).unwrap_or(path);
-            return Ok(Some((dir, tp.repo_key.clone())));
+            .or_else(|| tp.path_hint.is_dir().then(|| tp.path_hint.clone()))
+        else {
+            continue;
+        };
+        if tp.workspace.kind == WorkspaceKind::Worktree {
+            let recorded = tp.workspace.worktree_path.as_deref();
+            if let Some(dir) = recorded.filter(|dir| dir.is_dir() && dir.join(".git").exists()) {
+                return Ok(Some((dir.to_path_buf(), tp.repo_key)));
+            }
+            let expected = recorded.unwrap_or(&tp.path_hint);
+            let missing = || t!("the recorded worktree for {thread} is missing: {path}", thread = thread_id, path = expected.display());
+            let branch = tp.workspace.branch.as_deref().with_context(missing)?;
+            let repo = git::repo_root(&local).with_context(missing)?;
+            let dir = git::restore_worktree(&repo, branch, &worktree_destination(&repo, branch)).with_context(missing)?;
+            if dir == repo {
+                bail!("{}", missing());
+            }
+            return Ok(Some((dir, tp.repo_key)));
         }
+        return Ok(Some((local, tp.repo_key)));
     }
     Ok(None)
 }
@@ -685,14 +709,18 @@ fn last_session_id(ctx: &Ctx, thread_id: &str) -> Option<String> {
         .map(|s| s.id)
 }
 
+fn worktree_destination(repo: &Path, branch: &str) -> PathBuf {
+    let name = repo.file_name().unwrap_or_else(|| std::ffi::OsStr::new("repo"));
+    paths::worktrees_dir().join(name).join(branch.replace('/', "-"))
+}
+
 /// Prepare where the agent works for one project.
-fn prepare_workspace(project: &Path, kind: WorkspaceKind, branch: Option<&str>, title: &str) -> Result<(PathBuf, ThreadWorkspace)> {
+pub(super) fn prepare_workspace(project: &Path, kind: WorkspaceKind, branch: Option<&str>, title: &str) -> Result<(PathBuf, ThreadWorkspace)> {
     match kind {
         WorkspaceKind::Worktree => {
             let repo = git::repo_root(project).context(t!("the project is not a git repository"))?;
             let branch = branch.map(String::from).unwrap_or_else(|| format!("axel/{}", axel_tui::slugify(title)));
-            let name = repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "repo".into());
-            let dest = paths::worktrees_dir().join(name).join(branch.replace('/', "-"));
+            let dest = worktree_destination(&repo, &branch);
             let path = git::ensure_worktree(&repo, &branch, &dest).context(t!("creating the worktree"))?;
             Ok((path.clone(), ThreadWorkspace { kind, branch: Some(branch), worktree_path: Some(path) }))
         }

@@ -9,7 +9,8 @@
 //!
 //! Summon chains are recorded in `session_links` (child → parent, depth), so a
 //! session started by another agent's session knows its ancestry.  That is
-//! what stops loops: an agent already in the chain can't be summoned again,
+//! what stops loops: an agent can't be summoned onto an ancestor's thread
+//! if it already appears there,
 //! and a chain can't grow past the summoner's `max_depth`.  A summoned session
 //! also never runs in a broader mode than the session that summoned it.
 //!
@@ -19,7 +20,7 @@
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, RuntimeMode, SECONDS_PER_DAY, Store, Team, TeamReach, now};
+use crate::{Error, RuntimeMode, SECONDS_PER_DAY, Session, Store, Team, TeamReach, now};
 
 /// How deep a summon chain may go by default (owner → a → b → c).
 pub const DEFAULT_MAX_DEPTH: u32 = 3;
@@ -232,12 +233,19 @@ pub struct AgentPolicy {
 pub enum Refusal {
     /// The summoning agent may not reach the target.
     NotReachable { from: String, to: String },
-    /// The target is already in the summon chain (pubkeys, root first).
+    /// The target is already in the summon chain on this thread (pubkeys, root first).
     Cycle { chain: Vec<String>, to: String },
     /// The chain would get deeper than the summoner (`agent`) allows.
     TooDeep { agent: String, depth: u32, max: u32 },
     /// The target has spent its budget for today.
     OverBudget { agent: String, spent: f64, limit: f64 },
+}
+
+/// The thread a requested session would run on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SummonDestination<'a> {
+    Fresh,
+    Existing(&'a str),
 }
 
 /// The outcome of [`Store::check_summon`].
@@ -381,12 +389,16 @@ impl Store {
 
     /// Agent pubkeys of a session and its ancestors, root first.
     pub fn summon_chain(&self, session_id: &str) -> Result<Vec<String>, Error> {
+        self.summon_chain_matching(session_id, |_| true)
+    }
+
+    fn summon_chain_matching(&self, session_id: &str, matches: impl Fn(&Session) -> bool) -> Result<Vec<String>, Error> {
         let mut chain = Vec::new();
         let mut current = Some(session_id.to_string());
         // Bounded walk: a corrupt link table can't hang us.
         for _ in 0..SUMMON_CHAIN_LINKS_MAX {
             let Some(id) = current.take() else { break };
-            if let Some(session) = self.get_session(&id)? {
+            if let Some(session) = self.get_session(&id)?.filter(&matches) {
                 chain.push(session.agent_pubkey);
             }
             current = self
@@ -410,14 +422,15 @@ impl Store {
 
     /// May a new session of `target` start?  `caller` is the session asking
     /// (`$AXEL_SESSION` of an agent), or `None` when the owner asks: the owner
-    /// is only held to the target's spend limit.
-    pub fn check_summon(&self, caller: Option<&str>, target: &str, day_start: i64) -> Result<SummonCheck, Error> {
-        self.check_summon_with(caller, target, day_start, false)
+    /// is only held to the target's spend limit. Self-launch without reach is allowed on
+    /// a fresh or empty thread, or one the agent has already worked on.
+    pub fn check_summon(&self, caller: Option<&str>, target: &str, day_start: i64, destination: SummonDestination<'_>) -> Result<SummonCheck, Error> {
+        self.check_summon_with(caller, target, day_start, false, destination)
     }
 
     /// [`Self::check_summon`], with `reach_granted` when the owner just let
     /// this one summon past the caller's reach; loops, depth and budget still apply.
-    pub fn check_summon_with(&self, caller: Option<&str>, target: &str, day_start: i64, reach_granted: bool) -> Result<SummonCheck, Error> {
+    pub fn check_summon_with(&self, caller: Option<&str>, target: &str, day_start: i64, reach_granted: bool, destination: SummonDestination<'_>) -> Result<SummonCheck, Error> {
         let target_policy = self.agent_policy(target)?;
         if let SpendLimit::DailyUsd(limit) = target_policy.budget.spend {
             let spent = self.agent_spend_since(target, day_start)?;
@@ -433,12 +446,14 @@ impl Store {
             return Ok(SummonCheck::Allowed { parent: None, mode_cap: None });
         };
         let from = parent.agent_pubkey.clone();
-        let chain = self.summon_chain(caller)?;
-        if chain.iter().any(|pk| pk == target) {
-            return Ok(SummonCheck::Refused(Refusal::Cycle { chain, to: target.to_string() }));
+        if let SummonDestination::Existing(thread) = destination {
+            let chain = self.summon_chain_matching(caller, |session| session.thread_id == thread)?;
+            if chain.iter().any(|pk| pk == target) {
+                return Ok(SummonCheck::Refused(Refusal::Cycle { chain, to: target.to_string() }));
+            }
         }
         let from_policy = self.agent_policy(&from)?;
-        if !reach_granted && !self.may_reach(&from, target)? {
+        if !reach_granted && !self.may_reach(&from, target)? && !(from == target && self.may_self_launch(target, destination)?) {
             return Ok(SummonCheck::Refused(Refusal::NotReachable { from, to: target.to_string() }));
         }
         let depth = child_depth(self.session_depth(caller)?)?;
@@ -447,4 +462,17 @@ impl Store {
         }
         Ok(SummonCheck::Allowed { parent: Some(caller.to_string()), mode_cap: Some(parent.runtime_mode) })
     }
+
+    fn may_self_launch(&self, agent: &str, destination: SummonDestination<'_>) -> Result<bool, Error> {
+        match destination {
+            SummonDestination::Fresh => Ok(true),
+            SummonDestination::Existing(thread) => Ok(self.conn.query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM sessions WHERE thread_id = ?1)
+                     OR EXISTS (SELECT 1 FROM sessions WHERE thread_id = ?1 AND agent_pubkey = ?2)",
+                params![thread, agent],
+                |r| r.get(0),
+            )?),
+        }
+    }
+
 }

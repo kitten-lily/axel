@@ -265,9 +265,9 @@ fn under_team_a_member_reaches_the_others_and_no_one_outside() {
     // The summon check honours it too.
     let thread = s.create_thread(&owner, "t", "intent", None).unwrap();
     let session = s.start_session(&alice, &session_of(&thread.id, &alice)).unwrap();
-    assert!(matches!(s.check_summon(Some(&session.id), &pk(&bob), 0).unwrap(), SummonCheck::Allowed { .. }));
+    assert!(matches!(s.check_summon(Some(&session.id), &pk(&bob), 0, SummonDestination::Existing(&thread.id)).unwrap(), SummonCheck::Allowed { .. }));
     assert!(matches!(
-        s.check_summon(Some(&session.id), &pk(&carol), 0).unwrap(),
+        s.check_summon(Some(&session.id), &pk(&carol), 0, SummonDestination::Existing(&thread.id)).unwrap(),
         SummonCheck::Refused(Refusal::NotReachable { .. })
     ));
 }

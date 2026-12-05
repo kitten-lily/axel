@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use axel_i18n::t;
-use axel_store::{SessionFilter, Thread, ThreadFilter, ThreadState, ThreadWorkspace, WorkspaceKind};
+use axel_store::{SessionFilter, Thread, ThreadFilter, ThreadState, WorkspaceKind};
 use axel_tui::{LaunchRequest, ThreadOp};
 
 use super::text::{fit, pad, pad_left};
@@ -109,7 +109,7 @@ fn short_id(id: &str, chars: usize) -> &str {
 /// `axel thread new`'s arguments.
 struct NewThread {
     title: String,
-    agent: String,
+    agent: Option<String>,
     projects: Vec<std::path::PathBuf>,
     scratch: bool,
     worktree: Option<String>,
@@ -124,14 +124,15 @@ fn new_thread(ctx: &Ctx, args: NewThread) -> Result<()> {
     if title.trim().is_empty() {
         bail!("{}", t!("give the thread a title: what are we building?"));
     }
-    let a = ctx.store.agent_by_name(&agent)?.with_context(|| t!("no agent named {name}", name = format!("{agent:?}")))?;
     let projects = if scratch { vec![] } else if projects.is_empty() { vec![std::env::current_dir()?] } else { projects };
     let (workspace, branch) = workspace_args(worktree);
     if no_launch {
-        let t = record_thread(ctx, &title, &projects)?;
+        let t = record_thread_with_workspace(ctx, &title, &projects, workspace, branch.as_deref())?;
         println!("{}", t.id);
         return Ok(());
     }
+    let agent = agent.context(t!("choose an agent to start with --agent"))?;
+    let a = ctx.store.agent_by_name(&agent)?.with_context(|| t!("no agent named {name}", name = format!("{agent:?}")))?;
     if let super::host::Placement::Host(h) = super::host::placement(ctx, &a.pubkey, host.as_deref())? {
         let (thread, session) = super::host::new_thread_remote(ctx, &h.label, &title, &projects, &a.name, &[])?;
         println!("{}", t!("thread {thread}\nsession {session} on {host}\nopen the thread: axel thread open {short}", thread = thread, session = session, host = h.label, short = short_id(&thread, THREAD_ID_SHORT_CHARS)));
@@ -190,17 +191,7 @@ fn attach(ctx: &Ctx, thread: &str, project: std::path::PathBuf, worktree: Option
     let key = launch::repo_key(&path);
     ctx.store.upsert_project(&env.id, &path, key.as_deref())?;
     let (kind, branch) = workspace_args(worktree);
-    let ws = match kind {
-        WorkspaceKind::Worktree => {
-            let repo = axel_config::git::repo_root(&path).context(t!("not a git repository"))?;
-            let branch = branch.unwrap_or_else(|| format!("axel/{}", axel_tui::slugify(&t.title)));
-            let name = repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "repo".into());
-            let dest = crate::paths::worktrees_dir().join(name).join(branch.replace('/', "-"));
-            let wt = axel_config::git::ensure_worktree(&repo, &branch, &dest)?;
-            ThreadWorkspace { kind, branch: Some(branch), worktree_path: Some(wt) }
-        }
-        _ => ThreadWorkspace { kind: WorkspaceKind::InPlace, branch: axel_config::git::current_branch(&path), worktree_path: None },
-    };
+    let (_, ws) = launch::prepare_workspace(&path, kind, branch.as_deref(), &t.title)?;
     ctx.store.attach_project(&owner, &t.id, key.as_deref(), &path, &ws)?;
     println!("{}", t!("attached {path} to {title}", path = path.display(), title = t.title));
     Ok(())
@@ -391,16 +382,20 @@ pub fn set_state(ctx: &Ctx, thread_id: &str, op: ThreadOp) -> Result<()> {
 /// Create a thread here with its projects (worked on in place), without
 /// starting anyone on it.
 pub fn record_thread(ctx: &Ctx, title: &str, projects: &[std::path::PathBuf]) -> Result<Thread> {
+    record_thread_with_workspace(ctx, title, projects, WorkspaceKind::InPlace, None)
+}
+
+fn record_thread_with_workspace(
+    ctx: &Ctx,
+    title: &str,
+    projects: &[std::path::PathBuf],
+    kind: WorkspaceKind,
+    branch: Option<&str>,
+) -> Result<Thread> {
     let owner = ctx.owner()?;
     let env = ctx.store.local_environment()?;
     let t = ctx.store.create_thread(&owner, &axel_tui::util::title_line(title), title, None)?;
-    for p in projects {
-        let path = std::fs::canonicalize(p).unwrap_or(p.clone()); // kept as given when it can't be resolved
-        let key = launch::repo_key(&path);
-        ctx.store.upsert_project(&env.id, &path, key.as_deref())?;
-        let ws = ThreadWorkspace { kind: WorkspaceKind::InPlace, branch: axel_config::git::current_branch(&path), worktree_path: None };
-        ctx.store.attach_project(&owner, &t.id, key.as_deref(), &path, &ws)?;
-    }
+    launch::attach_projects(ctx, &owner, &env.id, &t, projects, kind, branch)?;
     Ok(t)
 }
 

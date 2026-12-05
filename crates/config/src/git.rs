@@ -5,7 +5,8 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
 };
 
 use crate::{Error, config::AXEL_MD};
@@ -92,21 +93,37 @@ pub fn branch_exists(repo: &Path, branch: &str) -> bool {
     .is_ok()
 }
 
-/// `remote/branch` for the first remote that has `branch`. A failed lookup reads as
-/// "no remote has it": the worktree then gets a new branch, and git itself refuses
-/// later if that clashes.
-fn remote_branch(repo: &Path, branch: &str) -> Option<String> {
-    run_git(
-        repo,
-        [
-            "for-each-ref",
-            "--format=%(refname:short)",
-            &format!("refs/remotes/*/{branch}"),
-        ],
-    )
-    .ok()
-    .and_then(|out| out.lines().next().map(str::trim).map(str::to_string))
-    .filter(|r| !r.is_empty())
+/// Find the configured upstream first, then origin, then the remaining remotes.
+fn remote_branch(repo: &Path, branch: &str, fetch: bool) -> Option<String> {
+    let remotes = run_git(repo, ["remote"]).ok()?;
+    let upstream = run_git(repo, ["config", "--get", &format!("branch.{branch}.remote")])
+        .ok()
+        .filter(|remote| remotes.lines().any(|name| name == remote))
+        .zip(run_git(repo, ["config", "--get", &format!("branch.{branch}.merge")]).ok());
+    let mut candidates = Vec::new();
+    if let Some((remote, merge)) = &upstream
+        && let Some(upstream_branch) = merge.strip_prefix("refs/heads/")
+    {
+        candidates.push((remote.as_str(), upstream_branch));
+    }
+    if remotes.lines().any(|remote| remote == "origin") && !candidates.contains(&("origin", branch)) {
+        candidates.push(("origin", branch));
+    }
+    for remote in remotes.lines() {
+        if !candidates.contains(&(remote, branch)) {
+            candidates.push((remote, branch));
+        }
+    }
+
+    for (remote, branch) in candidates {
+        let tracking = format!("refs/remotes/{remote}/{branch}");
+        if run_git(repo, ["show-ref", "--verify", "--quiet", &tracking]).is_ok()
+            || (fetch && fetch_branch(repo, remote, branch, &tracking))
+        {
+            return Some(tracking);
+        }
+    }
+    None
 }
 
 /// All worktrees of the repository as `(path, branch)`. A detached worktree reports
@@ -201,10 +218,20 @@ fn same_path(a: &Path, b: &Path) -> bool {
 ///
 /// A relative `dest` is resolved against the current directory.
 pub fn ensure_worktree(repo: &Path, branch: &str, dest: &Path) -> Result<PathBuf, Error> {
+    ensure_worktree_inner(repo, branch, dest, true)
+}
+
+/// Restore a worktree from an existing branch, fetching it if needed.
+pub fn restore_worktree(repo: &Path, branch: &str, dest: &Path) -> Result<PathBuf, Error> {
+    ensure_worktree_inner(repo, branch, dest, false)
+}
+
+fn ensure_worktree_inner(repo: &Path, branch: &str, dest: &Path, create_branch: bool) -> Result<PathBuf, Error> {
     let branch = branch.trim();
     if branch.is_empty() {
         return Err(Error::Invalid("branch name is empty".into()));
     }
+    run_git(repo, ["check-ref-format", &format!("refs/heads/{branch}")])?;
     let root = repo_root(repo)
         .ok_or_else(|| Error::Git(format!("{} is not inside a git repository", repo.display())))?;
     let dest = if dest.is_absolute() {
@@ -228,7 +255,7 @@ pub fn ensure_worktree(repo: &Path, branch: &str, dest: &Path) -> Result<PathBuf
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
     }
-    add_worktree(&root, branch, &dest)?;
+    add_worktree(&root, branch, &dest, create_branch)?;
     link_manifest(&root, &dest);
     Ok(dest)
 }
@@ -259,7 +286,7 @@ fn check_dest_is_free(worktrees: &[(PathBuf, String)], dest: &Path) -> Result<()
 
 /// `git worktree add` at `dest`: on the local `branch` when it exists, else tracking
 /// a remote branch of that name, else on a new branch forked from `HEAD`.
-fn add_worktree(root: &Path, branch: &str, dest: &Path) -> Result<(), Error> {
+fn add_worktree(root: &Path, branch: &str, dest: &Path, create_branch: bool) -> Result<(), Error> {
     let dest_arg = dest.as_os_str();
     if branch_exists(root, branch) {
         run_git(
@@ -271,7 +298,7 @@ fn add_worktree(root: &Path, branch: &str, dest: &Path) -> Result<(), Error> {
                 OsStr::new(branch),
             ],
         )?;
-    } else if let Some(remote) = remote_branch(root, branch) {
+    } else if let Some(remote) = remote_branch(root, branch, !create_branch) {
         run_git(
             root,
             [
@@ -284,7 +311,7 @@ fn add_worktree(root: &Path, branch: &str, dest: &Path) -> Result<(), Error> {
                 OsStr::new(&remote),
             ],
         )?;
-    } else {
+    } else if create_branch {
         run_git(
             root,
             [
@@ -296,8 +323,76 @@ fn add_worktree(root: &Path, branch: &str, dest: &Path) -> Result<(), Error> {
                 OsStr::new("HEAD"),
             ],
         )?;
+    } else {
+        return Err(Error::Git(format!("branch `{branch}` is unavailable locally or from configured remotes")));
     }
     Ok(())
+}
+
+const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+const FETCH_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Fetch only the requested branch without changing the configured refspec.
+fn fetch_branch(root: &Path, remote: &str, branch: &str, tracking: &str) -> bool {
+    eprintln!("fetching {branch} from {remote}");
+    let refspec = format!("refs/heads/{branch}:{tracking}");
+    let mut command = Command::new("git");
+    command
+        .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "false")
+        .args([
+            "-c", "credential.interactive=false",
+            "-c", "http.lowSpeedLimit=1",
+            "-c", "http.lowSpeedTime=10",
+            "fetch", "--no-tags", "--", remote, &refspec,
+        ]);
+    if std::env::var_os("GIT_SSH_COMMAND").is_none()
+        && std::env::var_os("GIT_SSH").is_none()
+        && run_git(root, ["config", "--get", "core.sshCommand"]).is_err()
+    {
+        command.env(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2",
+        );
+    }
+
+    run_fetch(&mut command, FETCH_TIMEOUT)
+}
+
+fn run_fetch(command: &mut Command, timeout: Duration) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let Ok(mut child) = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(FETCH_POLL_INTERVAL),
+            _ => {
+                stop_fetch(&mut child);
+                return false;
+            }
+        }
+    }
+}
+
+fn stop_fetch(child: &mut Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = i32::try_from(child.id()) {
+        // SAFETY: this live, unreaped child leads the group created by run_fetch.
+        if unsafe { libc::killpg(pid, libc::SIGKILL) } == 0 {
+            let _ = child.wait();
+            return;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Symlink the repo's `AXEL.md` into the worktree at `dest` when it has none (the
@@ -388,6 +483,41 @@ mod tests {
         // assert on a path that does not exist.
         assert!(repo_root(&dir.path().join("missing")).is_none());
         assert!(current_branch(&dir.path().join("missing")).is_none());
+    }
+
+    #[test]
+    fn restoration_prefers_upstream_then_origin_over_a_cached_fork() {
+        let Some((_dir, repo)) = temp_repo() else { return };
+        for remote in ["fork", "origin"] {
+            run_git(&repo, ["remote", "add", remote, "."]).unwrap();
+            run_git(&repo, ["update-ref", &format!("refs/remotes/{remote}/feat"), "HEAD"]).unwrap();
+        }
+        assert_eq!(remote_branch(&repo, "feat", true).as_deref(), Some("refs/remotes/origin/feat"));
+
+        run_git(&repo, ["config", "branch.feat.remote", "fork"]).unwrap();
+        run_git(&repo, ["config", "branch.feat.merge", "refs/heads/review"]).unwrap();
+        run_git(&repo, ["update-ref", "refs/remotes/fork/review", "HEAD"]).unwrap();
+        assert_eq!(remote_branch(&repo, "feat", true).as_deref(), Some("refs/remotes/fork/review"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_fetch_stops_at_its_deadline() {
+        let start = Instant::now();
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30 & wait"]);
+        assert!(!run_fetch(&mut command, Duration::from_millis(100)));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn restoration_does_not_create_a_branch_after_fetch_failure() {
+        let Some((dir, repo)) = temp_repo() else { return };
+        run_git(&repo, ["remote", "add", "origin", "./missing-repo"]).unwrap();
+        let dest = dir.path().join("worktree");
+        assert!(restore_worktree(&repo, "missing", &dest).is_err());
+        assert!(!branch_exists(&repo, "missing"));
+        assert!(!dest.exists());
     }
 
     #[test]

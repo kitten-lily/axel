@@ -82,8 +82,13 @@ impl Home {
     /// Run `axel args`, check it returned in time and succeeded, then kill
     /// its process group.
     fn ok(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        self.ok_command(self.command(args, env))
+    }
+
+    fn ok_command(&self, mut command: Command) -> Output {
+        let args: Vec<_> = command.get_args().map(|arg| arg.to_os_string()).collect();
         let started = Instant::now();
-        let mut child = self.command(args, env).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let pid = i32::try_from(child.id()).unwrap();
         while child.try_wait().unwrap().is_none() {
             if started.elapsed() > Duration::from_secs(RETURN_SECS_MAX) {
@@ -231,6 +236,160 @@ fn a_session_whose_host_died_is_ended_when_sessions_are_listed() {
     let ended = home.session(&s.id);
     assert_eq!(ended.state, SessionState::Ended);
     assert_eq!(ended.ended_reason.as_deref(), Some("its host exited"));
+}
+
+#[test]
+fn an_agent_can_start_itself_on_another_thread() {
+    let home = Home::new();
+    home.ok(&["thread", "new", "parent", "--agent", "gus", "--scratch"], &[]);
+    let parent = home.sessions().pop().unwrap();
+    let caller = [("AXEL_SESSION", parent.id.as_str()), ("AXEL_AGENT", parent.agent_pubkey.as_str())];
+
+    home.ok(&["thread", "new", "child", "--agent", "gus", "--scratch"], &caller);
+    let child = home.sessions().into_iter().find(|s| s.thread_id != parent.thread_id).unwrap();
+    assert_eq!(home.store().session_depth(&child.id).unwrap(), 1);
+    assert_eq!(child.runtime_mode, parent.runtime_mode);
+
+    let out = home.command(&["thread", "spawn", &parent.thread_id, "--agent", "gus"], &caller).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("refusing a loop"));
+    home.ok(&["thread", "spawn", &child.thread_id, "--agent", "gus"], &caller);
+    let sessions = home.store().list_sessions(SessionFilter { thread_id: Some(child.thread_id), ..Default::default() }).unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().all(|s| home.store().session_depth(&s.id).unwrap() == 1));
+}
+
+fn git(home: &Home, repo: &Path, args: &[&str]) {
+    let out = Command::new("git").env("HOME", home.path()).current_dir(repo).args(args).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+fn init_repo(home: &Home, repo: &Path) {
+    std::fs::create_dir(repo).unwrap();
+    git(home, repo, &["init", "--quiet"]);
+    git(home, repo, &[
+        "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+        "commit", "--quiet", "--allow-empty", "-m", "initial",
+    ]);
+}
+
+#[test]
+fn a_deferred_worktree_is_used_when_spawning_from_elsewhere() {
+    let home = Home::new();
+    let repo = home.path().join("repo");
+    init_repo(&home, &repo);
+    let out = home.ok(&["thread", "new", "deferred", "--project", repo.to_str().unwrap(), "--no-launch", "--worktree", "feat/x"], &[]);
+    let id = String::from_utf8(out.stdout).unwrap();
+    let id = id.trim();
+    assert!(home.sessions().is_empty());
+    let projects = home.store().thread_projects(id).unwrap();
+    let workspace = &projects[0].workspace;
+    assert_eq!(workspace.kind, axel_store::WorkspaceKind::Worktree);
+    assert_eq!(workspace.branch.as_deref(), Some("feat/x"));
+    let worktree = workspace.worktree_path.as_ref().unwrap();
+    assert!(worktree.join(".git").is_file());
+
+    git(&home, &repo, &["worktree", "remove", worktree.to_str().unwrap()]);
+    git(&home, &repo, &["branch", "-d", "feat/x"]);
+    let out = home.command(&["thread", "spawn", id, "--agent", "gus"], &[]).output().unwrap();
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("recorded worktree") && error.contains(worktree.to_str().unwrap()), "{error}");
+    assert!(home.sessions().is_empty());
+    git(&home, &repo, &["branch", "feat/x"]);
+
+    let elsewhere = home.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let mut spawn = home.command(&["thread", "spawn", id, "--agent", "gus"], &[]);
+    spawn.current_dir(elsewhere);
+    home.ok_command(spawn);
+    let session_cwd = || {
+        home.received().lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|message| message["method"] == "session/new")
+            .and_then(|message| message["params"]["cwd"].as_str().map(PathBuf::from))
+    };
+    wait_until("the worktree session to start", || session_cwd().is_some());
+    assert_eq!(session_cwd().as_deref(), Some(worktree.as_path()));
+    let session = home.sessions().pop().unwrap();
+    wait_until("the worktree session to settle", || home.session(&session.id).state == SessionState::Idle);
+    home.ok(&["session", "stop", &session.id], &[]);
+    wait_until("the worktree session to stop", || !answers(&home.socket(&session.id)));
+    git(&home, &repo, &["worktree", "remove", worktree.to_str().unwrap()]);
+    git(&home, &repo, &["branch", "-d", "feat/x"]);
+
+    let out = home.command(&["thread", "resume", id], &[]).output().unwrap();
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("recorded worktree") && error.contains(worktree.to_str().unwrap()), "{error}");
+    assert_eq!(home.sessions().len(), 1);
+}
+
+#[test]
+fn a_synced_thread_skips_a_foreign_worktree_for_a_local_project() {
+    let source = Store::open_memory().unwrap();
+    let home = Home::new();
+    let owner = axel_identity::Keystore::open_at(home.path().join(".axel").join("secrets.json"), false).unwrap().owner().unwrap();
+    let thread = source.create_thread(&owner, "synced", "synced", None).unwrap();
+    let foreign = home.path().join("other-machine");
+    let local = home.path().join("local-project");
+    std::fs::create_dir(&local).unwrap();
+    source.attach_project(&owner, &thread.id, Some("a/foreign"), &foreign,
+        &axel_store::ThreadWorkspace {
+            kind: axel_store::WorkspaceKind::Worktree,
+            branch: Some("feat/foreign".into()),
+            worktree_path: Some(foreign.join("worktree")),
+        }).unwrap();
+    source.attach_project(&owner, &thread.id, Some("b/local"), &local,
+        &axel_store::ThreadWorkspace { kind: axel_store::WorkspaceKind::InPlace, branch: None, worktree_path: None },
+    ).unwrap();
+    let replica = home.store();
+    for event in source.thread_events(&thread.id).unwrap() {
+        replica.append(&event).unwrap();
+    }
+    let projects = replica.thread_projects(&thread.id).unwrap();
+    assert_eq!(projects[0].workspace.kind, axel_store::WorkspaceKind::Worktree);
+    assert!(projects[0].local_project_id.is_none());
+    home.ok(&["thread", "spawn", &thread.id, "--agent", "gus"], &[]);
+    wait_until("the local project session to start", || home.received().lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .any(|message| message["method"] == "session/new" && message["params"]["cwd"] == local.to_str().unwrap()));
+}
+
+#[test]
+fn a_synced_thread_restores_its_worktree_from_the_matching_repos_remote() {
+    let source = Store::open_memory().unwrap();
+    let home = Home::new();
+    let owner = axel_identity::Keystore::open_at(home.path().join(".axel").join("secrets.json"), false).unwrap().owner().unwrap();
+    let thread = source.create_thread(&owner, "synced", "synced", None).unwrap();
+    let foreign = home.path().join("other-machine");
+    let remote = home.path().join("remote");
+    init_repo(&home, &remote);
+    git(&home, &remote, &["branch", "feat/synced"]);
+    let local = home.path().join("local-project");
+    init_repo(&home, &local);
+    git(&home, &local, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    let repo_key = "example.test/shared";
+    source.attach_project(&owner, &thread.id, Some(repo_key), &foreign, &axel_store::ThreadWorkspace {
+        kind: axel_store::WorkspaceKind::Worktree,
+        branch: Some("feat/synced".into()),
+        worktree_path: Some(foreign.join("worktree")),
+    }).unwrap();
+
+    let replica = home.store();
+    let environment = replica.local_environment().unwrap();
+    let project = replica.upsert_project(&environment.id, &local, Some(repo_key)).unwrap();
+    for event in source.thread_events(&thread.id).unwrap() {
+        replica.append(&event).unwrap();
+    }
+    assert_eq!(replica.thread_projects(&thread.id).unwrap()[0].local_project_id.as_deref(), Some(project.id.as_str()));
+
+    home.ok(&["thread", "spawn", &thread.id, "--agent", "gus"], &[]);
+    let restored = home.path().join(".axel/worktrees/local-project/feat-synced");
+    assert_eq!(axel_config::git::current_branch(&restored).as_deref(), Some("feat/synced"));
+    assert_eq!(axel_config::git::head(&restored), axel_config::git::head(&remote));
+    wait_until("the restored worktree session to start", || home.received().lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .any(|message| message["method"] == "session/new" && message["params"]["cwd"] == restored.to_str().unwrap()));
 }
 
 #[test]
