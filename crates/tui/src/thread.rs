@@ -2633,7 +2633,7 @@ mod tests {
     fn a_skill_survives_queue_edit_and_a_failed_send() {
         let mut v = ThreadView::new("T1", busy_data());
         let skill = SkillRef { name: "notes".into(), path: "/project/notes/SKILL.md".into() };
-        v.composer.set_text_with_skills("Use /notes", vec![skill.clone()]);
+        v.composer.set_text_with_skills("Use $notes", vec![skill.clone()]);
         assert!(matches!(v.handle_key(key(KeyCode::Enter)),
             ThreadAction::Send { cmd: SendCommand::Prompt { skills, .. }, .. } if skills == [skill.clone()]));
         v.on_reply(Ok(SendReply::Error { message: "offline".into() }));
@@ -2646,7 +2646,7 @@ mod tests {
         v.handle_paste(" on this draft");
         assert!(matches!(v.handle_key(key(KeyCode::Enter)),
             ThreadAction::Send { cmd: SendCommand::Edit { text, skills, .. }, .. }
-            if text == "Use /notes on this draft" && skills == [skill]));
+            if text == "Use $notes on this draft" && skills == [skill]));
     }
 
     #[test]

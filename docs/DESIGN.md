@@ -850,9 +850,10 @@ turn. No Node or npm is needed; `AXEL_ACP_CLAUDE=claude-code-acp` goes back to Z
 **Composer completion.** Tab opens the destination session's slash menu. Codex lists enabled skills
 for that session's cwd through app-server and refreshes the catalog on `skills/changed`, even while
 idle. The menu shows skill names and descriptions and distinguishes duplicate names by path. Codex
-skills can be completed at later word starts with `/` or `$`. Built-in command names are reserved. Each selected path stays with its name through edits, queuing, retries, and steering.
-An unambiguous hand-typed skill works too. Axel resolves only the owner's text and sends that
-selection as typed skill input. If the selected path is disabled or removed, the reference goes
+skills can be completed at later word starts with `/` or `$`. The menu inserts `$name` and keeps the
+selected path with its name through edits, queuing, retries, and steering. Owners can also type an
+unambiguous `$name` or use `/name` in command position. Built-in command names are reserved.
+Axel resolves only the owner's invocations and sends typed skill input. If the selected path is disabled or removed, the reference goes
 through as ordinary text.
 
 **So is Codex's** (`axel codex-acp`, `axel-acp/src/codex/`). Zed's `codex-acp` compiles

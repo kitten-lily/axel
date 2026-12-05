@@ -333,7 +333,12 @@ fn the_catalog_refreshes_at_idle_and_typed_skill_input_keeps_the_selected_path()
     assert!(initial.iter().any(|c| c["description"] == "Format workshop notes" && c["_meta"]["axel"]["kind"] == "skill"));
 
     let (_, reply) = agent.call("session/prompt", json!({
-        "sessionId": sid, "prompt": [{ "type": "text", "text": "Use /check-notes, /disabled and /unknown." }],
+        "sessionId": sid, "prompt": [{ "type": "text", "text": "Use $check-notes, put it under /check-notes, then /disabled and /unknown." }],
+    }), allow("approved"));
+    assert_eq!(reply["result"]["stopReason"], "end_turn");
+
+    let (_, reply) = agent.call("session/prompt", json!({
+        "sessionId": sid, "prompt": [{ "type": "text", "text": "/check-notes in /check-notes" }],
     }), allow("approved"));
     assert_eq!(reply["result"]["stopReason"], "end_turn");
 
@@ -348,7 +353,7 @@ fn the_catalog_refreshes_at_idle_and_typed_skill_input_keeps_the_selected_path()
     assert!(!updated.iter().any(|c| c["_meta"]["axel"]["path"] == "/project/format-notes/SKILL.md"));
     let owner = "Use $format-notes.";
     let (_, reply) = agent.call("session/prompt", json!({
-        "sessionId": sid, "prompt": [{ "type": "text", "text": format!("Earlier: /check-notes and $check-notes.\n{owner}") }],
+        "sessionId": sid, "prompt": [{ "type": "text", "text": format!("Earlier: /check-notes and ($check-notes). echo $HOME; $(git rev-parse HEAD); $5.\n{owner}") }],
         "_meta": { "axel": { "ownerTextBytes": owner.len(), "skills": [
             { "name": "format-notes", "path": "/project/format-notes/SKILL.md" }
         ] } }
@@ -363,8 +368,8 @@ fn the_catalog_refreshes_at_idle_and_typed_skill_input_keeps_the_selected_path()
     loop {
         let (_, reply) = agent.call("_axel/steer", json!({
             "sessionId": sid, "messageId": "steer-test",
-            "prompt": [{ "type": "text", "text": "Try /format-notes." }],
-            "_meta": { "axel": { "ownerTextBytes": "Try /format-notes.".len(), "skills": [
+            "prompt": [{ "type": "text", "text": "Try $format-notes." }],
+            "_meta": { "axel": { "ownerTextBytes": "Try $format-notes.".len(), "skills": [
                 { "name": "format-notes", "path": "/personal/format-notes/SKILL.md" }
             ] } },
         }), |_| json!({}));
@@ -380,11 +385,15 @@ fn the_catalog_refreshes_at_idle_and_typed_skill_input_keeps_the_selected_path()
     assert_eq!(lists[1], &json!({ "cwds": [dir.path()], "forceReload": true }));
     let starts = logged(&log, "turn/start");
     assert_eq!(starts[0]["input"], json!([
-        { "type": "text", "text": "Use $check-notes, /disabled and /unknown.", "text_elements": [] },
+        { "type": "text", "text": "Use $check-notes, put it under /check-notes, then /disabled and /unknown.", "text_elements": [] },
         { "type": "skill", "name": "check-notes", "path": "/project/check-notes/SKILL.md" }
     ]));
     assert_eq!(starts[1]["input"], json!([
-        { "type": "text", "text": "Earlier: /check-notes and &#36;check-notes.\nUse /format-notes.", "text_elements": [] }
+        { "type": "text", "text": "$check-notes in /check-notes", "text_elements": [] },
+        { "type": "skill", "name": "check-notes", "path": "/project/check-notes/SKILL.md" }
+    ]));
+    assert_eq!(starts[2]["input"], json!([
+        { "type": "text", "text": "Earlier: /check-notes and (&#36;check-notes). echo $HOME; $(git rev-parse HEAD); $5.\nUse /format-notes.", "text_elements": [] }
     ]));
     assert_eq!(logged(&log, "turn/steer")[0]["input"], json!([
         { "type": "text", "text": "Try $format-notes.", "text_elements": [] },

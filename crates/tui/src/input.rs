@@ -109,7 +109,7 @@ impl TextInput {
     }
 
     pub(crate) fn complete_skill(&mut self, at: usize, end: usize, skill: SkillRef) {
-        self.complete_token(at, end, self.chars[at], &skill.name);
+        self.complete_token(at, end, '$', &skill.name);
         self.skills.retain(|other| other.name != skill.name);
         self.skills.push(skill);
     }

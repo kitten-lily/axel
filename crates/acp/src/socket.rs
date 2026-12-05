@@ -122,14 +122,18 @@ pub struct SkillRef {
 impl SkillRef {
     /// Whether this skill still appears as a token in the edited text.
     pub fn is_named_in(&self, text: &str) -> bool {
-        skill_words(text).any(|(_, name)| name == self.name)
+        skill_invocations(text).any(|(_, name)| name == self.name)
     }
 }
 
-/// Byte starts and names of word-initial /skill or $skill references.
-pub(crate) fn skill_words(text: &str) -> impl Iterator<Item = (usize, &str)> {
+/// Byte starts and names of $skill references, or /skill in command position.
+pub(crate) fn skill_invocations(text: &str) -> impl Iterator<Item = (usize, &str)> {
     text.char_indices().filter_map(move |(at, sigil)| {
         if !matches!(sigil, '/' | '$') || (at != 0 && !text[..at].ends_with(char::is_whitespace)) {
+            return None;
+        }
+        let head = text[..at].trim();
+        if sigil == '/' && !head.is_empty() && !(head.starts_with('@') && !head.contains(char::is_whitespace)) {
             return None;
         }
         let rest = &text[at + 1..];

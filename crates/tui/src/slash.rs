@@ -97,10 +97,7 @@ impl SlashMenu {
     }
 
     fn matches(&self, query: &str, commands: bool) -> Vec<&SlashCommand> {
-        let eligible = self.commands.iter().filter(|c| match &c.skill_path {
-            None => commands,
-            Some(_) => !commands || c.name != "swarm",
-        });
+        let eligible = self.commands.iter().filter(|c| commands || c.skill_path.is_some());
         let mut names = Vec::new();
         for c in eligible.clone() {
             if !names.iter().any(|(name, _)| name == &c.name) {
@@ -235,7 +232,7 @@ mod tests {
             commands: vec![skill("/project/SKILL.md"), skill("/personal/SKILL.md")],
             ..SlashMenu::default()
         };
-        let mut input = TextInput::with_text("Format with $no");
+        let mut input = TextInput::with_text("Format with /no");
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         assert!(menu.handle_key(key(KeyCode::Tab), &mut input));
         assert_eq!(menu.row_count(&input), 2);

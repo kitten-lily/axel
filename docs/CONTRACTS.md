@@ -604,11 +604,12 @@ pub mod socket {  // JSON lines over a unix socket
     // Codex session responses carry the initial catalog in _meta.axel.availableCommands.
     // ACP commands mark a skill with _meta.axel { kind: "skill", path }; socket entries carry skill_path.
     // Prompt/Edit selections are name/path pairs and UserMessage content persists them under skills.
-    // The host resolves owner tokens before catch-up. An explicit selection keeps its path on edits
+    // The host resolves owner $name tokens and leading /name before catch-up. An explicit selection keeps its path on edits
     // and retries while the token remains. A disabled or missing selection goes through as text.
     // The host sends _meta.axel { ownerTextBytes, skills } to session/prompt and _axel/steer.
     // The composer and queued item model carry SkillRefs; managed relaunch passes them as initial_skills.
-    // Codex checks the exact pair, rewrites only the owner text, and appends typed skill input. Built-in slash commands take priority.
+    // Codex checks the exact pair, normalizes owner invocations to $name, and appends typed skill input.
+    // Codex can resolve raw $mentions, so the adapter quotes only skill mentions in catch-up and relays. Built-in slash commands take priority.
     // Owner slash commands wait for their own turn.
     // Prompt mid-turn: the owner's goes into the turn (`Steering`, pending until read; see
     // DESIGN "A message sent while the agent works"), another agent's waits (`Queued`).

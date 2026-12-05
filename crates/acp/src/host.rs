@@ -30,7 +30,7 @@ use crate::usage::{AgyWindow, TurnUsage, agy_limits};
 use crate::attach::{self, PromptCaps};
 use crate::log::FrameLog;
 use crate::policy::{self, Decision, ToolKind};
-use crate::socket::{self, Command, Reply, Sender, SkillRef, skill_words};
+use crate::socket::{self, Command, Reply, Sender, SkillRef, skill_invocations};
 use crate::transport;
 
 /// Everything `run_host` needs to know about the session it hosts.
@@ -1593,7 +1593,7 @@ impl<W: Write> Host<W> {
             return Vec::new();
         }
         let mut seen = std::collections::HashSet::new();
-        skill_words(text).filter_map(|(_, name)| {
+        skill_invocations(text).filter_map(|(_, name)| {
             if crate::codex::is_builtin(name) || !seen.insert(name) {
                 return None;
             }

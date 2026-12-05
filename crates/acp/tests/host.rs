@@ -1128,7 +1128,9 @@ fn a_message_sent_mid_turn_goes_into_it_and_can_be_edited_until_read() {
     // Not read yet: it can be edited, in place.
     send_ok(&sock, Command::Edit { item_id: first.clone(), text: "also this, edited".into(), skills: vec![] });
     assert_eq!(item_of(&f, &first).unwrap().content["text"], "also this, edited");
-    assert!(std::fs::read_to_string(&claude_log).unwrap().contains("cancel_async_message"), "withdrawn from Claude's queue, then sent again");
+    wait_until("withdrawn from Claude's queue", Duration::from_secs(5), || {
+        std::fs::read_to_string(&claude_log).unwrap().contains("cancel_async_message")
+    });
 
     // The agent reads both at its next step; one turn for all of it.
     let Reply::Steering { item_id: second } = prompt("fold") else { panic!("expected steering") };
@@ -1544,13 +1546,15 @@ fn antigravitys_buckets_are_read_when_its_session_starts_and_kept_beside_claudes
     f.store.set_plan_limit(&gemini, "", FiveHour, 40.0, Some(1_500)).unwrap();
     f.store.set_plan_limit(&Harness::Claude, "", FiveHour, 13.0, Some(1_000)).unwrap();
     let host = spawn_host(&f);
-    wait_until("Antigravity's limits", Duration::from_secs(20), || plan_rows(&f).iter().any(|r| r.0 == "agy gemini" && r.1 == Week));
-    assert_eq!(plan_rows(&f), vec![
+    let expected = vec![
         ("agy claude/gpt".into(), FiveHour, 1.0, Some(1794557401)),
         ("agy claude/gpt".into(), Week, 1.0, Some(1795144201)),
         ("agy gemini".into(), Week, 100.0, Some(1794618628)),
         ("claude".into(), FiveHour, 13.0, Some(1_000)),
-    ], "percent used per bucket and window; the disabled window cleared; Claude's untouched");
+    ];
+    wait_until("the limits for all buckets, with the disabled window removed", Duration::from_secs(20), || {
+        plan_rows(&f) == expected
+    });
 
     // A turn ending within five minutes of the last read does not read again.
     wait_until("turn 1", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 1);
@@ -1657,7 +1661,7 @@ fn slash_commands_wait_and_keep_unseen_context_for_the_next_prompt() {
         };
         assert!(matches!(socket::send(sock, &Command::Steer { item_id }), Ok(Reply::Error { .. })));
         send_ok(sock, Command::Note {
-            text: "Unseen context for the next ordinary prompt. /check-notes $check-notes".into(),
+            text: "Unseen context for the next ordinary prompt. /check-notes $check-notes. echo $HOME; $(pwd); $5".into(),
             from: socket::Sender::new("PKnova", "nova"),
         });
         if is_codex {
@@ -1689,7 +1693,7 @@ fn slash_commands_wait_and_keep_unseen_context_for_the_next_prompt() {
             let log = std::fs::read_to_string(&adapter_log).unwrap();
             let turn = log.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
                 .rfind(|request| request["method"] == "turn/start").unwrap();
-            assert!(turn["params"]["input"][0]["text"].as_str().unwrap().contains("/check-notes &#36;check-notes"));
+            assert!(turn["params"]["input"][0]["text"].as_str().unwrap().contains("/check-notes &#36;check-notes. echo $HOME; $(pwd); $5"));
             assert_eq!(turn["params"]["input"].as_array().unwrap().len(), 1);
         }
         send_ok(sock, Command::Stop);
@@ -1723,7 +1727,7 @@ fn codex_queue_edits_and_steering_keep_the_selected_skill_path() {
         path: "/project/format-notes/SKILL.md".into(),
     };
     let Reply::Steering { item_id } = socket::send(sock, &Command::Prompt {
-        text: "queue /format-notes".into(), attachments: vec![], steer: false, from: None,
+        text: "queue $format-notes".into(), attachments: vec![], steer: false, from: None,
         skills: vec![project_skill.clone()],
     }).unwrap() else { panic!("expected steering") };
     wait_until("prompt falls back to queue", Duration::from_secs(5), || {
@@ -1743,7 +1747,7 @@ fn codex_queue_edits_and_steering_keep_the_selected_skill_path() {
         matches!(socket::send(sock, &Command::Commands), Ok(Reply::Commands { commands })
             if commands.iter().filter(|c| c.name == "format-notes").count() == 1)
     });
-    send_ok(sock, Command::Edit { item_id: item_id.clone(), text: "Use /format-notes here.".into(), skills: vec![] });
+    send_ok(sock, Command::Edit { item_id: item_id.clone(), text: "Use $format-notes here.".into(), skills: vec![] });
     assert_eq!(item_of(&f, &item_id).unwrap().content["skills"], serde_json::json!([project_skill]));
     assert!(matches!(socket::send(sock, &Command::Steer { item_id: item_id.clone() }), Ok(Reply::Steering { .. })));
     wait_until("steered edit is read", Duration::from_secs(5), || {

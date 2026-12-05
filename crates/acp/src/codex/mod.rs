@@ -42,7 +42,7 @@ use axel_i18n::t;
 use serde_json::{Value, json};
 
 use crate::agent_rpc::{Client, Lines, RpcError, RpcResult, bounded_lines};
-use crate::socket::{SkillRef, skill_words};
+use crate::socket::{SkillRef, skill_invocations};
 use crate::usage::{CodexMeter, codex_limits, limits_params};
 
 /// codex-acp's `/init` prompt.
@@ -216,14 +216,14 @@ fn add_skill_input(params: &Value, input: &mut Vec<Value>, skills: &[ListedSkill
             .unwrap_or_default(),
         None => text, // Direct ACP clients supply only their own prompt.
     };
-    let prefix = &text[..text.len() - owner.len()];
+    let context = &text[..text.len() - owner.len()];
     let selected: Option<Vec<SkillRef>> = meta.and_then(|m| m.get("skills")).map(|v| {
         serde_json::from_value(v.clone()).unwrap_or_default()
     });
     let mut rewritten = owner.to_owned();
     let mut typed = Vec::new();
     let mut given = HashSet::new();
-    for (at, name) in skill_words(owner) {
+    for (at, name) in skill_invocations(owner) {
         if is_builtin(name) {
             continue;
         }
@@ -244,10 +244,31 @@ fn add_skill_input(params: &Value, input: &mut Vec<Value>, skills: &[ListedSkill
             rewritten.replace_range(at..at + 1, "/");
         }
     }
-    // Codex scans raw $mentions on its own. Quote dollar signs from catch-up
-    // and relays so a reference in that context cannot invoke a skill.
-    first["text"] = json!(format!("{}{rewritten}", prefix.replace('$', "&#36;")));
+    let context = quote_context_skill_mentions(context, skills);
+    first["text"] = json!(format!("{context}{rewritten}"));
     input.extend(typed);
+}
+
+/// Codex scans dollar mentions even within quotes, backticks and parentheses.
+/// Quote catalog names and explicit skill links in prepended context while
+/// preserving shell variables, substitutions and other dollar signs.
+fn quote_context_skill_mentions(context: &str, skills: &[ListedSkill]) -> String {
+    let mut quoted = context.to_owned();
+    for (at, _) in context.rmatch_indices('$') {
+        let rest = &context[at + 1..];
+        let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | ':')).unwrap_or(rest.len());
+        let name = &rest[..end];
+        let path = context[..at].ends_with('[').then(|| {
+            let path = rest[end..].strip_prefix(']')?.trim_start().strip_prefix('(')?.split_once(')')?.0.trim();
+            Some(path.strip_prefix("skill://").unwrap_or(path))
+        }).flatten();
+        if skills.iter().any(|skill| skill.reference.name == name
+            || path.is_some_and(|path| skill.reference.path == Path::new(path)))
+        {
+            quoted.replace_range(at..at + 1, "&#36;");
+        }
+    }
+    quoted
 }
 
 struct Agent {
