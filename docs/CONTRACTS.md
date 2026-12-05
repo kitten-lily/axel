@@ -745,6 +745,17 @@ pub fn dispatch_pinned(text: &str, data: &ThreadData, pin: Option<&ComposerTarge
 // its descendant processes; Resume restores the previous state in place.
 // Store::thread_agents(thread_id: &str) -> Result<Vec<String>, Error> derives
 // the roster from session starts and applied participant add/remove events.
+// Composer file search (crate-private, no Deps change): `files::FileMenu` lists the
+// files of the composer recipient's launch directory (socket `Workspace`) on a worker
+// thread: `git ls-files -co --exclude-standard -z`, or a capped walk outside git;
+// deleted tracked paths and paths that resolve outside the root are dropped; at most
+// `files::CAP` paths are read. Off for remote recipients and when no live local
+// managed session receives the draft. A recipient change drops the menu and any
+// listing in flight. Ctrl+G searches file names; Tab on a path-shaped word (`./`,
+// `../`, `~/`, or a `/` after its first character) completes it. A pick removes the
+// word and adds the canonical absolute path to `ThreadView::attachments`.
+// `completion::{nav, Nav}` is the shared ↑↓/Tab/Enter/Esc handling of the slash,
+// mention and file menus.
 pub enum ItemBody { …, Changes { files: usize, authored: usize, added: i64, removed: i64, between_turns: bool } }   // a TurnEnd that changed files
 pub enum Row { …, Changes(usize) }   // the change line under a turn: "↗ 3 files  +42 −7"
 pub struct util::DiffLink { pub thread: String, pub session_id: String, pub turn: i64, pub rex_session: String, pub server: Option<String> }   // axel-links://diff?…

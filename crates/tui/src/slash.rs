@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 use axel_acp::socket::{self, Command, Reply, SkillRef, SlashCommand};
 use axel_store::{Harness, SessionRuntime, SessionState, Store};
 use crossterm::event::{KeyCode, KeyEvent};
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 
 use crate::input::TextInput;
 use crate::mention;
-use crate::{theme, util};
+use crate::completion::{self, Nav};
 
 const REFRESH: Duration = Duration::from_secs(1);
 
@@ -151,29 +151,28 @@ impl SlashMenu {
             self.opened = None;
             return false;
         }
-        if key.modifiers.is_empty() {
-            let selected = self.selected.min(count - 1);
-            match key.code {
-                KeyCode::Up => self.selected = selected.checked_sub(1).unwrap_or(count - 1),
-                KeyCode::Down => self.selected = (selected + 1) % count,
-                KeyCode::Esc => self.opened = None,
-                KeyCode::Tab | KeyCode::Enter => {
-                    let command = options[selected];
-                    if let Some(path) = &command.skill_path {
-                        input.complete_skill(at, end, SkillRef { name: command.name.clone(), path: path.clone() });
-                    } else {
-                        input.complete_token(at, end, '/', &command.name);
-                    }
-                    self.opened = None;
+        let mut selected = self.selected;
+        let nav = completion::nav(key, &mut selected, count);
+        let picked = match nav {
+            Nav::Accept(i) => Some(options[i].clone()),
+            _ => None,
+        };
+        self.selected = selected;
+        match (nav, picked) {
+            (Nav::Moved, _) => {}
+            (Nav::Dismiss, _) => self.opened = None,
+            (Nav::Accept(_), Some(command)) => {
+                if let Some(path) = &command.skill_path {
+                    input.complete_skill(at, end, SkillRef { name: command.name.clone(), path: path.clone() });
+                } else {
+                    input.complete_token(at, end, '/', &command.name);
                 }
-                _ => {
-                    self.selected = 0;
-                    return false;
-                }
+                self.opened = None;
             }
-            return true;
+            (Nav::Pass, _) => return false,
+            (Nav::Accept(_), None) => {}
         }
-        false
+        true
     }
 
     pub(crate) fn lines(
@@ -183,35 +182,18 @@ impl SlashMenu {
         width: usize,
         rows: usize,
     ) -> Vec<Line<'static>> {
-        let options = self.options(input);
-        let selected = self.selected.min(options.len().saturating_sub(1));
-        let first = selected.saturating_sub(rows.saturating_sub(1));
-        options
+        let labels = self
+            .options(input)
             .into_iter()
-            .enumerate()
-            .skip(first)
-            .take(rows)
-            .map(|(i, command)| {
-                let hint = command
-                    .hint
-                    .as_deref()
-                    .map_or(String::new(), |hint| format!(" {hint}"));
+            .map(|command| {
+                let hint = command.hint.as_deref().map_or(String::new(), |hint| format!(" {hint}"));
                 let path = command.skill_path.as_ref()
                     .filter(|_| self.commands.iter().filter(|c| c.name == command.name).count() > 1)
                     .map_or(String::new(), |path| format!("  [{}]", path.display()));
-                let label = format!("/{}{hint}{path}  {}", command.name, command.description)
-                    .replace(['\n', '\r', '\t'], " ");
-                let style = if i == selected {
-                    theme::pill()
-                } else {
-                    theme::dim()
-                };
-                Line::from(vec![
-                    Span::raw(" ".repeat(indent)),
-                    Span::styled(util::ellipsize(&label, width.saturating_sub(indent)), style),
-                ])
+                format!("/{}{hint}{path}  {}", command.name, command.description)
             })
-            .collect()
+            .collect();
+        completion::lines(labels, self.selected, indent, width, rows)
     }
 }
 

@@ -373,6 +373,8 @@ pub struct ThreadView {
     /// Agent suggestions for the `@name` being typed in the composer.
     pub mention: crate::mention::MentionMenu,
     pub(crate) slash: crate::slash::SlashMenu,
+    /// Workspace files for the word being typed (Ctrl+G, or Tab on a path).
+    pub(crate) files: crate::files::FileMenu,
 }
 
 impl ThreadView {
@@ -406,6 +408,7 @@ impl ThreadView {
             update_hint: None,
             mention: crate::mention::MentionMenu::default(),
             slash: crate::slash::SlashMenu::default(),
+            files: crate::files::FileMenu::default(),
         };
         v.cursor = v.rows().len().saturating_sub(1);
         v
@@ -916,6 +919,7 @@ impl ThreadView {
         let was_empty = self.draft_empty();
         let action = self.handle_key_inner(key);
         self.composer.prune_skills();
+        self.files.update(&self.composer);
         self.update_draft_pin(was_empty);
         action
     }
@@ -935,6 +939,27 @@ impl ThreadView {
         }
         if ctrl && key.code == KeyCode::Char('o') {
             return self.toggle_declutter();
+        }
+        // A workspace file being looked up or a path being completed.
+        if self.focus == Focus::Composer {
+            match self.files.handle_key(key, &mut self.composer) {
+                crate::files::FileKey::Pass => {}
+                crate::files::FileKey::Took => {
+                    self.hist_pos = None;
+                    return ThreadAction::None;
+                }
+                crate::files::FileKey::Unavailable => {
+                    self.set_error(t!("file search needs a live agent session on this machine"));
+                    return ThreadAction::None;
+                }
+                crate::files::FileKey::Picked(path) => {
+                    self.hist_pos = None;
+                    if !self.attachments.contains(&path) {
+                        self.attachments.push(path);
+                    }
+                    return ThreadAction::None;
+                }
+            }
         }
         if self.focus == Focus::Composer
             && self.slash.handle_key(key, &mut self.composer)
@@ -1092,7 +1117,10 @@ impl ThreadView {
         self.mention.options(&self.composer, &self.mention_names())
     }
 
-    pub(crate) fn refresh_slash(&mut self, store: &axel_store::Store) {
+    /// Keep the slash and file menus on the composer's recipient: its
+    /// command catalog, and the files of its launch directory when it runs
+    /// on this machine.
+    pub(crate) fn refresh_menus(&mut self, store: &axel_store::Store) {
         let text = self.composer.text();
         let target = || match self.composer_dispatch(&text) {
             Dispatch::Prompt { session_id, .. } => Some(session_id),
@@ -1107,7 +1135,9 @@ impl ThreadView {
         } else {
             target()
         };
+        let local = session.clone().filter(|id| self.data.live_sessions.iter().any(|s| &s.id == id && s.managed && s.host.is_none()));
         self.slash.refresh(store, session, self.composer.slash_at_cursor().is_some());
+        self.files.refresh(store, local, &self.composer);
     }
 
     /// Who the composer's text would reach (see [`target_label`]).
@@ -1629,6 +1659,7 @@ impl ThreadView {
 
     pub fn help(&self) -> Vec<(&'static str, &'static str)> {
         match self.focus {
+            Focus::Composer if self.files.row_count() > 0 => vec![("↑↓", t!("pick")), ("Tab", t!("attach")), ("Esc", t!("dismiss"))],
             Focus::Composer if self.slash.row_count(&self.composer) > 0 => vec![("↑↓", t!("pick")), ("Tab", t!("complete")), ("Esc", t!("dismiss"))],
             Focus::Composer if !self.mention_options().is_empty() => vec![("↑↓", t!("pick")), ("Tab", t!("mention")), ("Esc", t!("dismiss"))],
             Focus::Composer => {
@@ -1669,6 +1700,9 @@ impl ThreadView {
                 }
                 if self.compose_only && self.mode_session().is_some() {
                     v.push(("^L", t!("log")));
+                }
+                if self.files.available() {
+                    v.push(("^G", t!("files")));
                 }
                 v.push(("^O", if self.data.declutter { t!("show all") } else { t!("declutter") }));
                 if !self.compose_only {
@@ -2403,6 +2437,73 @@ mod tests {
         d.agents[0].2 = axel_store::StatusState::Working;
         d.items[7].status = Some(ItemStatus::Allowed);
         d
+    }
+
+    #[test]
+    fn a_picked_file_rides_through_queue_edit_steer_and_a_failed_send() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/design notes.md"), "notes").unwrap();
+        let file = root.join("docs/design notes.md");
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+
+        let mut v = ThreadView::new("T1", busy_data());
+        v.files = crate::files::FileMenu::loaded("S1", &root, &["docs/design notes.md"]);
+        type_str(&mut v, "review design");
+        assert!(v.help().iter().any(|(k, _)| *k == "^G"));
+        v.handle_key(ctrl('g'));
+        assert_eq!(v.files.row_count(), 1);
+        assert!(v.help().iter().any(|(k, _)| *k == "Esc"));
+        v.handle_key(key(KeyCode::Enter));
+        assert_eq!(v.composer.text(), "review ");
+        assert_eq!(v.attachments, std::slice::from_ref(&file));
+        // Picking it again does not attach it twice.
+        type_str(&mut v, "des");
+        v.handle_key(ctrl('g'));
+        v.handle_key(key(KeyCode::Tab));
+        assert_eq!(v.attachments, std::slice::from_ref(&file));
+        type_str(&mut v, "it");
+
+        // A failed send gives the chip back; the next send carries it.
+        assert!(matches!(v.handle_key(key(KeyCode::Enter)),
+            ThreadAction::Send { cmd: SendCommand::Prompt { attachments, .. }, .. } if attachments == [file.clone()]));
+        assert!(v.attachments.is_empty());
+        v.on_reply(Ok(SendReply::Error { message: "offline".into() }));
+        assert_eq!(v.attachments, std::slice::from_ref(&file));
+        assert!(matches!(v.handle_key(key(KeyCode::Enter)),
+            ThreadAction::Send { cmd: SendCommand::Prompt { text, attachments, .. }, .. } if text == "review it" && attachments == [file.clone()]));
+
+        // Queued: the message keeps it through an edit and a steer.
+        v.on_reply(Ok(SendReply::Queued { item_id: "queued-file".into() }));
+        assert!(v.attachments.is_empty());
+        let i = v.data.items.iter().position(|it| it.id == "queued-file").unwrap();
+        assert_eq!(v.data.items[i].attachments, std::slice::from_ref(&file));
+        v.edit_queued(i);
+        v.handle_paste(" now");
+        assert!(matches!(v.handle_key(key(KeyCode::Enter)),
+            ThreadAction::Send { cmd: SendCommand::Edit { text, .. }, .. } if text == "review it now"));
+        v.on_reply(Ok(SendReply::Ok));
+        let i = v.data.items.iter().position(|it| it.id == "queued-file").unwrap();
+        assert_eq!(v.data.items[i].attachments, [file]);
+        assert!(matches!(v.handle_key(ctrl('s')),
+            ThreadAction::Send { cmd: SendCommand::Steer { item_id }, .. } if item_id == "queued-file"));
+    }
+
+    #[test]
+    fn file_search_follows_the_recipient_and_is_off_for_remote_ones() {
+        let store = axel_store::Store::open_memory().unwrap();
+        let mut d = data();
+        let mut v = ThreadView::new("T1", d.clone());
+        v.refresh_menus(&store);
+        assert!(v.files.available(), "a local managed recipient");
+        d.live_sessions[0].host = Some("mini".into());
+        v.set_data(d);
+        v.refresh_menus(&store);
+        assert!(!v.files.available());
+        assert!(matches!(v.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)), ThreadAction::None));
+        assert!(v.status_is_error, "^G says why there is no search");
+        assert!(!v.help().iter().any(|(k, _)| *k == "^G"));
     }
 
     #[test]

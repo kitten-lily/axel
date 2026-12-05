@@ -344,6 +344,7 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "tempfile",
  "terminal-colorsaurus",
  "unicode-width",
 ]

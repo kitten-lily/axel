@@ -863,9 +863,10 @@ pub fn composer_height(v: &ThreadView, area: Rect) -> u16 {
     cells(composer_text_rows(v, area.width, max)) + menu_rows(v) + chips + 2
 }
 
-/// Rows the `@name` suggestions take under the composer's text.
+/// Rows the file, slash or `@name` suggestions take under the composer's text.
 fn menu_rows(v: &ThreadView) -> u16 {
-    cells(v.slash.row_count(&v.composer).max(v.mention_options().len().min(crate::mention::MAX_ROWS)))
+    let rows = v.files.row_count().max(v.slash.row_count(&v.composer));
+    cells(rows.max(v.mention_options().len().min(crate::mention::MAX_ROWS)))
 }
 
 /// `run [ axel update ] to get 0.3.139`, the command a pill; only the pill
@@ -1013,7 +1014,9 @@ pub(crate) fn render_composer(frame: &mut Frame, v: &ThreadView, area: Rect) {
         render_composer_text(frame, v, layout.text, glyph, focused);
     }
     if layout.menu.height > 0 {
-        let lines = if v.slash.row_count(&v.composer) > 0 {
+        let lines = if v.files.row_count() > 0 {
+            v.files.lines(indent, width, usize::from(layout.menu.height))
+        } else if v.slash.row_count(&v.composer) > 0 {
             v.slash.lines(&v.composer, indent, width, usize::from(layout.menu.height))
         } else {
             v.mention.lines(&v.composer, &v.mention_names(), indent, width)

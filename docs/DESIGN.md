@@ -856,6 +856,21 @@ unambiguous `$name` or use `/name` in command position. Built-in command names a
 Axel resolves only the owner's invocations and sends typed skill input. If the selected path is disabled or removed, the reference goes
 through as ordinary text.
 
+**Workspace files in the composer.** Nothing opens while typing, as with `@` and `/`. Ctrl+G
+looks files up by name for the word at the cursor (names starting with it first, then names
+and paths containing it, then fuzzy matches); Tab on a path-shaped word (`./`, `../`, `~/`, or a
+`/` after its first character) completes it like a shell, at once when only one file fits. A pick
+removes the word and adds the file as an attachment chip, so it reaches Claude and Codex as the
+same ACP blocks as a dropped file and survives queueing, editing, retries and steering. The
+search runs in the launch directory of the session the draft goes to, which the host reports over
+its socket (`Workspace`), so a thread with several projects searches the one its agent works in.
+Files come from `git ls-files -co --exclude-standard` (ignore rules hold; deleted tracked paths
+are dropped) or, outside a repository, a walk that skips hidden entries. Reading stops at 50,000
+paths, and only regular files that stay under the root after resolving symlinks are offered. The
+list is read on a worker thread and reused for five seconds; a change of recipient drops it and
+any listing in flight. Remote recipients have no file search yet: that needs a host-side lookup
+(a follow-up, like the web composer's picker).
+
 **So is Codex's** (`axel codex-acp`, `axel-acp/src/codex/`). Zed's `codex-acp` compiles
 OpenAI's engine in (codex-core, pinned to one Codex release), so it lags the `codex` you
 have installed: it can't use models newer than its pin. Axel's drives your `codex` over
