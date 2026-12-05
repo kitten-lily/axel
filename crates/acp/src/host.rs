@@ -36,6 +36,10 @@ use crate::transport;
 /// Everything `run_host` needs to know about the session it hosts.
 #[derive(Clone, Debug)]
 pub struct HostConfig {
+    /// A bounded supervisor asks for one turn, with no queued follow-up work.
+    pub single_turn: bool,
+    /// An independent wall deadline survives loss of the supervisor.
+    pub session_timeout: Option<std::time::Duration>,
     pub session_id: String,
     pub thread_id: String,
     pub agent_pubkey: String,
@@ -297,6 +301,11 @@ pub async fn run_host(
     signer: Keypair,
     out: impl Write + Send,
 ) -> Result<()> {
+    if cfg.single_turn {
+        anyhow::ensure!(cfg.session_timeout.is_some_and(|timeout| !timeout.is_zero()
+            && timeout <= std::time::Duration::from_secs(3600)),
+            "single-turn hosts require a positive deadline of at most one hour");
+    }
     let log = Arc::new(
         FrameLog::open(&cfg.log_path)
             .with_context(|| format!("opening frame log {}", cfg.log_path.display()))?,
@@ -311,7 +320,7 @@ pub async fn run_host(
     // Adapter.
     let cmd = adapter_command(&cfg.harness);
     let (stderr_tx, stderr_rx) = mpsc::unbounded_channel::<String>();
-    let (child, transport_) = transport::spawn(&cmd, &cfg.cwd, &cfg.env, log.clone(), stderr_tx)?;
+    let (mut child, transport_) = transport::spawn(&cmd, &cfg.cwd, &cfg.env, log.clone(), stderr_tx)?;
     forward_stderr(stderr_rx, tx.clone());
 
     let listener = bind_socket(&cfg.socket_path)?;
@@ -324,7 +333,14 @@ pub async fn run_host(
     let socket_path = cfg.socket_path.clone();
     let mut host = Host::new(cfg, store, signer, out, cmd, tx.clone());
     host.line(CYAN, "●", &t!("adapter: {command}", command = host.adapter.join(" ")));
-    let reason = serve_agent(&mut host, transport_, rx, &tx).await;
+    let reason = if let Some(timeout) = host.cfg.session_timeout {
+        match tokio::time::timeout(timeout, serve_agent(&mut host, transport_, rx, &tx)).await {
+            Ok(reason) => reason,
+            Err(_) => "session deadline reached".into(),
+        }
+    } else {
+        serve_agent(&mut host, transport_, rx, &tx).await
+    };
 
     socket_task.abort();
     host.finish(&reason);
@@ -333,8 +349,39 @@ pub async fn run_host(
     {
         host.line(RED, "✖", &t!("removing {path}: {error}", path = socket_path.display(), error = e));
     }
-    end_process_group(&child);
+    if host.cfg.single_turn {
+        reap_supervised_adapter(&mut child).await?;
+    } else {
+        end_process_group(&child);
+    }
     drop(child); // kill_on_drop
+    Ok(())
+}
+
+/// Success lets a supervisor release its worker reservation.
+async fn reap_supervised_adapter(child: &mut tokio::process::Child) -> Result<()> {
+    if let Some(id) = child.id() {
+        let pid = i32::try_from(id).context("adapter pid exceeds pid_t")?;
+        assert!(pid > 0);
+        // SAFETY: transport::spawn starts the adapter in its own process group.
+        if unsafe { libc::killpg(pid, libc::SIGKILL) } == -1 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                // Darwin reports EPERM for a group containing only a zombie.
+                // Reap it, then require that the entire group is actually gone.
+                if error.raw_os_error() != Some(libc::EPERM) || child.try_wait()?.is_none() {
+                    return Err(error.into());
+                }
+                // SAFETY: signal zero only checks whether this group still exists.
+                let exists = unsafe { libc::killpg(pid, 0) };
+                if exists != -1 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+                    return Err(error.into());
+                }
+            }
+        }
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await
+        .context("adapter cleanup timed out")??;
     Ok(())
 }
 
@@ -915,6 +962,9 @@ impl<W: Write> Host<W> {
                     in_flight = None;
                     let deferred = self.drain_turn_events(cx, &mut rx).await;
                     self.end_turn(res);
+                    if self.cfg.single_turn {
+                        return "single turn finished".into();
+                    }
                     for ev in deferred {
                         let action = self.handle_event(cx, ev, in_flight.is_some());
                         if let Some(reason) = self.act(cx, action, &mut in_flight).await {

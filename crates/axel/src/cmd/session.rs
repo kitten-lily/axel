@@ -13,7 +13,11 @@ use crate::paths;
 
 pub fn run(cmd: SessionCommand) -> Result<()> {
     match cmd {
-        SessionCommand::Host { session } => host(&session),
+        SessionCommand::Host { session, single_turn, timeout_seconds, completion_file } => {
+            host(&session, single_turn, timeout_seconds)?;
+            if let Some(path) = completion_file { write_completion(&path, &session)?; }
+            Ok(())
+        },
         SessionCommand::Resume { session } => resume(&session),
         SessionCommand::Stop { session } => {
             let ctx = Ctx::open()?;
@@ -49,6 +53,18 @@ pub fn run(cmd: SessionCommand) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Publish only after run_host has confirmed adapter cleanup. Rename hides partial writes.
+fn write_completion(path: &Path, session: &str) -> Result<()> {
+    use std::io::Write;
+    let parent = path.parent().context("completion file needs a parent")?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(session.as_bytes())?;
+    temporary.as_file().sync_all()?;
+    temporary.persist_noclobber(path).context("publishing host completion")?;
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
 }
 
 /// Most sessions `axel session ls` lists, newest first.
@@ -178,6 +194,7 @@ fn resume(session_id: &str) -> Result<()> {
         attachments: vec![],
     };
     let opts = super::launch::LaunchOptions {
+        mode_cap: None,
         target: super::launch::Target::ThisPane,
         runtime: Some(latest.runtime),
         prompt: None,
@@ -230,7 +247,7 @@ fn still_running(ctx: &Ctx, s: &axel_store::Session) -> bool {
     }
 }
 
-fn host(session_id: &str) -> Result<()> {
+fn host(session_id: &str, single_turn: bool, timeout_seconds: Option<u64>) -> Result<()> {
     let ctx = Ctx::open()?;
     let session = ctx.store.get_session(session_id)?.with_context(|| t!("no session {id}", id = session_id))?;
     if session.runtime != SessionRuntime::Managed {
@@ -261,8 +278,10 @@ fn host(session_id: &str) -> Result<()> {
 
     let roster = super::team::roster(&ctx.store, &agent.profile_id)?;
     let meta = session_meta(&agent, &cwd, &roster);
-    let mcp_servers = vec![super::launch::axel_mcp_server(&env)];
+    let mcp_servers = if single_turn { vec![] } else { vec![super::launch::axel_mcp_server(&env)] };
     let cfg = HostConfig {
+        single_turn,
+        session_timeout: timeout_seconds.map(std::time::Duration::from_secs),
         session_id: session.id.clone(),
         thread_id: thread.id.clone(),
         agent_pubkey: agent.pubkey.clone(),

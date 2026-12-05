@@ -24,13 +24,18 @@ pub(crate) fn prompt_width(pane_width: u16) -> usize {
 pub fn render(frame: &mut Frame, l: &Launcher, now: i64) {
     let full = frame.area();
     frame.render_widget(Clear, full);
-    if full.height < 3 || full.width < 10 {
+    if full.height == 0 || full.width < 10 {
         return;
     }
 
     // The prompt alone: the question, the input, nothing else.
     if l.step == Step::Title && l.spawn.is_none() {
         render_prompt(frame, l, full);
+        return;
+    }
+
+    // The compact prompt fits in one row; only the full form needs three.
+    if full.height < 3 {
         return;
     }
 

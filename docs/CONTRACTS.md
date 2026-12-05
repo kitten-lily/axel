@@ -730,6 +730,84 @@ Checks share a six-hour cache; network failures never interrupt composing.
 ThreadView::update_hint: Option<String> is display-only background update state.
 The composer reserves one extra row for it, leaving drafts and status intact.
 
+## Declutter (RFD 0008)
+
+```rust
+// axel-store: local-only, in no envelope; schema v17 adds `thread_views (thread_id PK, declutter)`,
+// `agent_declutter (agent_pubkey PK, level)` and `thread_agent_declutter (thread_id, agent_pubkey, level)`.
+#[derive(Default)] pub enum Declutter { Everything, #[default] Outcomes, Replies }   // str_enum: "everything" | "outcomes" | "replies"
+impl Store {
+    pub fn thread_declutter(&self, thread_id: &str) -> Result<bool, Error>;              // false until switched on
+    pub fn set_thread_declutter(&self, thread_id: &str, on: bool) -> Result<(), Error>;
+    pub fn agent_declutter(&self, agent: &str) -> Result<Option<Declutter>, Error>;      // None: unset, or text this build doesn't know
+    pub fn set_agent_declutter(&self, agent: &str, level: Option<Declutter>) -> Result<(), Error>;
+    pub fn thread_agent_declutter(&self, thread_id: &str, agent: &str) -> Result<Option<Declutter>, Error>;   // this thread's, when it says
+    pub fn set_thread_agent_declutter(&self, thread_id: &str, agent: &str, level: Option<Declutter>) -> Result<(), Error>;
+    pub fn clear_thread_declutter(&self, thread_id: &str) -> Result<(), Error>;                              // every agent back to its own, on this thread
+    pub fn effective_declutter(&self, thread_id: &str, agent: &str) -> Result<Declutter, Error>;             // the thread's, else the agent's, else the default
+}
+
+// axel-tui
+// ThreadData gains: pub declutter: bool; pub declutter_levels: Vec<(String /* agent name */, Declutter)> (effective, every agent).
+// ThreadAction gains: Declutter(bool) (Ctrl+O, in the composer pane and the full view).
+pub enum Row { …, Quiet { after: Option<usize>, idxs: Vec<usize> } }   // a line per agent; key "quiet:<anchor>"; Space opens it in place
+pub fn thread::quiet_anchor(items: &[ThreadItem], after: Option<usize>) -> &str;   // the id of the item a stretch follows, or "top"
+impl ThreadView {
+    pub fn hidden(&self) -> declutter::Quiet;                              // what the footer's "DCLT n hidden" counts
+    pub fn activity(&self) -> Option<(String /* anchor */, declutter::Quiet)>;   // the newest held-back stretch
+    pub fn held_back(data: &ThreadData, anchor: &str, agent: &str) -> Vec<ThreadItem>;   // empty once the stretch left the window
+}
+pub fn activity_text(data: &ThreadData, anchor: &str, agent: &str, width: usize) -> Option<String>;   // held_back, printed as the stream prints it
+pub struct util::ActivityLink { pub thread: String, pub after: String, pub agent: String, pub session: String, pub server: Option<String> }   // axel-links://activity?…
+pub mod declutter {   // pure: a view over ThreadData, which it never changes
+    pub fn shown(data: &ThreadData) -> Vec<bool>;                       // per item; all true while data.declutter is false
+    pub fn level_of(data: &ThreadData, agent: &str) -> Declutter;       // the owner's setting, else the default; names match in any case
+    pub fn counts(it: &ThreadItem) -> bool;                             // a hidden item worth the quiet line: a message, a tool call, a change line
+    pub enum Part { Yours, Request, Reply, Report, Update, AgentMessage, ToolCall, Thought, TurnEnd }   // what an item is; the words the UI counts in
+    pub fn parts(data: &ThreadData) -> Vec<Part>;                       // per item; the same whatever the switch and the levels
+    pub fn level_shows(level: Declutter, part: Part) -> bool;           // Yours/Request always; Reply always; Report at Outcomes; the rest at Everything
+    pub fn is_work_of(it: &ThreadItem, agent: &str) -> bool;            // what it did or said, and what it was sent
+    pub struct Hidden { pub updates: usize, pub reports: usize, pub agent_messages: usize, pub tool_calls: usize }
+    impl Hidden { pub fn messages(&self) -> usize; pub fn is_empty(&self) -> bool; pub fn label(&self) -> String; }   // "3 updates · 1 report · 65 tool calls"
+    pub struct QuietAgent { pub name: String, pub color: Option<AgentColor>, pub hidden: Hidden, pub last_message: Option<usize>, pub tools: Vec<usize> }
+    pub struct Quiet { pub agents: Vec<QuietAgent> }                    // in order of appearance
+    impl Quiet { pub fn hidden(&self) -> Hidden; }
+    pub fn quiet(data: &ThreadData, idxs: &[usize]) -> Quiet;
+}
+```
+
+```rust
+// axel-tui::manage: the Declutter step of the thread controls (Ctrl+D, then `d`).
+// ManageData gains: pub declutter: Option<DeclutterData>;   // None (the web controls): no Declutter row
+pub enum LevelSource { Default, Agent, Thread }               // where the level a thread shows an agent at comes from
+pub struct DeclutterRow { pub agent: String, pub color: Option<AgentColor>, pub level: Declutter, pub source: LevelSource,
+    pub said: Option<String> /* its latest hidden message, in full */, pub did: Option<String> /* what its calls did, when it said nothing */, pub hidden: declutter::Hidden }
+#[derive(Default)] pub struct DeclutterData { pub on: bool, pub hidden: declutter::Hidden, pub rows: Vec<DeclutterRow> }
+pub fn declutter_data(thread: &ThreadData, source_of: impl Fn(&str) -> LevelSource) -> DeclutterData;
+pub fn level_legend(level: Declutter) -> (String /* shows … */, String /* hides … */);
+// Action gains: Declutter ('d', "declutter"). Step gains: Declutter { idx: usize }.
+// Outcome gains: Declutter(bool) ('o'), Level { agent: String, level: Option<Declutter> } (Space; 'u' is None),
+//   DefaultLevel { agent: String, level: Declutter } ('p'), ResetLevels ('r'); Outcome::is_declutter(). None is confirmed.
+impl ManageView { pub fn apply_declutter(&mut self, fresh: Option<DeclutterData>, note: String); }
+pub type DeclutterFn<'a> = dyn FnMut(&Outcome) -> (Option<DeclutterData>, String) + 'a;
+pub fn run_manage_with(data: ManageData, on_declutter: &mut DeclutterFn<'_>) -> Result<Outcome>;   // declutter changes never leave the pane
+```
+
+What `shown` keeps while declutter is on: a person's messages, permissions, questions, answers and
+errors, always; a message between two agents when either is at `Everything`; of an agent at `Everything`,
+everything; otherwise only the last assistant message of a turn that is over (and its change line),
+and at `Replies` only when a person started the turn or nothing in the window says who did. A turn
+is over when its `TurnEnd` is in the window, when its session has a later turn, or when its session
+is not live. A turn summary (a session with no local items) always carries a `TurnEnd` item, with
+`ItemBody::Empty` when the turn changed no file.
+
+A send or summon whose text leads with `@name` on a decluttered thread sets that thread's level for
+the agent to `Everything` (`glue::expand_mentioned`); the view setting never holds the message back.
+
+CLI: `axel agent edit NAME --declutter everything|outcomes|replies|default`; `axel agent show` prints the
+level when one is set. `axel thread activity THREAD AFTER AGENT` (hidden) is the pane an activity
+line opens; it is started with this process's `AXEL_DB` and `AXEL_HOME`.
+
 ## axel (bin) additions: checkpoints
 
 Question multi-selection: `ChoiceOption::exclusive: bool` marks a decline option.
@@ -806,3 +884,254 @@ Its CLI is `agy`, its managed command is `agy acp`, and its ACP override is
 `antigravity/gemini-4-neon-xhigh`. Its plan-limits command remains
 `agy --print /usage` with the `agy` bucket prefix. Custom absolute paths
 to `agy` retain that quota behavior.
+
+## axel-core
+
+`run(config, on_update, work)` owns a headless ACP process for the lifetime
+of an asynchronous callback. The callback receives a `Session`, issues
+sequential `prompt` calls and can obtain a cloneable `Cancellation` handle.
+Returning, dropping or timing out the enclosing future closes the process
+group. No background session survives its owner.
+
+`Config` supplies an absolute adapter executable, arguments, working
+directory, an explicit environment, MCP servers and bounded timeouts.
+The child inherits no environment variables. The host advertises neither
+filesystem nor terminal access and cancels every permission request.
+This is protocol policy, not an operating-system sandbox: callers must
+isolate the adapter and constrain its MCP credentials separately.
+
+Updates use the ACP typed schema and a synchronous callback. The callback
+must be fast and nonblocking; errors terminate the connection. Applications
+can `try_send` to their own bounded durable-event ingestion channel. A turn
+has a fixed prompt size; the session has a shared update-count budget. Failed or interrupted
+prompts invalidate the session; only a new session may resume work.
+
+Persistence, inboxes, identities, scheduling and domain authorization belong
+to the embedding application. `axel-acp` default features retain the managed
+CLI host; `axel-core` selects the headless dependency without those features.
+## axel-swarm: local run foundation
+
+This crate owns a local controller journal, separate from the replicated signed
+log. The library starts no processes; the CLI controller below owns managed hosts.
+A trusted host is responsible for authentication, effective policy, process
+identity and evidence verification. Caller-supplied time is milliseconds from a
+monotonic nondecreasing wall-clock observation. Rejected requests change nothing.
+
+`RunStore::open(path)` opens a SQLite journal.
+`create(spec)` inserts a validated, unique run.
+`execute(run_id, request)` takes an immediate transaction, replays the bounded
+journal, checks request identity, applies the command and commits its receipt
+before returning. Same ID and request returns the original receipt. Reusing an
+ID with different content is refused. `state(run_id)` returns the replayed state.
+A read transaction pins the run and its commands to one database snapshot.
+
+Identifiers are scoped to a run: task and attempt IDs are nonzero u32 counters.
+Run and request keys are nonempty UTF-8 strings of at most 128 bytes.
+One run holds at most 128 tasks, 256 attempts and 4096 ordinary commands.
+One encoded request is at most 16 KiB. These implementation ceilings keep replay
+bounded for the initial small-run pilot. Caller policy may choose smaller bounds.
+Exit acknowledgements and cancellation have reserved journal capacity.
+
+`RunSpec` carries run ID, root thread, controller environment and `Limits`:
+active workers, total starts, task count, depth, command count, estimated spend
+in microdollars, lease duration in milliseconds and absolute deadline.
+All limits are finite and positive. No run dispatches beyond its deadline.
+
+Commands: post a task with existing dependencies; admit an attempt with a spend
+reservation and optional parent; begin launch; observe a live session, an
+unknown outcome or a confirmed exit with actual usage; renew a lease; set a
+running parent waiting; submit evidence; accept a verified candidate; pause,
+resume and cancel. Closed states and observations are Rust enums.
+A receipt contains the assigned task/attempt ID or an acknowledgement.
+
+Beginning launch is a one-time transition from reserved to launching.
+The host must only spawn after that committed transition, never on an
+idempotent retry receipt. Pending launching/running attempts after controller
+restart require reconciliation, not automatic launch.
+Observing unknown retains resources. Exit is terminal, releases reservations
+and records usage exactly once. Contradictory terminal observations are refused.
+Waiting parents release active capacity but retain their spend reservation;
+resuming requires capacity. Unknown waiting parents conservatively regain
+capacity accounting, even if that temporarily exceeds admission limits.
+
+Tasks name the current attempt generation. Evidence submission and acceptance
+require that generation and an unexpired lease. Acceptance also requires a
+confirmed exit and explicit evidence. Lease expiry never releases resources.
+Cancellation prevents admission, stays pending while any worker lacks a confirmed
+exit and completes only after all attempts exit. Reserved, unlaunched attempts
+can be cancelled without a host acknowledgement. Actual spend can exceed an
+estimate; later admission accounts for it and may be refused.
+
+Public Rust shapes live in `crates/swarm/src/types.rs`:
+
+```rust
+pub struct TaskId(pub u32);
+pub struct AttemptId(pub u32);
+pub struct Limits {
+    pub active_max: u32, pub starts_max: u32, pub tasks_max: u32,
+    pub depth_max: u32, pub commands_max: u32,
+    pub spend_microusd_max: u64, pub lease_ms: u64, pub deadline_ms: u64,
+}
+pub struct RunSpec {
+    pub run_id: String, pub root_thread: String,
+    pub controller_environment: String, pub limits: Limits,
+}
+pub struct Request { pub request_id: String, pub at_ms: u64, pub command: Command }
+pub enum Command {
+    Post { brief: String, dependencies: Vec<TaskId> },
+    Admit { task: TaskId, parent: Option<AttemptId>, reservation_microusd: u64 },
+    BeginLaunch { attempt: AttemptId },
+    Observe { attempt: AttemptId, observation: Observation },
+    Renew { attempt: AttemptId },
+    SetWaiting { attempt: AttemptId, waiting: bool },
+    Submit { attempt: AttemptId, evidence: String },
+    Accept { attempt: AttemptId },
+    Pause, Resume, Cancel,
+}
+pub enum Observation {
+    Live { session_id: String }, Unknown, Exited { usage_microusd: u64 },
+}
+pub enum Receipt { Task(TaskId), Attempt(AttemptId), Acknowledged }
+pub struct Execution { pub receipt: Receipt, pub is_duplicate: bool }
+pub enum RunPhase { Active, Paused, Cancelling, Cancelled }
+pub enum AttemptPhase {
+    Reserved, Launching, Running { waiting: bool }, Unknown,
+    Exited { usage_microusd: u64 },
+}
+pub struct Task {
+    pub brief: String, pub dependencies: Vec<TaskId>,
+    pub current_attempt: Option<AttemptId>, pub is_accepted: bool,
+}
+pub struct Attempt {
+    pub task: TaskId, pub parent: Option<AttemptId>, pub depth: u32,
+    pub lease_until_ms: u64, pub reservation_microusd: u64,
+    pub evidence: Option<String>, pub session_id: Option<String>, pub phase: AttemptPhase,
+}
+pub struct Run {
+    pub spec: RunSpec, pub phase: RunPhase, pub at_ms: u64,
+    pub tasks: std::collections::BTreeMap<TaskId, Task>,
+    pub attempts: std::collections::BTreeMap<AttemptId, Attempt>,
+    /* private ordinary command count */
+}
+impl Run {
+    pub fn active(&self) -> u32;
+    pub fn committed_microusd(&self) -> u64;
+}
+pub struct RunStore { /* SQLite connection */ }
+impl RunStore {
+    pub fn open(path: &std::path::Path) -> Result<Self, Error>;
+    pub fn create(&mut self, spec: &RunSpec) -> Result<(), Error>;
+    pub fn execute(&mut self, run_id: &str, request: &Request) -> Result<Execution, Error>;
+    pub fn state(&mut self, run_id: &str) -> Result<Run, Error>;
+}
+pub enum Error {
+    Invalid(String), Corrupt(String),
+    Database(rusqlite::Error), Json(serde_json::Error),
+}
+```
+
+Run specifications are stored in a versioned envelope. Unknown versions fail
+closed. Session identity remains attached through uncertainty and exit.
+`Pause` stops admission and launch; existing workers may still renew, wait,
+submit and be accepted. A confirmed exit permits an immediate new attempt;
+otherwise the current claim must expire first.
+
+### Local research swarm controller
+
+`axel swarm start BRIEF --agents scout,critic --budget-usd 5` creates a local
+run and an ordinary thread, starts one managed ACP turn per selected agent,
+then one synthesis turn using the first agent. `--workers` bounds concurrent
+turns, `--minutes` bounds elapsed time. The first release accepts two through
+four distinct local profiles. It narrows each session to Plan mode and gives
+workers no Axel MCP server. It does not promise control of provider-native
+children or an operating-system read-only sandbox.
+
+`status RUN --json`, `watch RUN`, `cancel RUN` and `resume RUN` operate on the
+local journal. Start opens a dedicated Rex terminal panel, or watches inline
+outside Rex. `--no-watch` starts without opening a view. Watch displays tasks,
+current sessions, outcomes and estimated budget accounting; `q` detaches and
+`c` requests cancellation. Ordinary thread views retain the full transcripts.
+
+The immutable local plan lives alongside the journal under `AXEL_HOME/swarms`.
+A per-run OS file lock admits one supervisor. Each fresh launch intent commits
+before session preparation and process creation. A restarted supervisor never
+relaunches an ambiguous intent: it marks it unknown and preserves reservations.
+Known live sessions receive stop requests on cancellation. Successful host exit
+or an atomically published host completion receipt confirms adapter cleanup and
+releases resources. Receipts carry the exact session identity and are published
+only after cleanup. Resume can recover those results without relaunching work. Unknown outcomes remain
+visible. Missing usage conservatively charges the reservation, explicitly an
+estimate rather than a measured bill. Finishing a research turn accepts its
+nonempty report for synthesis only, never as verified code or a proven claim.
+
+`LaunchOptions.mode_cap` can narrow a session without editing its profile.
+`HostConfig.single_turn` stops after the first turn and disables queued follow-up
+work. `session host --single-turn` runs without the Axel MCP server. `HostConfig.session_timeout` supplies an independent host deadline, required and
+bounded to one hour for single-turn hosts. Normal
+hosts retain their existing behavior. Host success requires adapter cleanup.
+
+
+Parallel managed hosts append signed events using an immediate SQLite transaction.
+They acquire the writer before reading projection state, so WAL snapshot upgrades
+do not discard events under contention. Existing busy timeouts bound the wait.
+
+### Composer swarm launch
+
+`ThreadAction::StartSwarm { command: String }` routes a leading `/swarm`
+command locally before agent dispatch. `Deps::start_swarm` is an optional
+`Fn(&str, &str) -> anyhow::Result<String>` callback, taking thread ID and
+command and returning launch status. Errors retain the draft; success clears it.
+The syntax is `/swarm agent1,agent2 $5 research brief`. Budget is explicit USD,
+with an optional `$` prefix. The brief is literal text, without shell parsing.
+The same CLI validation and admission apply. Launch requires Rex, uses the
+thread workspace, and opens the existing live swarm panel. Attachments are
+rejected. A panel-open failure after launch returns the run ID as success so
+retrying the draft cannot accidentally create a duplicate run.
+
+### Agent-requested swarm launch
+
+A regular agent may start a research run from a plain-language owner request.
+Start requires a known caller session matching its agent identity. Admission
+checks the existing summon policy for every worker before creating a run.
+The immutable plan records the requesting agent and session. Controllers restore
+that caller on start and resume, preserving parentage, reach, depth and mode
+caps. Sessions on a swarm's thread cannot start nested swarms. Cancel and resume
+remain owner-only. Old plans without a caller retain owner-launched semantics.
+
+### Codex question bridge
+
+Codex `item/tool/requestUserInput` is translated to one ACP
+`session/request_permission` per question, with `answer:` option IDs.
+The host records pending question items even in Autopilot, notifies Rex,
+and emits OSC 7501 `state=blocked:kind=question`. The composer opens the
+existing Rex question prompt with a floating-pane fallback. Selected labels
+are returned as `answers[question_id].answers`. Declining returns an empty
+answer list, with chat available for free text. Requests are limited to 16
+questions and 32 options per question; malformed requests get an RPC error.
+
+### Activity details
+
+`ThreadData::session_statuses: Vec<axel_store::Status>` carries statuses for live
+sessions on the displayed thread. `stream::AgentRecord` adds `message:
+Option<String>` and `progress: Option<u8>`. Records retain the agent's name as
+their title. Pending question text, active tool summaries and stored status
+messages supply detail. Only the selected session supplies progress and kind.
+The root record uses the most urgent agent's detail, with no aggregate percent.
+Swarm watch emits one root and `task/N` children, with accepted tasks divided by
+total tasks as measured progress. Detaching clears the panel's records.
+
+### Thread picker selection
+
+`ThreadPicker.marked: BTreeSet<String>` holds at most `PICK_SELECTION_MAX` IDs,
+currently 1000. Refresh removes missing IDs. Filtering preserves marked IDs.
+`PickAction::ManageMany(Vec<String>, ThreadOp)` applies one operation to a
+snapshot of the marked IDs. Delete confirmation stores that exact set, and any
+other key cancels it. Successful actions unmark their ID; failures stay selected.
+
+### Open thread directory
+
+`Deps.open_directory: Option<&OpenThreadFn>` handles `ThreadAction::OpenDirectory`.
+`StreamInput::Directory` carries Ctrl+P from the conversation pane. The callback
+resolves the thread directory on each invocation, preferring an existing worktree
+over the project directory, then falling back to the pane's working directory.
+The native file manager runs on the machine hosting Axel.

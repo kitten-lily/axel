@@ -67,6 +67,16 @@ pub enum Entry {
 /// Group items into timeline entries: `TurnEnd` is dropped (unless it
 /// carries the turn's change line) and every run of consecutive `ToolCall`
 /// items becomes one [`Entry::Fold`].
+impl Entry {
+    /// The same entry of a slice that starts `by` items into the whole.
+    fn offset(self, by: usize) -> Entry {
+        match self {
+            Entry::Item(i) => Entry::Item(i + by),
+            Entry::Fold(v) => Entry::Fold(v.into_iter().map(|i| i + by).collect()),
+        }
+    }
+}
+
 pub fn group_items(items: &[ThreadItem]) -> Vec<Entry> {
     let mut out = Vec::new();
     let mut run: Vec<usize> = Vec::new();
@@ -103,6 +113,10 @@ pub enum Row {
     Tool { idx: usize, fold_first: usize },
     /// The change line under a turn: files, lines added and removed.
     Changes(usize),
+    /// What a decluttered thread holds back between two rows it shows
+    /// (RFD 0008): hidden messages and tool calls, as one line.  `after` is
+    /// the last item shown before them, `None` at the top of the window.
+    Quiet { after: Option<usize>, idxs: Vec<usize> },
 }
 
 impl Row {
@@ -111,8 +125,22 @@ impl Row {
         match self {
             Row::Prose(i) | Row::Choice(i) | Row::Thought(i) | Row::Tool { idx: i, .. } | Row::Changes(i) => items[*i].id.clone(),
             Row::Fold(v) => format!("fold:{}", items[v[0]].id),
+            Row::Quiet { after, .. } => quiet_key(items, *after),
         }
     }
+}
+
+/// The key of the held-back stretch after item `after`.  By what it follows,
+/// not what it holds: it grows while agents work, and its first item leaves
+/// the window sooner or later.
+fn quiet_key(items: &[ThreadItem], after: Option<usize>) -> String {
+    format!("quiet:{}", quiet_anchor(items, after))
+}
+
+/// What names a held-back stretch outside this process (a link, a command):
+/// the id of the item it follows, or `top`.
+pub fn quiet_anchor(items: &[ThreadItem], after: Option<usize>) -> &str {
+    after.map_or("top", |i| items[i].id.as_str())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +163,23 @@ enum InFlight {
     Other,
 }
 
+/// A prompt whose send reported a failure, so its text went back to the
+/// composer.  The report can be wrong: a host that answers late, or after an
+/// error of its own, has the message all the same.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Returned {
+    text: String,
+    composer_text: String,
+    attachments: Vec<PathBuf>,
+    /// The owner's messages on the thread when the send failed.
+    known: HashSet<String>,
+}
+
+/// Whether `it` is a message the owner wrote.
+fn is_own_message(it: &ThreadItem) -> bool {
+    it.kind == ItemKind::UserMessage && it.agent.is_none() && it.author.is_none()
+}
+
 /// Whether `it` is a prompt waiting behind a running turn.
 pub fn is_queued(it: &ThreadItem) -> bool {
     it.kind == ItemKind::UserMessage && it.status == Some(ItemStatus::Pending)
@@ -153,6 +198,12 @@ pub enum ThreadAction {
     Manage,
     /// Ctrl+T: a floating shell in the thread's workspace.
     OpenTerminal,
+    /// Ctrl+P: the system file manager at the current worktree or project.
+    OpenDirectory,
+    /// An owner command, never forwarded to the selected agent.
+    StartSwarm { command: String },
+    /// Ctrl+O: switch declutter on or off for the thread (RFD 0008).
+    Declutter(bool),
 }
 
 /// Where composer text goes.
@@ -209,6 +260,9 @@ pub fn reply_target(data: &ThreadData) -> Option<&crate::model::LiveSession> {
 /// Who `text` would reach, as the composer shows it: the agent's name, with
 /// `+` when it would be summoned onto the thread.
 pub fn target_label(text: &str, data: &ThreadData) -> Option<String> {
+    if text.split_whitespace().next() == Some("/swarm") {
+        return Some("swarm".into());
+    }
     match dispatch(text, data) {
         Dispatch::Prompt { session_id, .. } => data.live_sessions.iter().find(|s| s.id == session_id).map(|s| s.agent_name.to_lowercase()),
         Dispatch::Summon { agent, .. } => Some(format!("+{}", agent.to_lowercase())),
@@ -255,6 +309,9 @@ pub struct ThreadView {
     /// Text columns last reported by the terminal layout.
     composer_width: usize,
     in_flight: Option<InFlight>,
+    /// The last prompt given back to the composer after a failed send, until
+    /// it is sent again or turns up on the thread.
+    returned: Option<Returned>,
     /// The not-yet-read prompt the composer is editing (its item id): Enter
     /// saves it in place, Esc leaves it as it was.
     pub editing: Option<String>,
@@ -293,6 +350,7 @@ impl ThreadView {
             hist_draft: String::new(),
             composer_width: usize::MAX,
             in_flight: None,
+            returned: None,
             editing: None,
             compose_only: false,
             update_hint: None,
@@ -327,6 +385,7 @@ impl ThreadView {
             self.editing = None;
             self.set_status(t!("the agent read it before you saved · your text stays: Enter sends it as a new message"));
         }
+        self.drop_returned_if_sent();
         self.clamp_queue_sel();
         let rows = self.rows();
         if self.follow {
@@ -338,34 +397,163 @@ impl ThreadView {
         }
     }
 
-    /// Visible rows derived from the items and the fold state.
+    /// A send that reported a failure got through after all: its message is
+    /// on the thread, so the composer drops the copy it was given back.
+    /// Text edited since then is a new draft and stays.
+    fn drop_returned_if_sent(&mut self) {
+        let Some(r) = &self.returned else { return };
+        let arrived = self.data.items.iter().any(|it| {
+            is_own_message(it) && !r.known.contains(&it.id) && matches!(&it.body, ItemBody::Text(t) if t.trim() == r.text.trim())
+        });
+        if !arrived {
+            return;
+        }
+        let r = self.returned.take().expect("checked above");
+        if self.composer.text() != r.composer_text {
+            return;
+        }
+        self.composer.clear();
+        if self.attachments == r.attachments {
+            self.attachments.clear();
+        }
+        self.set_status(t!("sent"));
+    }
+
+    /// Visible rows derived from the items, the fold state and declutter.
     pub fn rows(&self) -> Vec<Row> {
         let items = &self.data.items;
+        if !self.data.declutter {
+            return self.rows_of(&group_items(items));
+        }
+        // Decluttered: runs of shown items draw as ever, and the work
+        // between two of them is one quiet line.
+        let shown = crate::declutter::shown(&self.data);
         let mut rows = Vec::new();
-        for e in group_items(items) {
+        let mut after: Option<usize> = None;
+        let mut i = 0;
+        while i < items.len() {
+            let start = i;
+            while i < items.len() && shown[i] == shown[start] {
+                i += 1;
+            }
+            let drawn = |range: std::ops::Range<usize>| {
+                self.rows_of(&group_items(&items[range.clone()]).into_iter().map(|e| e.offset(range.start)).collect::<Vec<_>>())
+            };
+            if shown[start] {
+                let run = drawn(start..i);
+                // Shown items that draw nothing (a turn's end) don't split the
+                // work around them: it stays one stretch, after the same row.
+                if !run.is_empty() {
+                    after = Some(i - 1);
+                }
+                rows.extend(run);
+            } else if self.expanded.contains(&quiet_key(items, after)) {
+                // Opened in place (Space on its line): the work itself.
+                rows.extend(drawn(start..i));
+            } else {
+                let idxs: Vec<usize> = (start..i).filter(|&k| crate::declutter::counts(&items[k])).collect();
+                match rows.last_mut() {
+                    Some(Row::Quiet { idxs: held, .. }) => held.extend(idxs),
+                    _ if idxs.is_empty() => {}
+                    _ => rows.push(Row::Quiet { after, idxs }),
+                }
+            }
+        }
+        rows
+    }
+
+    /// The rows `entries` draw as.
+    fn rows_of(&self, entries: &[Entry]) -> Vec<Row> {
+        let items = &self.data.items;
+        let mut rows = Vec::new();
+        for e in entries {
             match e {
-                Entry::Item(i) => match items[i].kind {
-                    ItemKind::Permission | ItemKind::Question => rows.push(Row::Choice(i)),
-                    ItemKind::Thought => rows.push(Row::Thought(i)),
-                    ItemKind::TurnEnd if matches!(items[i].body, ItemBody::Changes { .. }) => rows.push(Row::Changes(i)),
+                Entry::Item(i) => match items[*i].kind {
+                    ItemKind::Permission | ItemKind::Question => rows.push(Row::Choice(*i)),
+                    ItemKind::Thought => rows.push(Row::Thought(*i)),
+                    ItemKind::TurnEnd if matches!(items[*i].body, ItemBody::Changes { .. }) => rows.push(Row::Changes(*i)),
                     ItemKind::ToolCall | ItemKind::TurnEnd => {}
                     // Queued prompts live in the strip above the composer.
-                    _ if is_queued(&items[i]) => {}
-                    _ => rows.push(Row::Prose(i)),
+                    _ if is_queued(&items[*i]) => {}
+                    _ => rows.push(Row::Prose(*i)),
                 },
                 Entry::Fold(v) => {
                     let first = v[0];
                     if self.expanded.contains(&items[first].id) {
-                        for idx in v {
+                        for &idx in v {
                             rows.push(Row::Tool { idx, fold_first: first });
                         }
                     } else {
-                        rows.push(Row::Fold(v));
+                        rows.push(Row::Fold(v.clone()));
                     }
                 }
             }
         }
         rows
+    }
+
+    /// Whether a decluttered thread hides the item right before `i` (turn
+    /// ends aside): the row above `i` is then an activity line.
+    pub fn follows_hidden(&self, i: usize) -> bool {
+        if !self.data.declutter {
+            return false;
+        }
+        let Some(prev) = self.data.items[..i].iter().rposition(|it| it.kind != ItemKind::TurnEnd) else { return false };
+        !crate::declutter::shown(&self.data)[prev]
+    }
+
+    /// What declutter holds back right now: the quiet lines, summed.
+    pub fn hidden(&self) -> crate::declutter::Quiet {
+        let idxs: Vec<usize> = self
+            .rows()
+            .into_iter()
+            .flat_map(|r| match r {
+                Row::Quiet { idxs, .. } => idxs,
+                _ => Vec::new(),
+            })
+            .collect();
+        crate::declutter::quiet(&self.data, &idxs)
+    }
+
+    /// The newest stretch declutter holds back: where it sits, and each
+    /// agent's activity in it.  What the thread controls' declutter step shows.
+    pub fn activity(&self) -> Option<(String, crate::declutter::Quiet)> {
+        self.rows().into_iter().rev().find_map(|r| match r {
+            Row::Quiet { after, idxs } => Some((quiet_anchor(&self.data.items, after).to_string(), crate::declutter::quiet(&self.data, &idxs))),
+            _ => None,
+        })
+    }
+
+    /// The items declutter holds back of `agent` in the stretch named
+    /// `anchor` (see [`quiet_anchor`]): its work there and what it was sent,
+    /// whether or not the thread is decluttered right now.  Empty when the
+    /// stretch has left the window.
+    pub fn held_back(data: &ThreadData, anchor: &str, agent: &str) -> Vec<ThreadItem> {
+        let mut data = data.clone();
+        data.declutter = true;
+        let view = ThreadView::new(&data.thread_id.clone(), data);
+        let items = &view.data.items;
+        let Some((first, last)) = view.rows().into_iter().find_map(|r| match r {
+            Row::Quiet { after, idxs } if quiet_anchor(items, after) == anchor => Some((*idxs.first()?, *idxs.last()?)),
+            _ => None,
+        }) else {
+            return Vec::new();
+        };
+        let shown = crate::declutter::shown(&view.data);
+        (first..=last).filter(|&i| !shown[i] && crate::declutter::is_work_of(&items[i], agent)).map(|i| items[i].clone()).collect()
+    }
+
+    /// Ctrl+O: switch declutter.  The rows change at once; the store, which
+    /// the stream pane reads, follows through the action.
+    fn toggle_declutter(&mut self) -> ThreadAction {
+        let key = self.current_row().map(|r| r.key(&self.data.items));
+        let on = !self.data.declutter;
+        self.data.declutter = on;
+        let rows = self.rows();
+        let last = rows.len().saturating_sub(1);
+        self.cursor = if self.follow { last } else { key.and_then(|k| rows.iter().position(|r| r.key(&self.data.items) == k)).unwrap_or(last).min(last) };
+        self.set_status(if on { t!("declutter on · ^O shows everything") } else { t!("declutter off") });
+        ThreadAction::Declutter(on)
     }
 
     /// Indices of queued prompts, oldest first.
@@ -445,6 +633,7 @@ impl ThreadView {
         match key.code {
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => ThreadAction::Manage,
             KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => ThreadAction::OpenTerminal,
+            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => ThreadAction::OpenDirectory,
             // ^L: show or minimize the session log of the agent you talk to.
             KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => match self.mode_session() {
                 Some(s) => ThreadAction::OpenLog(s.id.clone()),
@@ -544,6 +733,7 @@ impl ThreadView {
         let from_cursor = self.current_row().map(|r| match r {
             Row::Prose(i) | Row::Choice(i) | Row::Thought(i) | Row::Tool { idx: i, .. } | Row::Changes(i) => self.data.items[i].session_id.clone(),
             Row::Fold(v) => self.data.items[v[0]].session_id.clone(),
+            Row::Quiet { idxs, .. } => idxs.first().map(|i| self.data.items[*i].session_id.clone()).unwrap_or_default(),
         });
         from_cursor.filter(|s| !s.is_empty()).or_else(|| self.data.live_sessions.first().map(|s| s.id.clone()))
     }
@@ -598,11 +788,19 @@ impl ThreadView {
                 }
             }
             // A failed send gives the text back instead of losing it.
-            (Some(InFlight::Prompt { composer_text, attachments, .. }), _) if failed => {
+            (Some(InFlight::Prompt { text, composer_text, attachments, .. }), _) if failed => {
                 if self.composer.is_empty() {
                     self.composer.set_text(composer_text);
-                }
-                if self.attachments.is_empty() {
+                    if self.attachments.is_empty() {
+                        self.attachments = attachments.clone();
+                    }
+                    self.returned = Some(Returned {
+                        text: text.clone(),
+                        composer_text: composer_text.clone(),
+                        attachments: self.attachments.clone(),
+                        known: self.data.items.iter().filter(|it| is_own_message(it)).map(|it| it.id.clone()).collect(),
+                    });
+                } else if self.attachments.is_empty() {
                     self.attachments = attachments.clone();
                 }
             }
@@ -649,6 +847,9 @@ impl ThreadView {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> ThreadAction {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('p') {
+            return ThreadAction::OpenDirectory;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         if ctrl && key.code == KeyCode::Char('c') {
@@ -657,6 +858,9 @@ impl ThreadView {
             }
             self.composer.clear();
             return ThreadAction::None;
+        }
+        if ctrl && key.code == KeyCode::Char('o') {
+            return self.toggle_declutter();
         }
         if self.focus == Focus::Composer
             && self.slash.handle_key(key, &mut self.composer)
@@ -1134,6 +1338,11 @@ impl ThreadView {
                 }
                 true
             }
+            // The work it stands for, in place; Shift+Space folds it back.
+            Some(Row::Quiet { after, .. }) => {
+                self.expanded.insert(quiet_key(&self.data.items, after));
+                true
+            }
             Some(Row::Tool { idx, .. }) => {
                 let id = self.data.items[idx].id.clone();
                 if !self.expanded_tools.remove(&id) {
@@ -1226,11 +1435,33 @@ impl ThreadView {
         ThreadAction::Send { session_id, cmd: SendCommand::Answer { item_id, option_id } }
     }
 
+    /// Complete local launch without losing a rejected draft.
+    pub fn on_swarm_reply(&mut self, reply: Result<String, String>) {
+        assert!(self.sending, "swarm reply must follow a launch request");
+        self.sending = false;
+        match reply {
+            Ok(status) => {
+                self.composer.clear();
+                self.set_status(status);
+            }
+            Err(error) => self.set_error(error),
+        }
+    }
+
     /// Enter (or ^S with `steer`) in the composer.
     fn submit(&mut self, steer: bool) -> ThreadAction {
         let composer_text = self.composer.text();
         if (composer_text.trim().is_empty() && self.attachments.is_empty()) || self.sending {
             return ThreadAction::None;
+        }
+        if composer_text.split_whitespace().next() == Some("/swarm") {
+            if !self.attachments.is_empty() {
+                self.set_error("swarm briefs do not support attachments; remove them first");
+                return ThreadAction::None;
+            }
+            self.sending = true;
+            self.set_status("starting swarm…");
+            return ThreadAction::StartSwarm { command: composer_text };
         }
         let remember = |v: &mut Self| {
             let t = composer_text.trim().to_string();
@@ -1243,6 +1474,8 @@ impl ThreadView {
             }
             v.hist_pos = None;
             v.hist_draft.clear();
+            // Sent again: a copy that turns up now is not the failed one's.
+            v.returned = None;
         };
         match dispatch(&composer_text, &self.data) {
             Dispatch::Prompt { session_id, text } => {
@@ -1333,6 +1566,7 @@ impl ThreadView {
                 if self.compose_only && self.mode_session().is_some() {
                     v.push(("^L", t!("log")));
                 }
+                v.push(("^O", if self.data.declutter { t!("show all") } else { t!("declutter") }));
                 if !self.compose_only {
                     v.push(("PgUp", t!("scroll")));
                 }
@@ -1446,6 +1680,7 @@ pub mod fixtures {
 
     pub fn data() -> ThreadData {
         ThreadData {
+            session_statuses: Vec::new(),
             thread_id: "T1".into(),
             title: "Fix login".into(),
             agents: vec![("Atlas".into(), Some(AgentColor::Purple), axel_store::StatusState::Blocked)],
@@ -1456,6 +1691,8 @@ pub mod fixtures {
             items: items(),
             live_sessions: vec![LiveSession { id: "S1".into(), agent_name: "Atlas".into(), managed: true, started_at: 1, mode: RuntimeMode::Autopilot, host: None, last_reply_at: None }],
             last_agent_name: Some("Atlas".into()),
+            declutter: false,
+            declutter_levels: Vec::new(),
         }
     }
 }
@@ -1787,6 +2024,32 @@ mod tests {
     }
 
     #[test]
+    fn swarm_is_local_blocks_double_submit_and_preserves_failed_drafts() {
+        let mut v = ThreadView::new("T1", data());
+        let command = "/swarm nova,atlas $5 inspect the code";
+        assert_eq!(target_label(command, &v.data).as_deref(), Some("swarm"));
+        v.composer.set_text(command);
+        assert_eq!(v.handle_compose_key(key(KeyCode::Enter)), ThreadAction::StartSwarm { command: command.into() });
+        assert_eq!(v.handle_compose_key(key(KeyCode::Enter)), ThreadAction::None);
+        v.on_swarm_reply(Err("adapter missing".into()));
+        assert_eq!(v.composer.text(), command);
+        assert!(matches!(v.handle_compose_key(key(KeyCode::Enter)), ThreadAction::StartSwarm { .. }));
+        v.on_swarm_reply(Ok("swarm launched".into()));
+        assert!(v.composer.text().is_empty());
+        assert!(!v.sending);
+    }
+
+    #[test]
+    fn swarm_rejects_attachments_without_dispatching_or_losing_them() {
+        let mut v = ThreadView::new("T1", data());
+        v.composer.set_text("/swarm nova,atlas $5 inspect this");
+        v.attachments.push(PathBuf::from("report.txt"));
+        assert_eq!(v.handle_compose_key(key(KeyCode::Enter)), ThreadAction::None);
+        assert_eq!(v.attachments.len(), 1);
+        assert!(!v.sending);
+    }
+
+    #[test]
     fn composer_submit_actions_and_escape() {
         let mut v = ThreadView::new("T1", data());
         assert_eq!(v.handle_key(key(KeyCode::Enter)), ThreadAction::None, "empty composer sends nothing");
@@ -2068,6 +2331,54 @@ mod tests {
     }
 
     #[test]
+    fn a_send_that_failed_but_arrived_clears_the_text_it_gave_back() {
+        let arrived = |id: &str, text: &str| {
+            let mut d = data();
+            let mut it = item(id, ItemKind::UserMessage, ItemBody::Text(text.into()), 9_000);
+            it.agent = None;
+            d.items.push(it);
+            d
+        };
+        let fail = |v: &mut ThreadView, text: &str| {
+            type_str(v, text);
+            v.handle_key(key(KeyCode::Enter));
+            v.on_reply(Ok(SendReply::Error { message: "host unreachable: timed out".into() }));
+            assert_eq!(v.composer.text(), text);
+        };
+        // The host answered too late, but it has the message.
+        let mut v = ThreadView::new("T1", data());
+        fail(&mut v, "important prompt");
+        v.set_data(data());
+        assert_eq!(v.composer.text(), "important prompt", "not on the thread: the text stays");
+        v.set_data(arrived("u9", "important prompt"));
+        assert!(v.composer.is_empty(), "on the thread: nothing left to send");
+        assert_eq!(v.status.as_deref(), Some("sent"));
+        assert!(!v.status_is_error);
+
+        // The same words sent before the failure are not this message.
+        let mut v = ThreadView::new("T1", arrived("u9", "again"));
+        fail(&mut v, "again");
+        v.set_data(arrived("u9", "again"));
+        assert_eq!(v.composer.text(), "again");
+
+        // Text edited since is a new draft.
+        let mut v = ThreadView::new("T1", data());
+        fail(&mut v, "important prompt");
+        type_str(&mut v, " and more");
+        v.set_data(arrived("u9", "important prompt"));
+        assert_eq!(v.composer.text(), "important prompt and more");
+
+        // Sent again by hand: the second send's draft is not cleared by the first's arrival.
+        let mut v = ThreadView::new("T1", data());
+        fail(&mut v, "important prompt");
+        v.handle_key(key(KeyCode::Enter));
+        v.on_reply(Ok(SendReply::Ok));
+        type_str(&mut v, "important prompt");
+        v.set_data(arrived("u9", "important prompt"));
+        assert_eq!(v.composer.text(), "important prompt");
+    }
+
+    #[test]
     fn ctrl_s_steers_typed_text_or_the_next_queued_message() {
         let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
         let mut d = busy_data();
@@ -2218,5 +2529,89 @@ mod tests {
         v.scroll(100);
         assert_eq!(v.cursor, last);
         assert!(v.follow);
+    }
+
+    /// The fixture's turn, finished: a last message and the turn's end.
+    fn finished() -> ThreadData {
+        let mut d = fixtures::data();
+        d.items.push(fixtures::item("a2", ItemKind::AssistantMessage, ItemBody::Text("Fixed: the token was never refreshed.".into()), 9_000));
+        d.items.push(fixtures::item("e1", ItemKind::TurnEnd, ItemBody::Empty, 9_100));
+        d
+    }
+
+    #[test]
+    fn ctrl_o_declutters_the_thread_and_ctrl_o_again_brings_it_all_back() {
+        let ctrl_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        let mut v = ThreadView::new("T1", finished());
+        let items = v.data.items.clone();
+        let cluttered = v.rows();
+        assert_eq!(v.hidden(), crate::declutter::Quiet::default());
+
+        assert_eq!(v.handle_key(ctrl_o), ThreadAction::Declutter(true));
+        // Your message, one line for the work, the approval still waiting, the reply.
+        assert_eq!(
+            v.rows(),
+            vec![Row::Prose(0), Row::Quiet { after: Some(0), idxs: vec![1, 2, 3, 4, 5, 6] }, Row::Choice(7), Row::Prose(8)]
+        );
+        let hidden = v.hidden();
+        assert_eq!((hidden.hidden().updates, hidden.hidden().tool_calls), (1, 5));
+        assert_eq!(v.cursor, 3, "following: the cursor stays on the newest row");
+        assert!(v.pending_choice().is_some(), "the approval is still answerable");
+
+        assert_eq!(v.handle_key(ctrl_o), ThreadAction::Declutter(false));
+        assert_eq!(v.rows(), cluttered, "off shows exactly what it showed before");
+        assert_eq!(v.data.items, items, "switching changes no item");
+    }
+
+    #[test]
+    fn ctrl_o_works_from_the_composer_pane_with_text_typed() {
+        let mut v = ThreadView::new("T1", finished());
+        v.compose_only = true;
+        v.composer.set_text("half a thought");
+        assert_eq!(v.handle_compose_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)), ThreadAction::Declutter(true));
+        assert_eq!(v.composer.text(), "half a thought", "the draft stays");
+        assert!(v.help().iter().any(|(k, _)| *k == "^O"));
+    }
+
+    #[test]
+    fn a_quiet_line_is_keyed_by_the_row_before_it() {
+        let mut d = finished();
+        d.declutter = true;
+        let v = ThreadView::new("T1", d.clone());
+        let quiet = v.rows().into_iter().find(|r| matches!(r, Row::Quiet { .. })).unwrap();
+        assert_eq!(quiet.key(&v.data.items), "quiet:u1");
+        // More hidden work arrives: the same line, grown.
+        d.items.insert(2, fixtures::tool("t0", "Read Cargo.toml", "read", 2_500));
+        let v = ThreadView::new("T1", d.clone());
+        let grown = v.rows().into_iter().find(|r| matches!(r, Row::Quiet { .. })).unwrap();
+        assert_eq!(grown.key(&v.data.items), "quiet:u1");
+        // The top of the window has nothing before it.
+        d.items.remove(0);
+        let v = ThreadView::new("T1", d);
+        assert_eq!(v.rows()[0].key(&v.data.items), "quiet:top");
+    }
+
+    #[test]
+    fn space_on_a_quiet_line_opens_the_work_in_place_and_shift_space_folds_it_back() {
+        let mut d = finished();
+        d.declutter = true;
+        let mut v = ThreadView::new("T1", d);
+        v.handle_key(key(KeyCode::Tab)); // timeline focus
+        v.cursor = 1;
+        assert!(matches!(v.current_row(), Some(Row::Quiet { .. })));
+        v.handle_key(key(KeyCode::Char(' ')));
+        // The interim message and its run of tool calls, where the line was.
+        assert_eq!(v.rows(), vec![Row::Prose(0), Row::Prose(1), Row::Fold(vec![2, 3, 4, 5, 6]), Row::Choice(7), Row::Prose(8)]);
+        v.handle_key(shift_space());
+        assert!(matches!(v.rows()[1], Row::Quiet { .. }));
+    }
+
+    #[test]
+    fn held_back_is_an_agents_work_in_one_stretch_whether_or_not_declutter_is_on() {
+        let d = finished(); // declutter off
+        let ids = |items: Vec<ThreadItem>| items.into_iter().map(|it| it.id).collect::<Vec<_>>();
+        assert_eq!(ids(ThreadView::held_back(&d, "u1", "atlas")), ["a1", "t1", "t2", "t3", "t4", "t5"]);
+        assert!(ThreadView::held_back(&d, "u1", "nova").is_empty(), "nothing of an agent that wasn't there");
+        assert!(ThreadView::held_back(&d, "gone", "atlas").is_empty(), "a stretch that left the window");
     }
 }

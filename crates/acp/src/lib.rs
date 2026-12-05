@@ -1,30 +1,39 @@
-//! axel-acp: the managed runtime.
-//!
-//! Axel drives a coding harness over **ACP** (Agent Client Protocol, JSON-RPC
-//! over stdio) and owns the conversation.  [`run_host`] hosts one managed
-//! session: it spawns the adapter ([`adapter_command`]), creates the ACP
-//! session, serves commands on a unix socket ([`socket`]), answers permission
-//! requests by [`policy`], projects every `session/update` into
-//! `conversation_items` in the store, records a signed `turn` per completed
-//! prompt, logs every frame, and prints one coloured line per event to the
-//! host pane.  See docs/DESIGN.md "Managed runtime (ACP)" and
-//! docs/CONTRACTS.md "axel-acp".
+//! ACP transport and optional managed Axel host.
+//! Disable default features to embed the headless transport without the store or Rex.
 
+pub mod headless;
+pub use agent_client_protocol as protocol;
+
+#[cfg(feature = "managed")]
 mod adapter;
+#[cfg(feature = "managed")]
 mod agent_rpc;
 mod exe;
+#[cfg(feature = "managed")]
 pub mod claude;
+#[cfg(feature = "managed")]
 pub mod codex;
+#[cfg(feature = "managed")]
 pub mod attach;
+#[cfg(feature = "managed")]
 pub mod catchup;
+#[cfg(feature = "managed")]
 pub mod checkpoint;
+#[cfg(feature = "managed")]
 mod host;
+#[cfg(feature = "managed")]
 pub mod log;
+#[cfg(feature = "managed")]
 pub mod policy;
+#[cfg(feature = "managed")]
 pub mod socket;
+#[cfg(feature = "managed")]
 pub mod usage;
+#[cfg(feature = "managed")]
 mod transport;
 
+#[cfg(feature = "managed")]
 pub use adapter::{adapter_command, env_var_name, shell_split};
 pub use exe::self_exe;
+#[cfg(feature = "managed")]
 pub use host::{HostConfig, McpStdio, resolve_model, run_host};

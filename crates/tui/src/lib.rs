@@ -17,6 +17,7 @@ mod stream;
 mod updates;
 pub use updates::start as start_update_check;
 pub mod dashboard;
+pub mod declutter;
 pub mod diff;
 mod glue;
 pub mod inbox;
@@ -44,7 +45,7 @@ pub enum PromptSize {
     /// The full launch form, which takes most of the layer.
     Form,
 }
-pub use stream::{RedirectInputFn, StreamInput, run_stream};
+pub use stream::{RedirectInputFn, StreamInput, activity_text, run_stream};
 pub use thread::{SendCommand, SendReply};
 pub use util::{relative_time, slugify};
 
@@ -123,6 +124,9 @@ pub type OpenThreadFn<'a> = dyn Fn(&str) -> anyhow::Result<()> + 'a;
 /// `summon(thread_id, agent_name, text, attachments) -> session_id`.
 pub type SummonFn<'a> = dyn Fn(&str, &str, &str, &[PathBuf]) -> anyhow::Result<String> + 'a;
 
+/// Launch a composer swarm on a thread and return its status.
+pub type StartSwarmFn<'a> = dyn Fn(&str, &str) -> anyhow::Result<String> + 'a;
+
 /// Everything the UI needs from the outside world.
 pub struct Deps<'a> {
     pub store: &'a axel_store::Store,
@@ -150,8 +154,12 @@ pub struct Deps<'a> {
     pub manage_thread: Option<&'a ManageThreadFn<'a>>,
     /// Open the thread controls pane for a thread (Ctrl+D in the composer).
     pub open_controls: Option<&'a dyn Fn(&str)>,
+    /// Start a research swarm from a composer command; return launch status.
+    pub start_swarm: Option<&'a StartSwarmFn<'a>>,
     /// Open a floating terminal in the thread's workspace (Ctrl+T).
     pub open_terminal: Option<&'a OpenThreadFn<'a>>,
+    /// Open the thread's current worktree or project in the system file manager.
+    pub open_directory: Option<&'a OpenThreadFn<'a>>,
 }
 
 /// Run the TUI until the user launches a thread, focuses one, or quits.

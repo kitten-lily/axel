@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use axel_i18n::t;
-use axel_store::{AgentColor, ThreadState};
+use axel_store::{AgentColor, Declutter, ThreadState};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -48,6 +48,99 @@ pub struct ManageData {
     pub hosts: Vec<String>,
     /// What just happened, for the footer.
     pub note: Option<String>,
+    /// The thread's declutter state (RFD 0008); `None` offers no Declutter row.
+    pub declutter: Option<DeclutterData>,
+}
+
+/// Where the level a thread shows an agent at comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LevelSource {
+    /// Nobody set one: [`Declutter::default`].
+    Default,
+    /// The agent's own, on every thread.
+    Agent,
+    /// This thread's: stepped here, or the agent was addressed by name.
+    Thread,
+}
+
+impl LevelSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            LevelSource::Default => t!("default"),
+            LevelSource::Agent => t!("its own"),
+            LevelSource::Thread => t!("this thread"),
+        }
+    }
+}
+
+/// One agent in the declutter step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeclutterRow {
+    pub agent: String,
+    pub color: Option<AgentColor>,
+    pub level: Declutter,
+    pub source: LevelSource,
+    /// What it last said in the newest stretch a decluttered thread hides,
+    /// in full; `None` when it said nothing there.
+    pub said: Option<String>,
+    /// What its tool calls there did, when it said nothing.
+    pub did: Option<String>,
+    /// How much of it that stretch hides, by kind.
+    pub hidden: crate::declutter::Hidden,
+}
+
+/// What a level shows of an agent, and what it hides, in the words the
+/// counts use.  Two short lines: the pane is narrow.
+pub fn level_legend(level: Declutter) -> (String, String) {
+    match level {
+        Declutter::Everything => (t!("shows everything").into(), t!("hides nothing").into()),
+        Declutter::Outcomes => (t!("shows replies to you, reports to other agents").into(), t!("hides updates, agent messages, tool calls").into()),
+        Declutter::Replies => (t!("shows replies to you").into(), t!("hides reports to other agents, updates, agent messages, tool calls").into()),
+    }
+}
+
+/// What the declutter step shows: the switch, and every agent on the thread.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeclutterData {
+    pub on: bool,
+    /// How much a decluttered thread hides over the whole window, by kind.
+    pub hidden: crate::declutter::Hidden,
+    pub rows: Vec<DeclutterRow>,
+}
+
+/// The declutter step's data for a thread: each agent's level with where
+/// `source_of(agent name)` says it comes from, and its newest held-back
+/// work, read as the thread would hold it back if decluttered now.
+pub fn declutter_data(thread: &crate::model::ThreadData, source_of: impl Fn(&str) -> LevelSource) -> DeclutterData {
+    let mut as_decluttered = thread.clone();
+    as_decluttered.declutter = true;
+    let view = crate::thread::ThreadView::new(&thread.thread_id, as_decluttered);
+    let items = &view.data.items;
+    let newest = view.activity().map(|(_, q)| q).unwrap_or_default();
+    let rows = thread
+        .agents
+        .iter()
+        .map(|(name, color, _)| {
+            let held = newest.agents.iter().find(|a| a.name.eq_ignore_ascii_case(name));
+            let said = held.and_then(|a| a.last_message).and_then(|i| match &items[i].body {
+                crate::model::ItemBody::Text(t) => Some(crate::view::thread_view::clean_text(t)),
+                _ => None,
+            });
+            // With nothing said, what its tool calls did stands in; the pane
+            // cuts the line to its own width.
+            let did = held.filter(|_| said.is_none()).map(|a| crate::view::thread_view::held_text(items, a, usize::MAX).0).filter(|d| !d.is_empty());
+            DeclutterRow {
+                agent: name.clone(),
+                color: *color,
+                level: crate::declutter::level_of(thread, name),
+                source: source_of(name),
+                said,
+                did,
+                hidden: held.map(|a| a.hidden).unwrap_or_default(),
+            }
+        })
+        .collect();
+    DeclutterData { on: thread.declutter, hidden: view.hidden().hidden(), rows }
 }
 
 impl Default for ManageData {
@@ -69,6 +162,7 @@ impl Default for ManageData {
             agents: Vec::new(),
             hosts: Vec::new(),
             note: None,
+            declutter: None,
         }
     }
 }
@@ -133,6 +227,8 @@ pub enum Action {
     Stop,
     StopAgent,
     Rename,
+    /// What a decluttered thread shows of each agent (RFD 0008).
+    Declutter,
     /// Everything ends, nobody restarts: the next message starts from scratch.
     HardReset,
 }
@@ -149,6 +245,7 @@ impl Action {
             Action::Stop => 'x',
             Action::StopAgent => 't',
             Action::Rename => 'n',
+            Action::Declutter => 'd',
             Action::HardReset => 'h',
         }
     }
@@ -164,6 +261,7 @@ impl Action {
             Action::Stop => "stop",
             Action::StopAgent => "agents",
             Action::Rename => "rename",
+            Action::Declutter => "declutter",
             Action::HardReset => "hard_reset",
         }
     }
@@ -178,6 +276,7 @@ impl Action {
             Action::Stop => t!("Stop all"),
             Action::StopAgent => t!("Agents"),
             Action::Rename => t!("Rename"),
+            Action::Declutter => t!("Declutter"),
             Action::HardReset => t!("Hard reset"),
         }
     }
@@ -208,6 +307,21 @@ pub enum Outcome {
     Rename(String),
     /// End every session and relaunch the panes; no agent, no recap.
     HardReset,
+    /// Switch declutter on or off for the thread.
+    Declutter(bool),
+    /// Show `agent` at `level` on this thread; `None` goes back to its own.
+    Level { agent: String, level: Option<Declutter> },
+    /// Make `level` the agent's own, on every thread.
+    DefaultLevel { agent: String, level: Declutter },
+    /// Every agent back to its own level on this thread.
+    ResetLevels,
+}
+
+impl Outcome {
+    /// A change made in the declutter step: the pane stays on that step.
+    pub fn is_declutter(&self) -> bool {
+        matches!(self, Outcome::Declutter(_) | Outcome::Level { .. } | Outcome::DefaultLevel { .. } | Outcome::ResetLevels)
+    }
 }
 
 /// Where the pane is: the menu, or a step of an action.
@@ -222,6 +336,8 @@ pub enum Step {
     /// `y` to go ahead.
     Confirm(Outcome),
     Rename(String),
+    /// The declutter step: the switch and each agent's level, `idx` selected.
+    Declutter { idx: usize },
 }
 
 #[derive(Clone, Debug)]
@@ -234,6 +350,19 @@ pub struct ManageView {
 impl ManageView {
     pub fn new(data: ManageData) -> Self {
         ManageView { data, cursor: 0, step: Step::Menu }
+    }
+
+    /// A declutter change was carried out: show the step's data as it is
+    /// now (kept as it was when it couldn't be read again) and say what
+    /// happened.  The selection stays on an agent that is still there.
+    pub fn apply_declutter(&mut self, fresh: Option<DeclutterData>, note: String) {
+        if fresh.is_some() {
+            self.data.declutter = fresh;
+        }
+        self.data.note = (!note.is_empty()).then_some(note);
+        if let (Step::Declutter { idx }, Some(d)) = (&self.step, &self.data.declutter) {
+            self.step = Step::Declutter { idx: (*idx).min(d.rows.len().saturating_sub(1)) };
+        }
     }
 
     /// The rows of the menu, for this thread as it is.
@@ -252,6 +381,9 @@ impl ManageView {
         if !self.data.agents.is_empty() { out.push(Action::StopAgent); }
         if self.data.sessions.iter().any(|s| s.live) { out.push(Action::Stop); }
         out.push(Action::Rename);
+        if self.data.declutter.is_some() {
+            out.push(Action::Declutter);
+        }
         out.push(Action::HardReset);
         out
     }
@@ -269,6 +401,10 @@ impl ManageView {
             Action::Stop if self.live_count() == 1 => t!("end 1 live session").into(),
             Action::Stop => t!("end {n} live sessions", n = self.live_count()),
             Action::Rename => t!("change the title (the window follows)").into(),
+            Action::Declutter => match &self.data.declutter {
+                Some(d) if d.on => t!("on, hiding {what}: choose what shows of each agent", what = hiding(&d.hidden)),
+                _ => t!("off: switch it on, and choose what shows of each agent").into(),
+            },
             Action::HardReset => t!("end every session and relaunch the panes; no agent, no recap: the next message starts from scratch").into(),
         }
     }
@@ -323,7 +459,43 @@ impl ManageView {
                 _ => None,
             },
             Step::Rename(text) => self.rename_key(key.code, text),
+            Step::Declutter { idx } => self.declutter_key(key.code, idx),
         }
+    }
+
+    /// Keys of the declutter step.  Every change goes to the caller at once
+    /// (none is destructive), and the pane stays on the step.
+    fn declutter_key(&mut self, code: KeyCode, idx: usize) -> Option<Outcome> {
+        let Some(d) = &self.data.declutter else {
+            self.step = Step::Menu;
+            return None;
+        };
+        let last = d.rows.len().saturating_sub(1);
+        let row = d.rows.get(idx);
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') => self.step = Step::Menu,
+            KeyCode::Up | KeyCode::Char('k') => self.step = Step::Declutter { idx: idx.saturating_sub(1) },
+            KeyCode::Down | KeyCode::Char('j') => self.step = Step::Declutter { idx: (idx + 1).min(last) },
+            KeyCode::Char('o') => return Some(Outcome::Declutter(!d.on)),
+            KeyCode::Char('r') => return Some(Outcome::ResetLevels),
+            // Space: the next level, for this thread only.
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                let row = row?;
+                let level = match row.level {
+                    Declutter::Everything => Declutter::Outcomes,
+                    Declutter::Outcomes => Declutter::Replies,
+                    Declutter::Replies => Declutter::Everything,
+                };
+                return Some(Outcome::Level { agent: row.agent.clone(), level: Some(level) });
+            }
+            KeyCode::Char('u') => return Some(Outcome::Level { agent: row?.agent.clone(), level: None }),
+            KeyCode::Char('p') => {
+                let row = row?;
+                return Some(Outcome::DefaultLevel { agent: row.agent.clone(), level: row.level });
+            }
+            _ => {}
+        }
+        None
     }
 
     fn menu_key(&mut self, code: KeyCode) -> Option<Outcome> {
@@ -421,6 +593,7 @@ impl ManageView {
             Action::Archive => self.step = Step::Confirm(Outcome::Archive),
             Action::Stop => self.step = Step::Confirm(Outcome::Stop),
             Action::Rename => self.step = Step::Rename(self.data.title.clone()),
+            Action::Declutter => self.step = Step::Declutter { idx: 0 },
             Action::HardReset => self.step = Step::Confirm(Outcome::HardReset),
         }
     }
@@ -457,10 +630,15 @@ pub fn render(frame: &mut Frame, v: &ManageView) {
     let mut rows = Rows { frame, area, y: area.y };
     render_title(&mut rows, d, width);
     rows.push(Line::from(Span::styled("─".repeat(width), theme::dim())));
-    render_sessions(&mut rows, d, width);
-    render_totals(&mut rows, d, width);
-    rows.push(Line::from(Span::styled("─".repeat(width), theme::dim())));
-    render_step(&mut rows, v, width);
+    if let (Step::Declutter { idx }, Some(declutter)) = (&v.step, &d.declutter) {
+        // The step has the pane: the sessions table gives its rows to the agents.
+        render_declutter(&mut rows, v, declutter, *idx, width);
+    } else {
+        render_sessions(&mut rows, d, width);
+        render_totals(&mut rows, d, width);
+        rows.push(Line::from(Span::styled("─".repeat(width), theme::dim())));
+        render_step(&mut rows, v, width);
+    }
     // The footer owns its row, whatever the menu left there.
     let mut footer = footer_line(v);
     let footer_width = footer.width();
@@ -629,6 +807,75 @@ fn render_totals(rows: &mut Rows, d: &ManageData, width: usize) {
     rows.push(Line::from(spans));
 }
 
+/// What a decluttered thread is hiding, in words: the kinds and how many,
+/// or that there is nothing of those kinds to hide.
+fn hiding(h: &crate::declutter::Hidden) -> String {
+    if h.is_empty() { t!("nothing yet").to_string() } else { h.label() }
+}
+
+/// The declutter step: the switch, every agent with its level and where it
+/// comes from, what the selected agent's level shows and hides, and what it
+/// last said in the work a decluttered thread hides.
+fn render_declutter(rows: &mut Rows, v: &ManageView, d: &DeclutterData, idx: usize, width: usize) {
+    let state = if d.on { t!("on · hiding {what}", what = hiding(&d.hidden)) } else { t!("off · the thread shows everything").to_string() };
+    rows.push(Line::from(vec![
+        Span::styled(format!("{}  ", t!("Declutter")), theme::accent_bold()),
+        Span::styled(ellipsize(&state, width.saturating_sub(text_width(t!("Declutter")) + 2)), if d.on { theme::accent() } else { theme::dim() }),
+    ]));
+    // What the last change did, where the eye already is.
+    rows.push(Line::from(Span::styled(v.data.note.clone().unwrap_or_default(), theme::accent())));
+    let name_w = d.rows.iter().map(|r| text_width(&r.agent)).max().unwrap_or(0);
+    let level_w = Declutter::ALL.iter().map(|l| text_width(l.as_str())).max().unwrap_or(0);
+    let source_w = [LevelSource::Default, LevelSource::Agent, LevelSource::Thread].iter().map(|s| text_width(s.label())).max().unwrap_or(0);
+    for (i, r) in d.rows.iter().enumerate() {
+        let sel = i == idx;
+        let lead = 2 + name_w + 2 + level_w + 2 + source_w + 2;
+        let room = width.saturating_sub(lead);
+        // The latest stretch of this agent: how much of it is hidden, by
+        // kind, then what it last said or did there.  The counts are kept
+        // whole; the words give way.
+        let counts = r.hidden.label();
+        let words = r.said.as_deref().map(crate::view::thread_view::one_line).or_else(|| r.did.clone());
+        let latest = match (counts.is_empty(), words) {
+            (true, _) if r.level == Declutter::Everything => t!("latest work shows in full").to_string(),
+            (true, _) => t!("latest work: no updates or tool calls").to_string(),
+            (false, Some(words)) => {
+                let lead = t!("hiding {what}", what = counts);
+                let words_room = room.saturating_sub(text_width(&lead) + 3);
+                if words_room < 8 { lead } else { format!("{lead} · {}", ellipsize(&words, words_room)) }
+            }
+            (false, None) => t!("hiding {what}", what = counts),
+        };
+        rows.push(Line::from(vec![
+            Span::styled(if sel { "› " } else { "  " }, theme::accent()),
+            Span::styled(pad_end(&r.agent.to_lowercase(), name_w + 2), Style::default().fg(theme::agent_color(r.color)).add_modifier(if sel { ratatui::style::Modifier::BOLD } else { ratatui::style::Modifier::empty() })),
+            Span::styled(pad_end(r.level.as_str(), level_w + 2), if sel { theme::accent_bold() } else { theme::bold() }),
+            Span::styled(pad_end(r.source.label(), source_w + 2), theme::dim()),
+            Span::styled(ellipsize(&latest, room), if sel { Style::default() } else { theme::dim() }),
+        ]));
+    }
+    let Some(r) = d.rows.get(idx) else { return };
+    // The selected agent's level, spelled out in the kinds the counts use.
+    rows.push(Line::default());
+    let (shows, hides) = level_legend(r.level);
+    let lead = format!("{}: ", r.level.as_str());
+    let room = width.saturating_sub(text_width(&lead));
+    rows.push(Line::from(vec![Span::styled(lead.clone(), theme::bold()), Span::styled(ellipsize(&shows, room), theme::dim())]));
+    rows.push(Line::from(vec![Span::raw(" ".repeat(text_width(&lead))), Span::styled(ellipsize(&hides, room), theme::dim())]));
+    // And the selected agent, opened: its latest hidden update, as far as the pane goes.
+    let Some(said) = &r.said else { return };
+    rows.push(Line::default());
+    rows.push(Line::from(Span::styled(t!("{agent}'s latest hidden message:", agent = r.agent.to_lowercase()), theme::dim())));
+    // Leave the footer its row.
+    let left = usize::from((rows.area.y + rows.area.height).saturating_sub(rows.y)).saturating_sub(1);
+    let lines: Vec<String> = said.lines().flat_map(|l| crate::view::thread_view::wrap(l, width.saturating_sub(2))).collect();
+    let cut = lines.len() > left;
+    for (n, line) in lines.iter().take(left).enumerate() {
+        let text = if cut && n + 1 == left { format!("{}…", ellipsize(line, width.saturating_sub(3))) } else { line.clone() };
+        rows.push(Line::from(Span::raw(format!("  {text}"))));
+    }
+}
+
 /// The menu, or the step in progress.
 fn render_step(rows: &mut Rows, v: &ManageView, width: usize) {
     let pick = |sel: bool, text: String| Line::from(Span::styled(format!("{} {text}", if sel { "›" } else { " " }), if sel { theme::accent_bold() } else { Style::default() }));
@@ -687,6 +934,7 @@ fn footer_line(v: &ManageView) -> Line<'static> {
         }
         Step::Rename(text) => Line::from(vec![Span::styled(format!("{} ", t!("title:")), theme::accent()), Span::raw(text.clone()), Span::styled("▏", theme::accent())]),
         Step::PickAgent { .. } | Step::PickHost { .. } | Step::AgentActions { .. } => Line::from(Span::styled(t!("↑↓ choose  ⏎ pick  Esc back"), theme::dim())),
+        Step::Declutter { .. } => Line::from(Span::styled(t!("↑↓ agent  Space level  u unset  p make default  r reset  o on/off  Esc"), theme::dim())),
         Step::Menu => match &v.data.note {
             Some(n) => Line::from(Span::styled(n.clone(), theme::accent())),
             None => Line::from(Span::styled(t!("↑↓ choose  ⏎ go  Esc close"), theme::dim())),
@@ -709,12 +957,26 @@ pub fn confirm_question(o: &Outcome) -> String {
         Outcome::RemoveAgent { agent } => t!("stop {agent} and remove it from this thread? Its history is kept.", agent = agent),
         Outcome::Rename(title) => t!("rename to {title}?", title = title),
         Outcome::HardReset => t!("hard reset: end every session, relaunch the panes, start nobody; the conversation is not carried over?").into(),
-        Outcome::Close => String::new(),
+        // Declutter changes are a view's: carried out without asking.
+        Outcome::Close | Outcome::Declutter(_) | Outcome::Level { .. } | Outcome::DefaultLevel { .. } | Outcome::ResetLevels => String::new(),
     }
 }
 
+/// Carries out a change made in the declutter step while the pane stays
+/// up: the step's data as it is afterwards (`None` when it couldn't be read
+/// again), and the line that says what happened.
+pub type DeclutterFn<'a> = dyn FnMut(&Outcome) -> (Option<DeclutterData>, String) + 'a;
+
 /// Run the pane until it has something for the caller.
 pub fn run_manage(data: ManageData) -> Result<Outcome> {
+    run_manage_with(data, &mut |_| (None, String::new()))
+}
+
+/// Run the pane until it has something for the caller.  A change made in
+/// the declutter step ([`Outcome::is_declutter`]) never leaves the pane:
+/// `on_declutter` carries it out and the step redraws, so stepping through
+/// levels is as quick as moving the cursor.
+pub fn run_manage_with(data: ManageData, on_declutter: &mut DeclutterFn<'_>) -> Result<Outcome> {
     let mut v = ManageView::new(data);
     let mut terminal = ratatui::init();
     let result = (|| -> Result<Outcome> {
@@ -724,7 +986,11 @@ pub fn run_manage(data: ManageData) -> Result<Outcome> {
                 && let Event::Key(key) = event::read()?
                 && let Some(out) = v.handle_key(key)
             {
-                return Ok(out);
+                if !out.is_declutter() {
+                    return Ok(out);
+                }
+                let (fresh, note) = on_declutter(&out);
+                v.apply_declutter(fresh, note);
             }
         }
     })();
@@ -762,6 +1028,7 @@ mod tests {
             agents: vec!["opus".into(), "fable".into()],
             hosts: vec!["mini".into()],
             note: None,
+            declutter: None,
         }
     }
 
@@ -848,5 +1115,95 @@ mod tests {
         term.draw(|f| render(f, &v)).unwrap();
         let row: String = (0..44).map(|x| term.backend().buffer()[(x, 3)].symbol().to_string()).collect();
         assert!(row.contains("tokens") && row.contains("cost") && row.contains("ctx") && !row.contains("turns"), "{row:?}");
+    }
+
+    fn decluttered() -> ManageData {
+        let row = |agent: &str, level, source, said: Option<&str>, hidden| DeclutterRow {
+            agent: agent.into(),
+            color: None,
+            level,
+            source,
+            said: said.map(str::to_string),
+            did: None,
+            hidden,
+        };
+        let none = crate::declutter::Hidden::default();
+        let sols = crate::declutter::Hidden { updates: 8, reports: 1, agent_messages: 0, tool_calls: 14 };
+        ManageData {
+            declutter: Some(DeclutterData {
+                on: true,
+                hidden: crate::declutter::Hidden { updates: 30, reports: 4, agent_messages: 6, tool_calls: 200 },
+                rows: vec![
+                    row("atlas", Declutter::Outcomes, LevelSource::Default, None, none),
+                    row("nova", Declutter::Replies, LevelSource::Agent, Some("All green.\nThe flaky test is gone."), sols),
+                ],
+            }),
+            ..data()
+        }
+    }
+
+    #[test]
+    fn d_opens_the_declutter_step_only_when_the_thread_has_declutter_data() {
+        let mut v = ManageView::new(data());
+        assert!(!v.actions().contains(&Action::Declutter), "the web controls load none");
+        v.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(v.step, Step::Menu);
+
+        let mut v = ManageView::new(decluttered());
+        assert!(v.actions().contains(&Action::Declutter));
+        assert!(v.describe(Action::Declutter).contains("30 updates"), "{}", v.describe(Action::Declutter));
+        v.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(v.step, Step::Declutter { idx: 0 });
+    }
+
+    #[test]
+    fn the_declutter_step_changes_levels_without_asking_and_stays_open() {
+        let mut v = ManageView::new(decluttered());
+        v.step = Step::Declutter { idx: 0 };
+        assert_eq!(v.handle_key(key(KeyCode::Char('o'))), Some(Outcome::Declutter(false)));
+        assert_eq!(v.handle_key(key(KeyCode::Char(' '))), Some(Outcome::Level { agent: "atlas".into(), level: Some(Declutter::Replies) }));
+        v.handle_key(key(KeyCode::Down));
+        v.handle_key(key(KeyCode::Down)); // stops at the last agent
+        assert_eq!(v.step, Step::Declutter { idx: 1 });
+        assert_eq!(v.handle_key(key(KeyCode::Char(' '))), Some(Outcome::Level { agent: "nova".into(), level: Some(Declutter::Everything) }));
+        assert_eq!(v.handle_key(key(KeyCode::Char('u'))), Some(Outcome::Level { agent: "nova".into(), level: None }));
+        assert_eq!(v.handle_key(key(KeyCode::Char('p'))), Some(Outcome::DefaultLevel { agent: "nova".into(), level: Declutter::Replies }));
+        assert_eq!(v.handle_key(key(KeyCode::Char('r'))), Some(Outcome::ResetLevels));
+        assert_eq!(v.step, Step::Declutter { idx: 1 }, "every change leaves the step open");
+        for o in [Outcome::Declutter(true), Outcome::ResetLevels, Outcome::Level { agent: "nova".into(), level: None }] {
+            assert!(o.is_declutter() && confirm_question(&o).is_empty());
+        }
+        assert!(!Outcome::Settle.is_declutter());
+        assert_eq!(v.handle_key(key(KeyCode::Esc)), None);
+        assert_eq!(v.step, Step::Menu);
+        // A change carried out while the pane is up: the fresh data, the
+        // note, and the selection kept on an agent that is still there.
+        v.step = Step::Declutter { idx: 1 };
+        let mut fewer = decluttered().declutter.unwrap();
+        fewer.rows.pop();
+        v.apply_declutter(Some(fewer), "nova: back to its own level".into());
+        assert_eq!((v.step.clone(), v.data.note.as_deref()), (Step::Declutter { idx: 0 }, Some("nova: back to its own level")));
+        // Data that couldn't be read again leaves what was there.
+        v.apply_declutter(None, String::new());
+        assert_eq!((v.data.declutter.as_ref().map(|d| d.rows.len()), v.data.note.clone()), (Some(1), None));
+    }
+
+    #[test]
+    fn the_declutter_step_says_what_is_hidden_by_kind_and_what_the_level_means() {
+        let mut v = ManageView::new(decluttered());
+        v.step = Step::Declutter { idx: 1 };
+        v.data.note = Some("nova: replies on every thread".into());
+        let mut terminal = Terminal::new(TestBackend::new(110, 18)).unwrap();
+        terminal.draw(|f| render(f, &v)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let text: Vec<String> = (0..18).map(|y| (0..110).map(|x| buf[(x, y)].symbol()).collect::<String>().trim_end().to_string()).collect();
+        let all = text.join("\n");
+        assert!(all.contains("Declutter  on · hiding 30 updates · 4 reports · 6 agent messages · 200 tool calls"), "{all}");
+        assert!(all.contains("nova: replies on every thread"), "the last change, under the header: {all}");
+        assert!(all.contains("  atlas  outcomes    default      latest work: no updates or tool calls"), "{all}");
+        assert!(all.contains("› nova   replies     its own      hiding 8 updates · 1 report · 14 tool calls · All green. …"), "{all}");
+        assert!(all.contains("replies: shows replies to you\n         hides reports to other agents, updates, agent messages, tool calls"), "{all}");
+        assert!(all.contains("nova's latest hidden message:") && all.contains("  All green.") && all.contains("  The flaky test is gone."), "{all}");
+        assert!(text[17].contains("Space level"), "the footer keeps its keys: {all}");
     }
 }

@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-pub use axel_store::{AgentColor, Harness, RuntimeMode, StatusState};
+pub use axel_store::{AgentColor, Declutter, Harness, RuntimeMode, StatusState};
 
 /// A project the "Where?" step can pick.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -330,10 +330,17 @@ pub struct ThreadData {
     pub items: Vec<ThreadItem>,
     /// Newest first.
     pub live_sessions: Vec<LiveSession>,
+    /// Stored activity details for the live sessions on this thread.
+    pub session_statuses: Vec<axel_store::Status>,
     /// Name of the agent of the most recent session (live or not), for summon fallback.
     pub last_agent_name: Option<String>,
     /// Every local agent (name, colour): what an `@name` in the composer can summon.
     pub known_agents: Vec<(String, Option<AgentColor>)>,
+    /// Whether the thread is shown decluttered (RFD 0008): ^O in the composer.
+    pub declutter: bool,
+    /// What a decluttered thread shows of each agent the owner set a level
+    /// for, by name; everyone else is at [`Declutter::default`].
+    pub declutter_levels: Vec<(String, Declutter)>,
 }
 
 /// What the usage pane shows: spend per agent and per thread, over the last

@@ -10,43 +10,72 @@ name = "fake_acp_agent"
 path = "src/bin/fake_acp_agent.rs"
 test = false
 doc = false
+required-features = ["managed"]
 
 [[bin]]
 name = "fake_claude"
 path = "src/bin/fake_claude.rs"
 test = false
 doc = false
+required-features = ["managed"]
 
 [[bin]]
 name = "claude_acp"
 path = "src/bin/claude_acp.rs"
 test = false
 doc = false
+required-features = ["managed"]
 
 [[bin]]
 name = "fake_codex"
 path = "src/bin/fake_codex.rs"
 test = false
 doc = false
+required-features = ["managed"]
 
 [[bin]]
 name = "codex_acp"
 path = "src/bin/codex_acp.rs"
 test = false
 doc = false
+required-features = ["managed"]
+
+[features]
+default = ["managed"]
+managed = [
+    "dep:axel-i18n", "dep:axel-identity", "dep:axel-rex", "dep:axel-store",
+    "dep:anyhow", "dep:serde", "dep:serde_json", "dep:chrono", "dep:base64",
+    "dep:tempfile", "tokio/net", "tokio/fs",
+]
 
 [dependencies]
-axel-i18n.workspace = true
-axel-identity.workspace = true
-axel-rex.workspace = true
-axel-store.workspace = true
+axel-i18n = { workspace = true, optional = true }
+axel-identity = { workspace = true, optional = true }
+axel-rex = { workspace = true, optional = true }
+axel-store = { workspace = true, optional = true }
 agent-client-protocol = { version = "3", features = ["unstable_end_turn_token_usage"] }
-anyhow.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-tokio = { workspace = true, features = ["net", "fs"] }
+anyhow = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tokio.workspace = true
 futures = "0.3"
-chrono.workspace = true
-base64.workspace = true
+chrono = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
 libc.workspace = true
-tempfile.workspace = true
+tempfile = { workspace = true, optional = true }
+
+[[test]]
+name = "claude_acp"
+required-features = ["managed"]
+
+[[test]]
+name = "codex_acp"
+required-features = ["managed"]
+
+[[test]]
+name = "host"
+required-features = ["managed"]
+
+[[test]]
+name = "host_adapter_override"
+required-features = ["managed"]

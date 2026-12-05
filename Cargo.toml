@@ -17,6 +17,7 @@ axel-config = { path = "crates/config" }
 axel-store = { path = "crates/store" }
 axel-rex = { path = "crates/rex" }
 axel-tui = { path = "crates/tui" }
+axel-core = { path = "crates/core" }
 axel-acp = { path = "crates/acp" }
 axel-mcp = { path = "crates/mcp" }
 axel-i18n = { path = "crates/i18n" }

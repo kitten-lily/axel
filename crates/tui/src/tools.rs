@@ -456,6 +456,12 @@ impl Splitter {
     /// The lines after the current one up to `delim`, leaving `i` on the
     /// newline that ends the delimiter's line (or at the end).
     fn heredoc_body(&mut self, delim: &str) -> String {
+        assert!(self.i <= self.chars.len(), "heredoc cursor stays within the input");
+        // A prior body may consume the rest of a truncated or streaming command.
+        if self.i == self.chars.len() {
+            return String::new();
+        }
+        assert_eq!(self.chars[self.i], '\n', "heredoc bodies begin after a line");
         let mut body = String::new();
         self.i += 1;
         loop {
@@ -1294,6 +1300,26 @@ mod tests {
 
     fn cmd(c: &str) -> String {
         describe_line(&format!("`{c}`"), Some("execute"), &json!({ "command": c }))
+    }
+
+    #[test]
+    fn incomplete_multiple_heredocs_never_slice_past_the_input() {
+        let commands = split("cat <<FIRST; cat <<SECOND\npartial body");
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0].heredoc.as_deref(), Some("partial body"));
+        assert_eq!(commands[1].heredoc.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn streamed_heredoc_prefixes_render_without_panicking() {
+        let text = "cat <<FIRST; python3 - <<'SECOND'\nπ🙂\nFIRST\nprint('done')\nSECOND\necho ready";
+        for end in text.char_indices().map(|(at, _)| at).chain(std::iter::once(text.len())) {
+            let _description = cmd(&text[..end]);
+        }
+        let commands = split(text);
+        assert_eq!(commands[0].heredoc.as_deref(), Some("π🙂\n"));
+        assert_eq!(commands[1].heredoc.as_deref(), Some("print('done')\n"));
+        assert_eq!(commands[2].words, ["echo", "ready"]);
     }
 
     /// Commands from real threads, and what each should say.

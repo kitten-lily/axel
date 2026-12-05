@@ -180,6 +180,24 @@ str_enum! {
     Effort { Low => "low", Medium => "medium", High => "high", Xhigh => "xhigh", Max => "max" }
 }
 
+str_enum! {
+    /// What a decluttered thread still shows of one agent (RFD 0008).  The
+    /// owner's own messages, pending and answered requests and errors show
+    /// at every level.
+    #[derive(Default)]
+    Declutter {
+        /// Everything, as with declutter off.
+        Everything => "everything",
+        /// What each finished turn came to: its last assistant message,
+        /// whether a reply to the owner or a report to another agent.
+        #[default]
+        Outcomes => "outcomes",
+        /// Replies to the owner only: the last assistant message of
+        /// finished turns the owner started.
+        Replies => "replies",
+    }
+}
+
 /// The CLI an agent runs in: one Axel knows how to drive, or any other command.
 ///
 /// Stored and serialised as plain text: the builtin name, or the custom

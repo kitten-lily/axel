@@ -38,6 +38,8 @@ pub enum StreamInput {
     Controls,
     /// Ctrl+T: a terminal at the thread's directory.
     Terminal,
+    /// Ctrl+P: the system file manager at the thread directory.
+    Directory,
 }
 
 /// Forward input from the read-only stream (see [`StreamInput`]).
@@ -130,8 +132,11 @@ fn print_tick(out: &mut impl Write, s: &mut Stream, width: &mut WidthWatch, view
     // shows can't redraw that tail in place: the cursor can't climb past
     // the top. Print it all again, as for a new width.
     let tail_overflows = !s.tail_fits(h);
+    // Declutter was switched, or an agent's level changed: other rows show
+    // now, and the ones in scrollback can't be taken back. Print it all again.
+    let view_changed = s.shows.as_ref().is_some_and(|shows| *shows != shows_of(view));
     let print = match width.on_tick(w) {
-        Width::Same if tail_overflows => {
+        Width::Same if tail_overflows || view_changed => {
             write!(out, "\x1b[H\x1b[2J\x1b[3J{}\r\n", to_ansi(&header_line(view)))?;
             s.forget();
             true
@@ -150,6 +155,7 @@ fn print_tick(out: &mut impl Write, s: &mut Stream, width: &mut WidthWatch, view
         Width::Same => true,
     };
     if print {
+        s.shows = Some(shows_of(view));
         let frame = s.frame(view, w as usize, h as usize);
         if !frame.is_empty() {
             out.write_all(frame.as_bytes())?;
@@ -228,6 +234,8 @@ fn is_ctrl(ev: &Event, c: char) -> bool {
 fn shortcut(ev: &Event) -> Option<StreamInput> {
     if is_ctrl(ev, 'd') {
         Some(StreamInput::Controls)
+    } else if is_ctrl(ev, 'p') {
+        Some(StreamInput::Directory)
     } else if is_ctrl(ev, 't') {
         Some(StreamInput::Terminal)
     } else {
@@ -277,6 +285,7 @@ mod input_tests {
         let ctrl = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
         assert_eq!(shortcut(&ctrl('d')), Some(StreamInput::Controls));
         assert_eq!(shortcut(&ctrl('t')), Some(StreamInput::Terminal));
+        assert_eq!(shortcut(&ctrl('p')), Some(StreamInput::Directory));
         assert_eq!(shortcut(&ctrl('x')), None);
         assert_eq!(shortcut(&Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE))), None, "a plain d is text");
     }
@@ -289,6 +298,8 @@ pub struct AgentRecord {
     pub id: String,
     pub state: axel_rex::osc::State,
     pub kind: Option<axel_rex::osc::Kind>,
+    pub message: Option<String>,
+    pub progress: Option<u8>,
 }
 
 /// A record per agent with a live session on the thread, from its status,
@@ -321,9 +332,36 @@ pub fn agent_records(d: &crate::model::ThreadData) -> Vec<AgentRecord> {
                 _ => Kind::Permission,
             }
         });
-        out.push(AgentRecord { id, state, kind });
+        let stored = d.session_statuses.iter().filter(|status_row| {
+            status_row.state == status && d.live_sessions.iter().any(|session| {
+                session.id == status_row.session_id && session.agent_name.eq_ignore_ascii_case(&s.agent_name)
+            })
+        }).max_by_key(|status_row| status_row.updated_at);
+        let session = stored.map_or(s.id.as_str(), |row| row.session_id.as_str());
+        let message = activity_message(d, session, state).or_else(|| stored.and_then(|row| {
+            row.msg.as_ref().filter(|msg| !msg.trim().is_empty()).or(row.title.as_ref()).cloned()
+        }));
+        let kind = stored.and_then(|row| row.kind).map(|kind| match kind {
+            axel_store::BlockedKind::Question => Kind::Question,
+            axel_store::BlockedKind::Permission => Kind::Permission,
+            axel_store::BlockedKind::Auth => Kind::Auth,
+        }).or(kind);
+        out.push(AgentRecord { id, state, kind, message, progress: stored.and_then(|row| row.progress) });
     }
     out
+}
+
+/// Prefer the actionable question or current tool over a generic turn label.
+fn activity_message(data: &crate::model::ThreadData, session: &str, state: axel_rex::osc::State) -> Option<String> {
+    use crate::model::{ItemBody, ItemStatus};
+    use axel_rex::osc::State;
+    data.items.iter().rev().filter(|item| item.session_id == session).find_map(|item| {
+        match (&item.body, item.status, state) {
+            (ItemBody::Choice { prompt, .. }, Some(ItemStatus::Pending), State::Blocked) => Some(prompt.clone()),
+            (ItemBody::Tool { summary, .. }, Some(ItemStatus::Running | ItemStatus::Pending), State::Working) => Some(summary.clone()),
+            _ => None,
+        }
+    })
 }
 
 /// The reports that bring Rex from `before` to `now`: changed records in
@@ -332,7 +370,7 @@ pub fn status_reports(before: &[AgentRecord], now: &[AgentRecord]) -> String {
     use axel_rex::osc::{Report, State, encode};
     let mut out = String::new();
     for r in now.iter().filter(|r| !before.contains(r)) {
-        out.push_str(&encode(&Report { state: r.state, id: Some(&r.id), kind: r.kind, progress: None, app: Some("axel"), title: Some(&r.id), msg: None }));
+        out.push_str(&encode(&Report { state: r.state, id: Some(&r.id), kind: r.kind, progress: r.progress, app: Some("axel"), title: Some(&r.id), msg: r.message.as_deref() }));
     }
     for r in before.iter().filter(|r| !now.iter().any(|n| n.id == r.id)) {
         out.push_str(&encode(&Report { state: State::Clear, id: Some(&r.id), kind: None, progress: None, app: None, title: None, msg: None }));
@@ -363,7 +401,8 @@ pub fn root_report(title: &str, agents: &[AgentRecord]) -> String {
     let top = agents.iter().max_by_key(|r| rank(r.state));
     let state = top.map_or(State::Idle, |r| r.state);
     let kind = top.and_then(|r| r.kind);
-    let msg = agents.iter().map(|r| format!("{} {}", r.id, r.state.as_str())).collect::<Vec<_>>().join(" · ");
+    let msg = top.and_then(|record| record.message.as_ref().map(|message| format!("{}: {message}", record.id)))
+        .unwrap_or_else(|| agents.iter().map(|r| format!("{} {}", r.id, r.state.as_str())).collect::<Vec<_>>().join(" · "));
     encode(&Report { state, id: None, kind, progress: None, app: Some("axel"), title: Some(title), msg: (!msg.is_empty()).then_some(msg.as_str()) })
 }
 
@@ -442,6 +481,16 @@ struct Stream {
     tick: usize,
     /// Where fold lines link to (the fold filled in per row); `None` outside Rex.
     links: Option<crate::util::ToolsLink>,
+    /// What decided the rows on screen (see [`shows_of`]); `None` before the first tick.
+    shows: Option<Shows>,
+}
+
+/// What decides which rows a thread shows, beyond its items: the declutter
+/// switch and each agent's level.
+type Shows = (bool, Vec<(String, crate::model::Declutter)>);
+
+fn shows_of(v: &ThreadView) -> Shows {
+    (v.data.declutter, v.data.declutter_levels.clone())
 }
 
 /// Each attachment chip under a message links to its file, shown in Finder
@@ -501,6 +550,21 @@ impl Stream {
         }
         if let Row::Prose(i) = row {
             link_chips(&mut lines, &v.data.items[*i], width);
+        }
+        // Each agent's activity line opens what it did in that stretch.
+        if let (Row::Quiet { after, idxs }, Some(base)) = (row, &self.links) {
+            let items = &v.data.items;
+            let quiet = crate::declutter::quiet(&v.data, idxs);
+            for (line, agent) in lines.iter_mut().zip(&quiet.agents) {
+                let link = crate::util::ActivityLink {
+                    thread: base.thread.clone(),
+                    after: crate::thread::quiet_anchor(items, *after).to_string(),
+                    agent: agent.name.clone(),
+                    session: base.session.clone(),
+                    server: base.server.clone(),
+                };
+                *line = crate::util::hyperlink(&link.url(), line);
+            }
         }
         lines
     }
@@ -574,6 +638,30 @@ impl Stream {
     }
 }
 
+/// What declutter holds back of `agent` in the stretch named `anchor`, as
+/// the conversation would print it with declutter off: terminal output,
+/// lines ended `\r\n`.  `None` when the stretch has left the window.
+pub fn activity_text(data: &crate::model::ThreadData, anchor: &str, agent: &str, width: usize) -> Option<String> {
+    let items = ThreadView::held_back(data, anchor, agent);
+    if items.is_empty() {
+        return None;
+    }
+    let mut stretch = data.clone();
+    stretch.items = items;
+    stretch.declutter = false;
+    let view = ThreadView::new(&data.thread_id, stretch);
+    let stream = Stream::default();
+    let width = width.saturating_sub(1).max(20);
+    let mut out = String::new();
+    for row in view.rows() {
+        for line in stream.row_ansi(&view, &row, width) {
+            out.push_str(&line);
+            out.push_str("\r\n");
+        }
+    }
+    Some(out)
+}
+
 /// How many rows a printed line takes in a pane `cols` wide: its width as
 /// the terminal shows it (escape sequences take none, a tab runs to the next
 /// stop), wrapped. An empty line still takes its row.
@@ -630,7 +718,8 @@ fn is_settled(row: &Row, items: &[ThreadItem], last: bool, working: bool) -> boo
         Row::Prose(i) | Row::Thought(i) | Row::Choice(i) => !moving(*i),
         Row::Tool { idx, .. } => !moving(*idx),
         Row::Fold(v) => !v.iter().any(|i| moving(*i)),
-        Row::Changes(_) => true,
+        // It only grows while it is the last row, which waits above.
+        Row::Changes(_) | Row::Quiet { .. } => true,
     }
 }
 
@@ -787,12 +876,42 @@ mod tests {
     }
 
     #[test]
+    fn activity_retains_details_and_reports_message_changes() {
+        use base64::Engine;
+        let b64 = |text: &str| base64::prelude::BASE64_STANDARD.encode(text);
+        let mut data = fixtures::data();
+        data.agents[0].2 = crate::model::StatusState::Working;
+        data.items.clear();
+        data.session_statuses.push(axel_store::Status {
+            session_id: data.live_sessions[0].id.clone(), thread_id: data.thread_id.clone(),
+            state: crate::model::StatusState::Working, kind: None, title: Some("turn 1".into()),
+            msg: Some("Reading admission logic".into()), progress: Some(40), updated_at: 1,
+        });
+        let before = agent_records(&data);
+        assert_eq!(before[0].progress, Some(40));
+        let reports = status_reports(&[], &before);
+        assert!(reports.contains("progress=40"));
+        assert!(reports.contains(&b64("Reading admission logic")));
+        assert!(root_report("Research Rust", &before).contains(&b64("atlas: Reading admission logic")));
+        data.session_statuses[0].msg = Some("Checking failure paths".into());
+        let after = agent_records(&data);
+        assert!(!status_reports(&before, &after).is_empty());
+        assert!(!chime(&before, &after), "detail updates do not ring again");
+        data.session_statuses[0].session_id = "ended-session".into();
+        let current = agent_records(&data);
+        assert_eq!(current[0].message, None);
+        assert_eq!(current[0].progress, None, "do not borrow old-session progress");
+    }
+
+    #[test]
     fn each_agent_is_a_record_of_this_pane_and_only_changes_are_sent() {
         use crate::model::{ItemKind, ItemStatus, StatusState};
         let mut d = fixtures::data();
         // The fixture: atlas, live, blocked on a pending permission.
         let recs = agent_records(&d);
-        assert_eq!(recs, vec![AgentRecord { id: "atlas".into(), state: axel_rex::osc::State::Blocked, kind: Some(axel_rex::osc::Kind::Permission) }]);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].state, axel_rex::osc::State::Blocked);
+        assert!(recs[0].message.is_some());
         let first = status_reports(&[], &recs);
         assert!(first.contains("state=blocked:id=atlas:kind=permission:app=axel"), "{first}");
         assert_eq!(status_reports(&recs, &recs), "", "nothing changed, nothing sent");
@@ -878,7 +997,7 @@ mod tests {
     #[test]
     fn the_bell_rings_when_an_agent_finishes_or_waits_for_you() {
         use axel_rex::osc::State;
-        let rec = |id: &str, state| AgentRecord { id: id.into(), state, kind: None };
+        let rec = |id: &str, state| AgentRecord { id: id.into(), state, kind: None, message: None, progress: None };
         let working = [rec("atlas", State::Working), rec("orion", State::Idle)];
         assert!(chime(&working, &[rec("atlas", State::Done), rec("orion", State::Idle)]), "atlas finished");
         assert!(chime(&working, &[rec("atlas", State::Blocked), rec("orion", State::Idle)]), "atlas waits for you");
@@ -892,7 +1011,7 @@ mod tests {
         use axel_rex::osc::{Kind, State};
         use base64::Engine;
         let b64 = |s: &str| base64::prelude::BASE64_STANDARD.encode(s);
-        let rec = |id: &str, state, kind| AgentRecord { id: id.into(), state, kind };
+        let rec = |id: &str, state, kind| AgentRecord { id: id.into(), state, kind, message: None, progress: None };
         let root = root_report("Fix the install", &[rec("atlas", State::Idle, None), rec("orion", State::Working, None)]);
         assert!(root.starts_with("\x1b]7501;state=working:app=axel"), "no id: the root record: {root}");
         assert!(root.contains(&format!(":title={}", b64("Fix the install"))) && root.contains(&format!(":msg={}", b64("atlas idle · orion working"))), "{root}");
@@ -904,7 +1023,7 @@ mod tests {
     #[test]
     fn the_terminal_title_spins_only_while_an_agent_works() {
         use axel_rex::osc::{Kind, State};
-        let rec = |id: &str, state, kind| AgentRecord { id: id.into(), state, kind };
+        let rec = |id: &str, state, kind| AgentRecord { id: id.into(), state, kind, message: None, progress: None };
         let working = [rec("atlas", State::Idle, None), rec("orion", State::Working, None)];
         assert_eq!(terminal_title("Fix the install", &working, 0), "\x1b]2;⠋ Fix the install\x1b\\");
         assert_eq!(terminal_title("Fix the install", &working, 1), "\x1b]2;⠙ Fix the install\x1b\\", "a frame a tick");
@@ -1137,5 +1256,95 @@ mod tests {
         // And a tail capped to the pane is capped in rows.
         let _ = s.frame(&v, 80, 6);
         assert!(s.live_lines <= 4, "at most the pane's height less two rows: {}", s.live_lines);
+    }
+
+    #[test]
+    fn declutter_prints_one_line_for_the_work_and_off_prints_the_thread_as_before() {
+        let mut d = fixtures::data();
+        d.items[7].status = Some(ItemStatus::Allowed);
+        d.items.push(fixtures::item("a2", ItemKind::AssistantMessage, ItemBody::Text("Fixed the refresh.".into()), 9_000));
+        d.items.push(fixtures::item("e1", ItemKind::TurnEnd, ItemBody::Empty, 9_100));
+        let fresh = |d: &crate::model::ThreadData| Stream::default().frame(&ThreadView::new("T1", d.clone()), 80, 40);
+        let off = fresh(&d);
+        assert!(plain(&off).contains("Looking at the auth module first."), "{off}");
+
+        d.declutter = true;
+        let on = plain(&fresh(&d));
+        assert!(on.contains("Fix the login bug") && on.contains("Fixed the refresh."), "{on}");
+        // The interim message and its five calls are one activity line.
+        assert!(on.contains("⋯ atlas  Looking at the auth module first. · 1 update · 5 tool calls"), "{on}");
+        assert!(on.lines().count() < plain(&off).lines().count(), "{on}");
+
+        d.declutter = false;
+        assert_eq!(fresh(&d), off, "off again prints the same bytes");
+    }
+
+    #[test]
+    fn a_quiet_line_stays_live_while_its_agent_works_and_settles_when_a_row_follows() {
+        let mut d = fixtures::data();
+        d.declutter = true;
+        d.items.truncate(7); // the owner's message, interim prose, five tool calls
+        d.agents[0].2 = crate::model::StatusState::Working;
+        let mut v = ThreadView::new("T1", d.clone());
+        let mut s = Stream::default();
+        let f1 = plain(&s.frame(&v, 80, 40));
+        assert!(f1.contains("5 tool calls"), "{f1}");
+        assert!(!s.committed.contains("quiet:u1"), "it can still grow");
+        // The turn ends with a reply: the line settles above it.
+        d.items.push(fixtures::item("a2", ItemKind::AssistantMessage, ItemBody::Text("Done.".into()), 9_000));
+        d.items.push(fixtures::item("e1", ItemKind::TurnEnd, ItemBody::Empty, 9_100));
+        d.agents[0].2 = crate::model::StatusState::Done;
+        v.set_data(d);
+        let f2 = plain(&s.frame(&v, 80, 40));
+        assert!(f2.contains("5 tool calls") && f2.contains("Done."), "{f2}");
+        assert!(s.committed.contains("quiet:u1") && s.committed.contains("a2"));
+    }
+
+    #[test]
+    fn a_message_after_an_activity_line_gets_its_speakers_badge_again() {
+        // Atlas says two things in a row; the first is an update, hidden.
+        let mut d = fixtures::data();
+        d.items.truncate(2); // the owner's message, then atlas's first message
+        d.items.push(fixtures::item("a2", ItemKind::AssistantMessage, ItemBody::Text("Done: the token is refreshed.".into()), 9_000));
+        d.items.push(fixtures::item("e1", ItemKind::TurnEnd, ItemBody::Empty, 9_100));
+        // A badge line: the agent's name on a row of its own (the time follows it).
+        let badges = |out: &str| out.lines().filter(|l| l.trim_start().to_lowercase().starts_with("atlas ") && !l.contains('⋯')).count();
+        let frame = |d: &crate::model::ThreadData| plain(&Stream::default().frame(&ThreadView::new("T1", d.clone()), 80, 40));
+        assert_eq!(badges(&frame(&d)), 1, "one badge covers both while everything shows: {}", frame(&d));
+        d.declutter = true;
+        let out = frame(&d);
+        let (line, reply) = (out.find("⋯ atlas").unwrap(), out.find("Done: the token").unwrap());
+        assert_eq!(badges(&out[line..reply]), 1, "the badge sits between the activity line and the reply: {out}");
+    }
+
+    #[test]
+    fn an_activity_line_with_nothing_to_quote_goes_straight_to_its_counts() {
+        // Atlas only sent another agent a message here: no prose, no tool call.
+        let mut d = fixtures::data();
+        d.declutter = true;
+        d.items.truncate(1);
+        let mut sent = fixtures::item("r1", ItemKind::UserMessage, ItemBody::Text("From atlas. Take a look.".into()), 2_000);
+        sent.relay_to = Some("Nova".into());
+        d.items.push(sent);
+        let out = plain(&Stream::default().frame(&ThreadView::new("T1", d), 80, 40));
+        assert!(out.contains("⋯ atlas  1 agent message"), "{out}");
+    }
+
+    #[test]
+    fn an_activity_line_links_to_its_agents_work_in_that_stretch() {
+        let mut d = fixtures::data();
+        d.declutter = true;
+        d.items[7].status = Some(ItemStatus::Allowed);
+        let v = ThreadView::new("T1", d.clone());
+        let mut s = Stream { links: Some(crate::util::ToolsLink { thread: "T1".into(), fold: String::new(), session: "main".into(), server: None }), ..Default::default() };
+        let raw = s.frame(&v, 80, 40);
+        let link = crate::util::ActivityLink { thread: "T1".into(), after: "u1".into(), agent: "Atlas".into(), session: "main".into(), server: None };
+        assert!(raw.contains(&link.url()), "{raw:?}");
+        assert_eq!(crate::util::ActivityLink::parse(&link.url()), Some(link));
+        // What the link opens: the work, as the thread prints it with declutter off.
+        let text = plain(&activity_text(&d, "u1", "Atlas", 80).unwrap());
+        assert!(text.contains("Looking at the auth module first."), "{text}");
+        assert!(!text.contains("Fix the login bug"), "only what was held back: {text}");
+        assert_eq!(activity_text(&d, "nowhere", "Atlas", 80), None);
     }
 }

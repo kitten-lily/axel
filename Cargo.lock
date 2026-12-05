@@ -166,6 +166,7 @@ dependencies = [
  "axel-mcp",
  "axel-rex",
  "axel-store",
+ "axel-swarm",
  "axel-tui",
  "base64 0.23.1",
  "chrono",
@@ -175,11 +176,13 @@ dependencies = [
  "dialoguer",
  "dirs",
  "libc",
+ "ratatui",
  "serde",
  "serde_json",
  "syntect",
  "tempfile",
  "tokio",
+ "ulid",
  "unicode-width",
 ]
 
@@ -215,6 +218,16 @@ dependencies = [
  "serde_norway",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "axel-core"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "axel-acp",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -298,6 +311,17 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "ulid",
+]
+
+[[package]]
+name = "axel-swarm"
+version = "0.3.0"
+dependencies = [
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

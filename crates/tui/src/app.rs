@@ -496,6 +496,14 @@ impl<'a> App<'a> {
                 }
                 None
             }
+            PickAction::ManageMany(ids, op) => {
+                if let Some(manage) = self.deps.manage_thread {
+                    let notice = manage_picked_threads(&mut self.picker, ids, op, manage);
+                    self.refresh(true);
+                    self.picker.notice = Some(notice);
+                }
+                None
+            }
             PickAction::Manage(tid, op) => {
                 let title = self.picker.threads.iter().find(|t| t.id == tid).map(|t| t.title.clone()).unwrap_or_default();
                 if let Some(manage) = self.deps.manage_thread {
@@ -569,6 +577,19 @@ impl<'a> App<'a> {
     fn on_thread(&mut self, action: ThreadAction) -> Option<Outcome> {
         match action {
             // The thread controls are a floating pane of the composer; inline, nothing opens.
+            ThreadAction::StartSwarm { command } => {
+                if let Some(view) = self.thread.as_mut() {
+                    crate::compose::launch_swarm(self.deps, view, &command);
+                }
+                None
+            }
+            ThreadAction::OpenDirectory => {
+                if let Some(view) = self.thread.as_mut()
+                    && let Some(open) = self.deps.open_directory
+                    && let Err(error) = open(&view.data.thread_id)
+                { view.on_reply(Err(format!("{error:#}"))); }
+                None
+            }
             ThreadAction::Manage | ThreadAction::OpenTerminal => None,
             ThreadAction::None => None,
             ThreadAction::Quit => Some(Outcome::Quit),
@@ -577,7 +598,19 @@ impl<'a> App<'a> {
                 None
             }
             ThreadAction::OpenLog(sid) => Some(Outcome::OpenLog(sid)),
+            ThreadAction::Declutter(on) => {
+                if let Some(t) = self.thread.as_mut()
+                    && let Err(e) = glue::set_declutter(self.deps.store, &t.thread_id, on)
+                {
+                    t.set_error(t!("error: {message}", message = format!("{e:#}")));
+                }
+                None
+            }
             ThreadAction::Send { session_id, cmd } => {
+                if let (crate::thread::SendCommand::Prompt { text, .. }, Some(t)) = (&cmd, self.thread.as_ref()) {
+                    // A view setting: failing to save it must not hold the message.
+                    let _ = glue::expand_mentioned(self.deps.store, &t.thread_id, text);
+                }
                 let reply = (self.deps.send)(&session_id, cmd).map_err(|e| format!("{e:#}"));
                 if let Some(t) = self.thread.as_mut() {
                     t.on_reply(reply);
@@ -586,6 +619,8 @@ impl<'a> App<'a> {
                 None
             }
             ThreadAction::Summon { thread_id, agent, text, attachments } => {
+                let mention = if text.is_empty() { format!("@{agent}") } else { text.clone() };
+                let _ = glue::expand_mentioned(self.deps.store, &thread_id, &mention);
                 let reply = (self.deps.summon)(&thread_id, &agent, &text, &attachments).map_err(|e| format!("{e:#}"));
                 if let Some(t) = self.thread.as_mut() {
                     match reply {
@@ -658,6 +693,28 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, deps: &Deps, owner_pk: &s
         app.refresh(false);
     }
 }
+/// Apply the snapshot once. Failed rows remain marked so the owner can retry them.
+fn manage_picked_threads(picker: &mut ThreadPicker, ids: Vec<String>, op: crate::ThreadOp, manage: &crate::ManageThreadFn<'_>) -> String {
+    assert!(!ids.is_empty() && ids.len() <= crate::picker::PICK_SELECTION_MAX);
+    let total = ids.len();
+    let mut completed = 0_u32;
+    let mut failed = 0_u32;
+    let mut first_error = None;
+    for id in ids {
+        match manage(&id, op) {
+            Ok(()) => { completed += 1; picker.marked.remove(&id); }
+            Err(error) => {
+                failed += 1;
+                if first_error.is_none() { first_error = Some(format!("{error:#}")); }
+            }
+        }
+    }
+    assert_eq!(completed as usize + failed as usize, total);
+    let mut notice = t!("{completed} updated · {failed} failed", completed = completed, failed = failed);
+    if let Some(error) = first_error { notice.push_str(&format!(": {error}")); }
+    notice
+}
+
 #[cfg(test)]
 mod prompt_fit_tests {
     use super::*;
@@ -671,6 +728,7 @@ mod prompt_fit_tests {
             send: &|_, _| unreachable!(), summon: &|_, _, _, _| unreachable!(),
             runtime_label: &|_| unreachable!(), open_thread: None, focus_peer: None,
             fit_prompt: None, manage_thread: None, open_controls: None, open_terminal: None,
+            start_swarm: None, open_directory: None,
         };
         let mut app = App::new(&deps, "owner", Screen::Dashboard);
         let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -682,6 +740,23 @@ mod prompt_fit_tests {
         assert!(!app.confirm_close);
         assert!(app.handle(esc).is_none());
         assert!(matches!(app.handle(yes), Some(Outcome::Quit)));
+    }
+
+    #[test]
+    fn bulk_management_preserves_failed_selection_and_continues() {
+        let mut picker = ThreadPicker::default();
+        picker.marked.extend(["a".into(), "b".into(), "c".into()]);
+        let calls = std::cell::RefCell::new(Vec::new());
+        let manage = |id: &str, _: crate::ThreadOp| {
+            calls.borrow_mut().push(id.to_owned());
+            if id == "b" { anyhow::bail!("cannot stop session"); }
+            Ok(())
+        };
+        let ids = picker.marked.iter().cloned().collect();
+        let notice = manage_picked_threads(&mut picker, ids, crate::ThreadOp::Delete, &manage);
+        assert_eq!(*calls.borrow(), vec!["a", "b", "c"]);
+        assert_eq!(picker.marked, std::collections::BTreeSet::from(["b".into()]));
+        assert!(notice.contains("cannot stop session"));
     }
 
     #[test]

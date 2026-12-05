@@ -10,7 +10,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use axel_i18n::t;
-use axel_tui::util::{CopyLink, DiffLink, RevealLink, ToolsLink};
+use axel_tui::util::{ActivityLink, CopyLink, DiffLink, RevealLink, ToolsLink};
 
 use crate::paths;
 
@@ -113,6 +113,10 @@ pub fn open_url(url: &str) -> Result<()> {
     if let Some(diff) = DiffLink::parse(url) {
         return open_diff(&diff);
     }
+    if let Some(link) = ActivityLink::parse(url) {
+        let rex = axel_rex::Rex::new(axel_rex::RexEnv { server: link.server.clone(), session: link.session.clone(), block: String::new() });
+        return open_activity(&rex, &link.thread, &link.after, &link.agent);
+    }
     let link = ToolsLink::parse(url).with_context(|| t!("not an Axel link: {url}", url = url))?;
     let rex = axel_rex::Rex::new(axel_rex::RexEnv { server: link.server.clone(), session: link.session.clone(), block: String::new() });
     let exe = axel_acp::self_exe()?.to_string_lossy().into_owned();
@@ -144,6 +148,56 @@ fn open_diff(link: &DiffLink) -> Result<()> {
         .map(|p| t!("{agent} · turn {n} · {headline}", agent = p.agent, n = p.turn.summary.ordinal, headline = super::diff::headline(&p.changes)))
         .unwrap_or_else(|| t!("turn {n} changes", n = link.turn));
     rex.new_floating_terminal_with_focus(&label, TOOLS_BOUNDS, &cmd, None, &[], true).context(t!("opening the diff in Rex"))?;
+    Ok(())
+}
+
+/// An activity line, opened (a click on it in the conversation): what
+/// declutter holds back of `agent` in
+/// that stretch, in a floating pane where the tool calls pane goes.
+pub(super) fn open_activity(rex: &axel_rex::Rex, thread: &str, after: &str, agent: &str) -> Result<()> {
+    let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+    let cmd = vec![exe, "thread".into(), "activity".into(), thread.to_string(), after.to_string(), agent.to_string()];
+    let label = t!("{agent} · activity", agent = agent.to_lowercase());
+    // The pane reads the database this process reads (`$AXEL_DB`, `$AXEL_HOME`).
+    rex.new_floating_terminal_with_focus(&label, TOOLS_BOUNDS, &cmd, None, &super::ui::passthrough_env(), true).context(t!("opening the activity in Rex"))?;
+    Ok(())
+}
+
+/// `axel thread activity THREAD AFTER AGENT`: the work of `agent` that
+/// declutter holds back in one stretch of the thread, as the conversation
+/// prints it with declutter off; then a key closes the floating pane.
+pub fn show_activity(thread_id: &str, after: &str, agent: &str) -> Result<()> {
+    // Probe before settled_width starts crossterm's event reader.
+    let _ = axel_tui::theme::terminal_colors();
+    let ctx = super::Ctx::open()?;
+    let thread = ctx.store.get_thread(thread_id)?.with_context(|| t!("no thread {id}", id = thread_id))?;
+    let owner = ctx.owner()?.public().to_base58();
+    let data = axel_tui::load_thread_data(&ctx.store, &owner, &thread.id)?;
+    let render = |width: usize| {
+        let mut out = String::from("\x1b[H\x1b[2J\x1b[3J");
+        out.push_str(&format!("\x1b[1m{}\x1b[0m\x1b[2m · {}\x1b[0m\r\n", agent.to_lowercase(), t!("held back by declutter")));
+        out.push_str(&wrap_plain(&thread.title, width, "", DIM));
+        match axel_tui::activity_text(&data, after, agent, width) {
+            Some(text) => out.push_str(&text),
+            None => out.push_str(&format!("\r\n{}\r\n", t!("This stretch is no longer among the thread's newest items."))),
+        }
+        out.push_str("\r\n");
+        out.push_str(&format!("\x1b[2m{}\x1b[0m\r\n", t!("Esc or q closes · scroll as usual")));
+        out
+    };
+    let mut width = settled_width();
+    use std::io::Write;
+    // Flushing stdout can only fail when the pane is already gone.
+    print!("{}", render(width));
+    let _ = std::io::stdout().flush();
+    while let Some(w) = wait_for_close_or_resize() {
+        if w != width {
+            width = w;
+            print!("{}", render(width));
+            let _ = std::io::stdout().flush();
+        }
+    }
+    super::ui::close_own_layer(&ctx);
     Ok(())
 }
 

@@ -76,6 +76,9 @@ pub fn outcome_json(o: &Outcome) -> Value {
         Outcome::RemoveAgent { agent } => json!({ "op": "remove_agent", "agent": agent }),
         Outcome::Rename(title) => json!({ "op": "rename", "title": title }),
         Outcome::HardReset => json!({ "op": "hard_reset" }),
+        // The web controls have no declutter step: its data is never loaded
+        // for the page, so the menu never offers these.
+        Outcome::Declutter(_) | Outcome::Level { .. } | Outcome::DefaultLevel { .. } | Outcome::ResetLevels => json!({ "op": "close" }),
     }
 }
 

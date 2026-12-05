@@ -3289,3 +3289,36 @@ fn antigravity_accepts_its_cli_alias_and_neon_model() {
     assert!(!Harness::Antigravity.has_builtin_adapter());
     assert_eq!(Harness::parse("agy acp"), Harness::Custom("agy acp".into()));
 }
+
+#[test]
+fn concurrent_hosts_append_without_losing_events_to_snapshot_upgrades() {
+    use std::sync::{Arc, Barrier};
+    // Two hosts and sixteen rounds exercise contention without an unbounded stress test.
+    const ROUNDS: u32 = 16;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.db");
+    let store = Store::open(&path).unwrap();
+    let owner = Keypair::generate();
+    let thread = store.create_thread(&owner, "parallel", "test", None).unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let mut hosts = Vec::new();
+    for host in 0..2 {
+        let connection = Store::open(&path).unwrap();
+        let signer = Keypair::from_secret_bytes(&owner.secret_bytes());
+        let thread_id = thread.id.clone();
+        let ready = barrier.clone();
+        hosts.push(std::thread::spawn(move || {
+            let mut results = Vec::new();
+            for round in 0..ROUNDS {
+                let envelope = note(&signer, &format!("host {host}, round {round}"), &[], Some(&thread_id));
+                ready.wait();
+                results.push(connection.append(&envelope));
+            }
+            results
+        }));
+    }
+    for host in hosts {
+        for result in host.join().unwrap() { result.unwrap(); }
+    }
+    assert_eq!(store.thread_messages(&thread.id).unwrap().len(), ROUNDS as usize * 2);
+}

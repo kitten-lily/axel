@@ -380,6 +380,55 @@ impl DiffLink {
     }
 }
 
+/// A link to what declutter holds back of one agent in one stretch of a
+/// thread: what a click on an activity line in the conversation pane opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActivityLink {
+    pub thread: String,
+    /// The stretch: the id of the item it follows, or `top`.
+    pub after: String,
+    pub agent: String,
+    /// The Rex session to open the pane in, and its server.
+    pub session: String,
+    pub server: Option<String>,
+}
+
+impl ActivityLink {
+    /// `axel-links://activity?thread=…&after=…&agent=…&session=…[&server=…]`, values percent-encoded.
+    pub fn url(&self) -> String {
+        let mut u = format!(
+            "{}://activity?thread={}&after={}&agent={}&session={}",
+            ToolsLink::SCHEME,
+            pct_encode(&self.thread),
+            pct_encode(&self.after),
+            pct_encode(&self.agent),
+            pct_encode(&self.session)
+        );
+        if let Some(sv) = &self.server {
+            u.push_str(&format!("&server={}", pct_encode(sv)));
+        }
+        u
+    }
+
+    pub fn parse(url: &str) -> Option<ActivityLink> {
+        let rest = url.strip_prefix(&format!("{}://activity?", ToolsLink::SCHEME))?;
+        let (mut thread, mut after, mut agent, mut session, mut server) = (None, None, None, None, None);
+        for pair in rest.split('&') {
+            let (k, v) = pair.split_once('=')?;
+            let v = pct_decode(v)?;
+            match k {
+                "thread" => thread = Some(v),
+                "after" => after = Some(v),
+                "agent" => agent = Some(v),
+                "session" => session = Some(v),
+                "server" => server = Some(v),
+                _ => {}
+            }
+        }
+        Some(ActivityLink { thread: thread?, after: after?, agent: agent?, session: session?, server })
+    }
+}
+
 /// A link that copies the command a tool call ran: `axel-links://copy?item=…`.
 /// It names the call, not the command, so it stays short whatever the command,
 /// and the handler copies it exactly as the agent ran it.

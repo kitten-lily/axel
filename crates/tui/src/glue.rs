@@ -637,7 +637,62 @@ pub fn load_thread(store: &Store, owner_pk: &str, thread_id: &str, _now: i64) ->
     }
 
     let known_agents = store.list_agents().map_err(se)?.into_iter().map(|a| (a.name, a.color)).collect();
-    Ok(ThreadData { thread_id: thread_id.to_string(), title, agents, environments, tokens, cost_usd, items, live_sessions, last_agent_name, known_agents })
+    let declutter = store.thread_declutter(thread_id).map_err(se)?;
+    // Every agent's level on this thread: the thread's, else its own, else the default.
+    let mut declutter_levels = Vec::new();
+    for pk in &agent_pks {
+        declutter_levels.push((names.name(pk), store.effective_declutter(thread_id, pk).map_err(se)?));
+    }
+    let session_statuses = live_sessions.iter().filter_map(|session| statuses.get(&session.id).cloned()).collect();
+    Ok(ThreadData {
+        thread_id: thread_id.to_string(),
+        title,
+        agents,
+        environments,
+        tokens,
+        cost_usd,
+        items,
+        live_sessions,
+        session_statuses,
+        last_agent_name,
+        known_agents,
+        declutter,
+        declutter_levels,
+    })
+}
+
+/// Switch declutter on or off for `thread_id` (RFD 0008): every view of the
+/// thread on this machine follows at its next read.
+pub fn set_declutter(store: &Store, thread_id: &str, on: bool) -> Result<()> {
+    store.set_thread_declutter(thread_id, on).map_err(se)
+}
+
+/// Set what `thread_id` shows of the agent named `agent` while decluttered,
+/// on this thread only.  An unknown name changes nothing.
+pub fn set_thread_level(store: &Store, thread_id: &str, agent: &str, level: axel_store::Declutter) -> Result<()> {
+    // Whatever its case, as the composer takes a mention.
+    if let Some(a) = store.list_agents().map_err(se)?.into_iter().find(|a| a.name.eq_ignore_ascii_case(agent)) {
+        store.set_thread_agent_declutter(thread_id, &a.pubkey, Some(level)).map_err(se)?;
+    }
+    Ok(())
+}
+
+/// The agent `text` addresses by name: its leading `@name` (`@name@host`
+/// names the same agent).  As [`crate::thread::dispatch`] reads it.
+pub fn mentioned(text: &str) -> Option<&str> {
+    let rest = text.trim().strip_prefix('@')?;
+    let name = rest.split(char::is_whitespace).next()?;
+    let name = name.split_once('@').map_or(name, |(agent, _)| agent);
+    (!name.is_empty()).then_some(name)
+}
+
+/// The owner addressed an agent by name on a decluttered thread: from now
+/// on this thread shows everything of it (RFD 0008).
+pub fn expand_mentioned(store: &Store, thread_id: &str, text: &str) -> Result<()> {
+    match mentioned(text) {
+        Some(agent) if store.thread_declutter(thread_id).map_err(se)? => set_thread_level(store, thread_id, agent, axel_store::Declutter::Everything),
+        _ => Ok(()),
+    }
 }
 
 /// The agents of `sessions` (newest first), each once.
@@ -794,9 +849,11 @@ fn turn_summary_items(t: axel_store::Turn, agent: Option<(String, Option<AgentCo
         item("u", 0, ItemKind::UserMessage, None, author, ItemBody::Text(summary.user_text.clone())),
         item("a", 1, ItemKind::AssistantMessage, agent.clone(), None, ItemBody::Text(text)),
     ];
-    if let Some(body) = summary.changes.as_ref().map(changes_body).filter(|b| *b != ItemBody::Empty) {
-        out.push(item("c", 2, ItemKind::TurnEnd, agent, None, body));
-    }
+    // A summary is of a finished turn: its end is always an item (drawn only
+    // when the turn changed files), which is how declutter knows the reply
+    // above is the turn's last.
+    let body = summary.changes.as_ref().map(changes_body).unwrap_or(ItemBody::Empty);
+    out.push(item("c", 2, ItemKind::TurnEnd, agent, None, body));
     out
 }
 
@@ -1103,5 +1160,30 @@ mod tests {
         );
         assert!(attachments_of(&json!({"text": "none"})).is_empty());
     }
-}
 
+    #[test]
+    fn mentioning_an_agent_on_a_decluttered_thread_expands_it_there() {
+        use axel_store::Declutter;
+        assert_eq!(mentioned("@nova run the tests"), Some("nova"));
+        assert_eq!(mentioned("  @nova@mini\nrun them"), Some("nova"), "a host names the same agent");
+        assert_eq!(mentioned("@nova"), Some("nova"));
+        assert_eq!(mentioned("ask @nova later"), None, "only a leading mention addresses");
+        assert_eq!(mentioned("@ nobody"), None);
+
+        let store = Store::open_memory().unwrap();
+        let nova = axel_identity::Keypair::generate().public().to_base58();
+        store.insert_agent(&axel_store::NewAgent { pubkey: nova.clone(), name: "nova".into(), ..Default::default() }).unwrap();
+        store.set_agent_declutter(&nova, Some(Declutter::Replies)).unwrap();
+        // Not decluttered: a mention changes nothing.
+        expand_mentioned(&store, "T1", "@nova run the tests").unwrap();
+        assert_eq!(store.thread_agent_declutter("T1", &nova).unwrap(), None);
+        store.set_thread_declutter("T1", true).unwrap();
+        expand_mentioned(&store, "T1", "no mention here").unwrap();
+        expand_mentioned(&store, "T1", "@types/node is broken").unwrap();
+        assert_eq!(store.thread_agent_declutter("T1", &nova).unwrap(), None);
+        expand_mentioned(&store, "T1", "@Nova run the tests").unwrap();
+        assert_eq!(store.effective_declutter("T1", &nova).unwrap(), Declutter::Everything);
+        assert_eq!(store.effective_declutter("T2", &nova).unwrap(), Declutter::Replies, "this thread only");
+        assert_eq!(store.agent_declutter(&nova).unwrap(), Some(Declutter::Replies), "its own level stays");
+    }
+}

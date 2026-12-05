@@ -10,6 +10,9 @@ name = "axel"
 path = "src/main.rs"
 
 [dependencies]
+ulid.workspace = true
+ratatui.workspace = true
+axel-swarm = { path = "../swarm" }
 axel-i18n.workspace = true
 crossterm.workspace = true
 axel-identity.workspace = true

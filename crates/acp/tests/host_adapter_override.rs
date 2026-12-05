@@ -66,6 +66,8 @@ fn host(harness: Harness, effort: Effort, agent_env: &[(&str, &str)]) -> Hosted 
     let cwd = dir.path().join("ws");
     std::fs::create_dir_all(&cwd).unwrap();
     let cfg = HostConfig {
+        single_turn: false,
+        session_timeout: None,
         session_id: session.id.clone(),
         thread_id: thread.id.clone(),
         agent_pubkey: agent.public().to_base58(),

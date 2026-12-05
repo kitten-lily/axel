@@ -179,12 +179,16 @@ fn continues_speaker(items: &[ThreadItem], i: usize) -> bool {
 /// The badge over item `i`, a blank line above it so each new message
 /// stands apart (except right after your own, which ends in one), or
 /// nothing when the same speaker goes on.
-fn header_lines(items: &[ThreadItem], i: usize, base: Style, width: usize) -> Vec<Line<'static>> {
-    if continues_speaker(items, i) {
+///
+/// `after_hidden`: a decluttered thread hides what comes right before it.
+/// The row above is then an activity line, not this speaker's last message,
+/// so the badge is drawn again.
+fn header_lines(items: &[ThreadItem], i: usize, base: Style, width: usize, after_hidden: bool) -> Vec<Line<'static>> {
+    if !after_hidden && continues_speaker(items, i) {
         return Vec::new();
     }
     let Some(h) = speaker_header(&items[i], base, width) else { return Vec::new() };
-    let after_yours = items[..i]
+    let after_yours = !after_hidden && items[..i]
         .iter()
         .rev()
         .find(|it| it.kind != ItemKind::TurnEnd)
@@ -339,7 +343,50 @@ pub fn row_lines(v: &ThreadView, row: &Row, width: usize, selected: bool) -> Vec
         Row::Fold(idxs) => fold_row(v, idxs, width, paint),
         Row::Tool { idx, .. } => tool_row(v, &v.data.items[*idx], width, paint),
         Row::Choice(i) => choice_row(v, &v.data.items[*i], width, paint),
+        Row::Quiet { idxs, .. } => activity_lines(&v.data.items, &crate::declutter::quiet(&v.data, idxs), width, |_| selected),
     }
+}
+
+/// What declutter holds back between two rows: a line per agent, saying
+/// what it last said (or did) there, then how much more there is:
+/// `⋯ nova  All green; the flaky test is gone · 9 messages · 14 tool calls`.
+/// Exactly one line per agent, cut to `width`: the stream links each line,
+/// one by one.
+pub fn activity_lines(items: &[ThreadItem], q: &crate::declutter::Quiet, width: usize, is_selected: impl Fn(usize) -> bool) -> Vec<Line<'static>> {
+    q.agents
+        .iter()
+        .enumerate()
+        .map(|(n, a)| {
+            let paint = RowPaint::new(is_selected(n));
+            let RowPaint { selected, base, dim } = paint;
+            let name = a.name.to_lowercase();
+            let lead = "  ⋯ ";
+            let (text, tail) = held_text(items, a, width.saturating_sub(text_width(lead) + text_width(&name) + 2));
+            let name_style = if selected { base.add_modifier(Modifier::BOLD) } else { Style::default().fg(theme::agent_color(a.color)) };
+            // With nothing said or done to quote, the counts follow the name directly.
+            let tail = if text.is_empty() { tail.trim_start_matches(" · ").to_string() } else { tail };
+            Line::from(vec![Span::styled(lead, paint.marker()), Span::styled(name, name_style), Span::styled(format!("  {text}"), dim), Span::styled(tail, dim)])
+        })
+        .collect()
+}
+
+/// What an agent's hidden work reads as, in `room` columns: what it last
+/// said (or, having said nothing, what its tool calls did), then how much is
+/// hidden, by kind.  The count is kept whole; the text gives way.
+pub fn held_text(items: &[ThreadItem], a: &crate::declutter::QuietAgent, room: usize) -> (String, String) {
+    let said = a.last_message.and_then(|i| match &items[i].body {
+        ItemBody::Text(t) => Some(one_line(&clean_text(t))),
+        _ => None,
+    });
+    // With nothing said, the calls are the text: don't count them again.
+    let counted = if said.is_some() { a.hidden } else { crate::declutter::Hidden { tool_calls: 0, ..a.hidden } };
+    let tail = if counted.is_empty() { String::new() } else { format!(" · {}", counted.label()) };
+    let room = room.saturating_sub(text_width(&tail));
+    let text = said.unwrap_or_else(|| {
+        let calls: Vec<&ThreadItem> = a.tools.iter().map(|&i| &items[i]).collect();
+        if calls.is_empty() { String::new() } else { fold_summary(&calls, room) }
+    });
+    (ellipsize(&text, room), tail)
 }
 
 /// The styles a row draws with: reversed when it is the selected row.
@@ -384,7 +431,7 @@ fn prose_row(v: &ThreadView, i: usize, width: usize, paint: RowPaint) -> Vec<Lin
         (_, ItemBody::Text(t)) => {
             // Agent: header line (badge + time), the response starts below
             // it. Right after its own message, the same agent goes on under it.
-            let mut lines = header_lines(items, i, base, width);
+            let mut lines = header_lines(items, i, base, width, v.follows_hidden(i));
             // Agents write Markdown: show it styled, its markers dropped.
             lines.extend(super::markdown::md_lines(&clean_text(t), width, base));
             lines
@@ -398,7 +445,7 @@ fn prose_row(v: &ThreadView, i: usize, width: usize, paint: RowPaint) -> Vec<Lin
 fn relay_lines(v: &ThreadView, i: usize, text: &str, width: usize, paint: RowPaint) -> Vec<Line<'static>> {
     let RowPaint { base, dim, .. } = paint;
     let it = &v.data.items[i];
-    let mut lines = header_lines(&v.data.items, i, base, width);
+    let mut lines = header_lines(&v.data.items, i, base, width, v.follows_hidden(i));
     let to = it.relay_to.clone().unwrap_or_default();
     lines.push(Line::from(vec![Span::styled("→ ", dim), Span::styled(to.to_lowercase(), dim.bold())]));
     let gutter = Span::styled(RELAY_GUTTER, dim);
@@ -419,7 +466,7 @@ fn user_message_lines(v: &ThreadView, i: usize, text: &str, width: usize, paint:
     match speaker_header(it, base, width) {
         // Another participant: header line, text below.
         Some(_) => {
-            let head = header_lines(&v.data.items, i, base, width);
+            let head = header_lines(&v.data.items, i, base, width, v.follows_hidden(i));
             lines.splice(0..0, head);
         }
         // You: no badge, the time on your first line.
@@ -841,6 +888,16 @@ fn mode_spans(v: &ThreadView) -> Vec<Span<'static>> {
             .map_or(theme::ACCENT, |(_, c)| theme::agent_color(*c));
         vec![Span::styled("→ ".to_string(), theme::dim()), Span::styled(t, Style::default().fg(color)), Span::styled(" · ".to_string(), theme::dim())]
     });
+    // Declutter, as a HUD names it, with what it holds back.
+    let mut target = target;
+    if v.data.declutter {
+        let hidden = v.hidden().hidden().messages();
+        target.get_or_insert_with(Vec::new).extend([
+            Span::styled("DCLT".to_string(), theme::accent()),
+            Span::styled(format!(" {}", t!("{n} hidden", n = hidden)), theme::dim()),
+            Span::styled(" · ".to_string(), theme::dim()),
+        ]);
+    }
     let Some(s) = v.mode_session() else { return target.unwrap_or_default() };
     let (label, color) = match s.mode {
         crate::model::RuntimeMode::Autopilot => (t!("⏵⏵ autopilot on"), theme::ACCENT),
@@ -992,9 +1049,9 @@ fn composer_hint(v: &ThreadView) -> &'static str {
     } else if v.is_working() {
         t!("agent is working · Enter sends into its turn · ^S interrupts")
     } else if v.compose_only {
-        t!("message the thread · @name for someone else")
+        t!("message the thread · @name · /swarm agents $budget brief")
     } else {
-        t!("message the thread · @name for someone else · Esc dashboard")
+        t!("message the thread · @name · /swarm agents $budget brief · Esc dashboard")
     }
 }
 

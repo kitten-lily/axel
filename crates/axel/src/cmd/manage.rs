@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use axel_i18n::t;
 use axel_store::{SessionFilter, SessionState, StatusState};
 use axel_tui::ThreadOp;
-use axel_tui::manage::{ManageData, Outcome, SessionRow, SessionStatus, run_manage};
+use axel_tui::manage::{DeclutterData, LevelSource, ManageData, Outcome, SessionRow, SessionStatus, run_manage_with};
 
 use super::Ctx;
 
@@ -21,9 +21,20 @@ pub fn run(thread: &str) -> Result<()> {
     let ctx = Ctx::open()?;
     let t = super::thread::resolve(&ctx, thread)?;
     let mut note: Option<String> = None;
+    // A declutter change is carried out while the pane stays up: only the
+    // step's own data is read again, not the sessions and their spend.
+    let mut on_declutter = |outcome: &Outcome| -> (Option<DeclutterData>, String) {
+        let note = match act(&ctx, &t.id, outcome) {
+            Ok(note) => note.unwrap_or_default(),
+            Err(e) => format!("{e:#}"),
+        };
+        (declutter(&ctx, &t.id).ok(), note)
+    };
     loop {
-        let data = load(&ctx.store, &t.id, note.take())?;
-        let outcome = run_manage(data)?;
+        let mut data = load(&ctx.store, &t.id, note.take())?;
+        // A view's setting: the pane opens without it when it can't be read.
+        data.declutter = declutter(&ctx, &t.id).ok();
+        let outcome = run_manage_with(data, &mut on_declutter)?;
         note = Some(match act(&ctx, &t.id, &outcome) {
             Ok(None) => break,
             Ok(Some(n)) => n,
@@ -35,6 +46,30 @@ pub fn run(thread: &str) -> Result<()> {
     }
     super::ui::close_own_layer(&ctx);
     Ok(())
+}
+
+/// What the declutter step shows for `thread_id` (RFD 0008).
+fn declutter(ctx: &Ctx, thread_id: &str) -> Result<DeclutterData> {
+    let owner = ctx.owner()?.public().to_base58();
+    let thread = axel_tui::load_thread_data(&ctx.store, &owner, thread_id)?;
+    let agents = ctx.store.list_agents()?;
+    let source_of = |name: &str| -> LevelSource {
+        let Some(a) = agents.iter().find(|a| a.name.eq_ignore_ascii_case(name)) else { return LevelSource::Default };
+        // An unreadable row reads as unset: the level shown is still the one applied.
+        if ctx.store.thread_agent_declutter(thread_id, &a.pubkey).ok().flatten().is_some() {
+            LevelSource::Thread
+        } else if ctx.store.agent_declutter(&a.pubkey).ok().flatten().is_some() {
+            LevelSource::Agent
+        } else {
+            LevelSource::Default
+        }
+    };
+    Ok(axel_tui::manage::declutter_data(&thread, source_of))
+}
+
+/// The agent named `name`, whatever its case.
+fn agent_named(ctx: &Ctx, name: &str) -> Result<axel_store::Agent> {
+    ctx.store.list_agents()?.into_iter().find(|a| a.name.eq_ignore_ascii_case(name)).with_context(|| t!("no agent named {name}", name = format!("{name:?}")))
 }
 
 /// Carry out an outcome; the footer line to show, or `None` to close.
@@ -80,6 +115,29 @@ pub(super) fn act(ctx: &Ctx, thread_id: &str, outcome: &Outcome) -> Result<Optio
         Outcome::Rename(title) => {
             ctx.store.update_thread(&ctx.owner()?, thread_id, Some(title), None)?;
             t!("renamed to {title}", title = title)
+        }
+        Outcome::Declutter(on) => {
+            ctx.store.set_thread_declutter(thread_id, *on)?;
+            if *on { t!("declutter on").into() } else { t!("declutter off").into() }
+        }
+        Outcome::Level { agent, level } => {
+            let a = agent_named(ctx, agent)?;
+            ctx.store.set_thread_agent_declutter(thread_id, &a.pubkey, *level)?;
+            match level {
+                Some(level) => t!("{agent}: {level} on this thread", agent = a.name, level = level),
+                None => t!("{agent}: back to its own level", agent = a.name),
+            }
+        }
+        Outcome::DefaultLevel { agent, level } => {
+            let a = agent_named(ctx, agent)?;
+            ctx.store.set_agent_declutter(&a.pubkey, Some(*level))?;
+            // The thread no longer needs to say what the agent now says itself.
+            ctx.store.set_thread_agent_declutter(thread_id, &a.pubkey, None)?;
+            t!("{agent}: {level} on every thread", agent = a.name, level = level)
+        }
+        Outcome::ResetLevels => {
+            ctx.store.clear_thread_declutter(thread_id)?;
+            t!("every agent back to its own level on this thread").into()
         }
         Outcome::HardReset => {
             // Ended as a hard reset: the next summon of these agents starts a
@@ -253,6 +311,7 @@ pub(super) fn load(store: &axel_store::Store, thread_id: &str, note: Option<Stri
         agents: agent_names,
         hosts: store.hosts()?.into_iter().map(|h| h.label).collect(),
         note,
+        declutter: None,
     })
 }
 

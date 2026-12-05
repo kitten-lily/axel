@@ -338,6 +338,8 @@
   zh-Hans: "没有可显示的智能体会话"
 "edited":
   zh-Hans: "已编辑"
+"sent":
+  zh-Hans: "已发送"
 "queued ({n})":
   zh-Hans: "已排队（{n}）"
 "queued · runs when the turn ends · ^S interrupts for it":
@@ -670,16 +672,80 @@
   zh-Hans: "⏵ 操作前先询问"
 "{agent} on {host}":
   zh-Hans: "{agent} 在 {host} 上"
+"declutter on · ^O shows everything":
+  zh-Hans: "已精简显示 · ^O 显示全部"
+"declutter on":
+  zh-Hans: "已开启精简"
+"declutter off":
+  zh-Hans: "已显示全部"
+"declutter":
+  zh-Hans: "精简"
+"show all":
+  zh-Hans: "显示全部"
+"{n} hidden":
+  zh-Hans: "已隐藏 {n} 条"
+"default":
+  zh-Hans: "默认"
+"its own":
+  zh-Hans: "自身设置"
+"this thread":
+  zh-Hans: "此话题"
+"Declutter":
+  zh-Hans: "精简"
+"off: switch it on, and choose what shows of each agent":
+  zh-Hans: "已关闭：开启它，并设置每个智能体显示多少"
+"off · the thread shows everything":
+  zh-Hans: "已关闭 · 话题显示全部内容"
+"1 update":
+  zh-Hans: "1 条进展"
+"{n} updates":
+  zh-Hans: "{n} 条进展"
+"1 report":
+  zh-Hans: "1 份汇报"
+"{n} reports":
+  zh-Hans: "{n} 份汇报"
+"1 agent message":
+  zh-Hans: "1 条智能体间消息"
+"{n} agent messages":
+  zh-Hans: "{n} 条智能体间消息"
+"on, hiding {what}: choose what shows of each agent":
+  zh-Hans: "已开启，隐藏了 {what}：设置每个智能体显示多少"
+"nothing yet":
+  zh-Hans: "暂无内容"
+"on · hiding {what}":
+  zh-Hans: "已开启 · 隐藏了 {what}"
+"latest work shows in full":
+  zh-Hans: "最新工作完整显示"
+"latest work: no updates or tool calls":
+  zh-Hans: "最新工作：没有进展或工具调用"
+"hiding {what}":
+  zh-Hans: "隐藏了 {what}"
+"{agent}'s latest hidden message:":
+  zh-Hans: "{agent} 最近一条被隐藏的消息："
+"shows everything":
+  zh-Hans: "显示全部"
+"hides nothing":
+  zh-Hans: "不隐藏任何内容"
+"shows replies to you, reports to other agents":
+  zh-Hans: "显示给你的回复、给其他智能体的汇报"
+"hides updates, agent messages, tool calls":
+  zh-Hans: "隐藏进展、智能体间消息、工具调用"
+"shows replies to you":
+  zh-Hans: "显示给你的回复"
+"hides reports to other agents, updates, agent messages, tool calls":
+  zh-Hans: "隐藏给其他智能体的汇报、进展、智能体间消息、工具调用"
+"↑↓ agent  Space level  u unset  p make default  r reset  o on/off  Esc":
+  zh-Hans: "↑↓ 智能体  Space 级别  u 取消  p 设为默认  r 重置  o 开/关  Esc"
 "(shift+tab to cycle)":
   zh-Hans: "（Shift+Tab 切换）"
 "send a message to decline and redirect the agent · Tab to answer":
   zh-Hans: "发送消息以拒绝并重定向智能体 · 按 Tab 回答"
 "agent is working · Enter sends into its turn · ^S interrupts":
   zh-Hans: "智能体正在工作 · Enter 发送到当前轮次 · ^S 打断"
-"message the thread · @name for someone else":
-  zh-Hans: "在话题中发消息 · 用 @name 找其他智能体"
-"message the thread · @name for someone else · Esc dashboard":
-  zh-Hans: "在话题中发消息 · 用 @name 找其他智能体 · Esc 仪表盘"
+"message the thread · @name · /swarm agents $budget brief":
+  zh-Hans: "在话题中发消息 · @name · /swarm 智能体 $预算 任务描述"
+"message the thread · @name · /swarm agents $budget brief · Esc dashboard":
+  zh-Hans: "在话题中发消息 · @name · /swarm 智能体 $预算 任务描述 · Esc 仪表盘"
 "last hour":
   zh-Hans: "最近 1 小时"
 "no tokens spent yet":
@@ -1428,6 +1494,25 @@
 "pushing the code to {host}: {error}":
   zh-Hans: "将代码推送到 {host}：{error}"
 
+"{agent} · activity":
+  zh-Hans: "{agent} · 活动"
+"opening the activity in Rex":
+  zh-Hans: "在 Rex 中打开活动"
+"held back by declutter":
+  zh-Hans: "精简视图中隐藏的内容"
+"This stretch is no longer among the thread's newest items.":
+  zh-Hans: "这一段已不在此话题最新的条目中。"
+"{agent}: {level} on this thread":
+  zh-Hans: "{agent}：在此话题中为 {level}"
+"{agent}: back to its own level":
+  zh-Hans: "{agent}：恢复自身设置"
+"{agent}: {level} on every thread":
+  zh-Hans: "{agent}：在所有话题中为 {level}"
+"every agent back to its own level on this thread":
+  zh-Hans: "此话题中的所有智能体已恢复自身设置"
+"declutter  {level}":
+  zh-Hans: "精简  {level}"
+
 # --- acp ---
 # The session host's pane lines.
 "adapter: {command}":
@@ -1914,3 +1999,24 @@
   zh-Hans: "此命令不能带附件"
 "a newer axel upgraded the database (schema {found}, this host knows {known}): restart this session":
   zh-Hans: "更新版本的 axel 已升级数据库（架构 {found}，此主机只支持 {known}）：请重启此会话"
+"select all":
+  zh-Hans: "全选"
+"Ctrl+D again deletes “{title}”":
+  zh-Hans: "再次按 Ctrl+D 删除“{title}”"
+"Ctrl+D again deletes {n} threads and stops their sessions":
+  zh-Hans: "再次按 Ctrl+D 删除 {n} 个话题并停止其会话"
+"{completed} updated · {failed} failed":
+  zh-Hans: "已更新 {completed} 个 · 失败 {failed} 个"
+"{n} selected · {count}":
+  zh-Hans: "已选择 {n} 个 · {count}"
+
+"The thread directory is unavailable.":
+  zh-Hans: "话题目录不可用。"
+"opening the thread directory":
+  zh-Hans: "打开话题目录"
+"The file manager could not open the thread directory.":
+  zh-Hans: "文件管理器无法打开话题目录。"
+"stopping the file manager launcher":
+  zh-Hans: "停止文件管理器启动器"
+"The file manager launcher timed out.":
+  zh-Hans: "文件管理器启动器超时。"

@@ -312,3 +312,113 @@ with `agy acp --login` for initial sign-in.
 The [model guide](https://antigravity.google/docs/models/) identifies Neon as
 a model, with `gemini-4-neon-xhigh` as a CLI identifier.
 We use the shared ACP host and its model negotiation. We need no new adapter.
+
+## Swarm primitives (2026-11-30)
+
+Read the owner's five-page PDF,
+[*spawn more overlords*](https://x.com/cavemanloverboy/article/2127148892068188374), by
+chronomancer cavius, @caveman4overboy, published 2026-11-29.
+Snapshot SHA-256:
+`8fbb7dfcfaa8ff9d7bba32ddddcca116bc03251dc29ab4f3bca530ba4f2361be`.
+Text was extracted and all five pages were rendered and inspected.
+The author proposes nested spawning, direct messages and a shared board.
+Topology stays in instructions: fan-out/fan-in, tournaments, feedback loops,
+recursive exploration and peer meshes. The author explicitly identifies the
+tradeoff: instructions do not deterministically enforce topology.
+The reported million-line audits and hundreds of agents are author claims,
+not reproduced measurements. Role permissions, model choice and spend caps
+remain reasons to own runtime control. We take the primitives and flexible
+topology, with enforced admission and recovery. We do not infer coding
+throughput or verified findings from the anecdote.
+
+### T3 Code
+
+Read local checkout `e703353f11c1a11b9042b554f962d9035b4906b2`.
+This is source inspection, not an exercised swarm.
+
+- `apps/server/src/provider/acp/AntigravityProtocol.ts` recognizes
+  `swarm`, `post_message`, `read_board` and `swarm_wait`, using provider
+  metadata and legacy tool titles to present operations.
+- `apps/server/src/provider/acp/AntigravityChildWork.ts` parses native
+  launches, including `swarm` add requests. It bounds reads and correlates
+  launches with native records. Ambiguous records provide no proof.
+  It reads SQLite trajectory payloads and detached-child files, including
+  `.system_generated/swarm/members.json`.
+- `packages/contracts/src/orchestrationV2.ts`,
+  `OrchestrationV2NativeChildWork`, explicitly makes native children
+  read-only. The result carries conversation identity, role, prompt, steps
+  and truncation. Provider-native workers are not independent T3 sessions
+  that this interface can message.
+
+Take the child-work presentation, explicit missing data and provenance.
+Private protobuf fields and profile files are a version-sensitive compatibility
+cost. Inspecting them is distinct from controlling a swarm.
+For Axel, prefer structured ACP signals. Any later file reader needs a separate
+bounded, read-only adapter and cannot drive task acceptance.
+
+### nanocodex / nanocode
+
+Read local checkout `5bc0825e3798eefdcdd86105fa61e2e66d769359`.
+This is source inspection, not a benchmark or simulator run.
+
+- `crates/core/board-fold/src/tasks.rs` and `docs/board.md` define task
+  terms, dependency readiness, claims, retries and derived stages. Claims
+  name a worker and an expiry; renew, release and finish name the claim.
+- `crates/runtime/board/src/lib.rs` provides keyed submission and conflict
+  reconciliation over an append log. `crates/core/dispatch/src/lib.rs`
+  separates a pure plan from effects, with spawn intents, resource budgets
+  and typed actions.
+- `crates/runtime/dispatcher/src/lib.rs::Dispatcher::pass` refreshes the
+  board, snapshots agents, plans, executes and flushes operations.
+  `crates/runtime/subagents/src/pool.rs` supplies the worker pool adapter.
+- `crates/runtime/subagents/src/task_tree.rs` tracks parent/session
+  identity; `capacity.rs` reports admission exhaustion as `SpawnQueued`.
+  `policy.rs` validates offered models and thinking bounds.
+  `authority.rs` distinguishes root authority.
+- `crates/runtime/subagents/src/durable.rs` and
+  `runtime/restore.rs` journal and rehydrate child state.
+  The repository instructions require uncertain dispatched work to be
+  surfaced rather than silently replayed.
+
+Take stable attempt identity, claim fencing, idempotent commands, separation
+of scheduling from effects and explicit unknown outcomes. Keep Axel's signed
+log, identities, sessions and ACP hosts. We do not propose adopting nanocode's
+provider runtimes, board partitions or WASM infrastructure.
+
+See [RFD 0010](rfd/0010-bounded-swarms.md) for the proposed adaptation.
+
+## Rex Activity sidebar, snapshot 2264 (2026-12-03)
+
+Inspected the installed app with `rex client ls --json`,
+`rex -C CLIENT actions --json`, and
+`rex api describe com.superlogical.terminal.program_status --json`.
+The server's API list alone does not list the app's sidebar actions.
+
+The app offers `client.sidebar.activity.toggle`,
+`client.sidebar.activity.by_session`, `client.sidebar.activity.by_priority`,
+and `pane.view_activity`. Notification settings include system notifications,
+Dock badges, sounds and tab indicators, with per-state controls. Discovery
+reads settings schemas, not their current enabled values.
+
+The [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status)
+uses OSC 7501. Reports carry `state`, optional blocked `kind`, `app`, `title`,
+`msg`, `progress`, and hierarchical `id`. Text is base64-encoded UTF-8.
+Each report replaces its record. `clear` removes a record and descendants.
+Rex decides presentation and notification behavior. Status messages do not
+encode executable actions or arbitrary sidebar widgets.
+
+Axel already emits the protocol in `crates/rex/src/osc.rs`. The host reports
+its task message in `crates/acp/src/host.rs`. The visible thread view in
+`crates/tui/src/stream.rs` emits agent records without message or progress,
+and a root message such as `astra working`. A live API read confirmed that
+shape. To enrich Activity, carry the stored status message and progress into
+those records, using the thread title for the root and agent names for children.
+Swarm task IDs could form bounded child records, with completed-task counts
+as measured progress rather than invented model completion percentages.
+
+Executable actions are a separate client API. `crates/rex/src/control.rs`
+registers them through `client.keymap`, handles `client_perform_requested`,
+and replies to the caller. `crates/axel/src/cmd/rex_link.rs` currently offers
+`axel.describe`, `axel.stop`, `axel.controls`, `axel.agent_log`, and `axel.focus`.
+The inspected API does not establish that these actions can be attached as
+buttons to an Activity row. Existing Rex prompts handle approval and questions.

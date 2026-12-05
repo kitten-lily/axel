@@ -21,6 +21,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # Build separately so workspace feature unification cannot hide host dependencies.
+      - run: cargo clippy -p axel-core --all-targets --locked -- -D warnings
+      - run: cargo test -p axel-core --locked
+      - run: cargo test -p axel-acp --no-default-features --lib --locked
 
   test-linux:
     name: Clippy and tests (Linux)
@@ -34,3 +38,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # Build separately so workspace feature unification cannot hide host dependencies.
+      - run: cargo clippy -p axel-core --all-targets --locked -- -D warnings
+      - run: cargo test -p axel-core --locked
+      - run: cargo test -p axel-acp --no-default-features --lib --locked

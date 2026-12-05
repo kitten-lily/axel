@@ -71,6 +71,8 @@ fn fixture(mode: RuntimeMode, harness: Harness, initial_prompt: Option<&str>) ->
     let cwd = dir.path().join("ws");
     std::fs::create_dir_all(&cwd).unwrap();
     let cfg = HostConfig {
+        single_turn: false,
+        session_timeout: None,
         session_id: session.id.clone(),
         thread_id: thread.id.clone(),
         agent_pubkey: agent.public().to_base58(),
@@ -1664,5 +1666,59 @@ fn a_host_refuses_new_turns_once_a_newer_axel_upgraded_the_database() {
     assert_eq!(f.store.turns(&f.thread_id).unwrap().len(), 1, "no second turn started");
     f.store.connection().pragma_update(None, "user_version", axel_store::SCHEMA_VERSION).unwrap();
     send_ok(&sock, Command::Stop);
+    host.join().unwrap().unwrap();
+}
+
+#[test]
+fn supervised_host_finishes_one_turn_without_a_stop_command() {
+    let mut fixture = fixture(RuntimeMode::Autopilot, fake_harness(), Some("hello"));
+    fixture.cfg.single_turn = true;
+    fixture.cfg.session_timeout = Some(Duration::from_secs(10));
+    let host = spawn_host(&fixture);
+    wait_until("single-turn host exits", Duration::from_secs(15), || host.is_finished());
+    host.join().unwrap().unwrap();
+    assert_eq!(fixture.store.turns(&fixture.thread_id).unwrap().len(), 1);
+    assert!(!fixture.cfg.socket_path.exists());
+}
+
+#[test]
+fn supervised_host_deadline_does_not_need_the_controller() {
+    let mut fixture = fixture(RuntimeMode::Autopilot, fake_harness(), None);
+    fixture.cfg.single_turn = true;
+    fixture.cfg.session_timeout = Some(Duration::from_millis(100));
+    let host = spawn_host(&fixture);
+    wait_until("independent deadline", Duration::from_secs(10), || host.is_finished());
+    host.join().unwrap().unwrap();
+    assert!(!fixture.cfg.socket_path.exists());
+    assert!(fixture.pane.text().contains("session deadline reached"));
+}
+
+#[test]
+fn codex_question_blocks_autopilot_and_emits_osc_until_the_owner_answers() {
+    let harness = Harness::Custom(env!("CARGO_BIN_EXE_codex_acp").into());
+    let mut f = fixture(RuntimeMode::Autopilot, harness, None);
+    f.cfg.env.push(("CODEX_EXECUTABLE".into(), env!("CARGO_BIN_EXE_fake_codex").into()));
+    let host = spawn_host(&f);
+    wait_until("codex idle", Duration::from_secs(10), || {
+        f.store.get_session(&f.session_id).unwrap().unwrap().state == SessionState::Idle
+    });
+    send_ok(&f.cfg.socket_path, Command::Prompt { text: "ask".into(), attachments: vec![], steer: false, from: None });
+    let question = || f.store.items(&f.session_id, 0, 100).unwrap().into_iter().find(|item| item.kind == ItemKind::Question);
+    wait_until("codex question and OSC", Duration::from_secs(10), || {
+        question().is_some_and(|item| item.status == Some(ItemStatus::Pending))
+            && f.pane.text().contains("state=blocked:kind=question")
+    });
+    let item = question().unwrap();
+    assert_eq!(item.content["title"], "Swarm: How did you launch it?");
+    assert_eq!(f.store.get_session(&f.session_id).unwrap().unwrap().state, SessionState::Blocked);
+    send_ok(&f.cfg.socket_path, Command::Answer { item_id: item.id, option_id: "answer:0".into() });
+    // The turn row is saved before the final OSC record, so it is not a completion barrier.
+    wait_until("codex done OSC", Duration::from_secs(10), || f.pane.text().contains("state=done"));
+    assert_eq!(question().unwrap().status, Some(ItemStatus::Answered));
+    assert!(f.pane.text().contains("Plain language"));
+    let text = f.pane.text();
+    let after = text.split("state=blocked:kind=question").last().unwrap();
+    assert!(after.contains("state=working") && after.contains("state=done"));
+    send_ok(&f.cfg.socket_path, Command::Stop);
     host.join().unwrap().unwrap();
 }

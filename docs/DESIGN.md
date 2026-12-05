@@ -224,7 +224,13 @@ $ axel                               # in any Rex terminal
      goes back to the prompt. Esc in either pane closes both.
    - In that pane, like t3code's sidebar: **Ctrl+S** settles a thread (finished,
      still listed) or reopens a settled one; **Ctrl+X** archives it (hidden; `axel
-     thread reopen` brings it back); **Ctrl+D** twice deletes it. Archive and delete
+     thread reopen` brings it back); **Ctrl+D** twice deletes it. Tab marks a row and moves down; Ctrl+A marks
+     filtered results, up to 1000. Marked rows have checkboxes and a selection count.
+     Filtering keeps the selection, including hidden rows. Esc clears it first.
+     Management shortcuts act on all marked rows, or the cursor when none are marked.
+     Ctrl+S settles a mixed selection and reopens an entirely settled selection.
+     Delete confirms the exact selected set; another key cancels confirmation.
+     Successful operations clear their marks; failures stay selected with an error. Archive and delete
      stop the thread's live sessions first. A deleted thread is a tombstone
      (`state = deleted`): the log is append-only, so it stays in the log but is hidden
      everywhere, including `axel thread ls --all`. The CLI has the same verbs:
@@ -1058,6 +1064,33 @@ thread view (TUI, any pane) ──unix socket──▶ axel session host <id> �
   A finished turn is recorded `done` (cancelled: `idle`, failed: `error`), which Rex marks
   as an unseen result, and the pane rings the bell (BEL) whenever an agent becomes `done`
   or `blocked`, as Claude Code does when it finishes or needs you.
+- **Declutter** (RFD 0008): Ctrl+O in the composer switches the thread between
+  everything and a decluttered view, as a HUD's declutter does. It is a view only:
+  no item is removed, and sending, reply targets, agent states and catch-up see the
+  whole thread either way. Decluttered, the owner's messages, permissions and
+  questions (pending or answered) and errors always show. Of an agent, the thread
+  shows what its level says: `everything` is everything, with the messages it sends and
+  gets; `outcomes` (the default) is the last assistant message of each finished turn;
+  `replies` is that only for turns the owner started. The level is the thread's
+  for that agent when it has one, else the agent's own (`axel agent edit NAME
+  --declutter everything|outcomes|replies|default`). Addressing an agent by name in the
+  composer of a decluttered thread sets the thread's level for it to `everything`. A turn
+  still running shows none of its prose: its last message isn't known until it ends.
+  Everything held back between two rows that show is **activity**, a line per agent:
+  what it last said there, or what its tool calls did, and how much more there is
+  (`⋯ nova  All green; the flaky test is gone · 8 updates · 1 report · 14 tool calls`). In Rex
+  each line links to a floating pane of that agent's held-back work in that stretch
+  (`axel thread activity`); in the full-screen view Space opens it in place. The
+  thread controls (Ctrl+D) have a **Declutter** step (`d`): the switch (`o`), every
+  agent with its level and where it comes from (default, its own, this thread), and
+  under the list what the selected agent last said in the newest held-back stretch.
+  Space steps the selected agent's level for this thread, `u` goes back to its own,
+  `p` saves the level as its own on every thread, `r` puts every agent back to its
+  own on this thread. No change asks first, and the pane stays on the step. The
+  composer footer says `DCLT n hidden`. The switch (`thread_views`) and the levels
+  (`agent_declutter`, `thread_agent_declutter`) are local-only rows, never
+  envelopes; the stream pane reads them on its tick and prints the thread again when
+  they change. The web panes don't declutter yet.
 - **Notes**: `send` with `fyi` (`axel send --fyi`) tags the signed message `fyi`. To a
   live managed session it's `Command::Note`: a `UserMessage` item with `fyi: true`, no
   turn started, read in the next catch-up. It never summons. Inbox entries that already
@@ -1139,3 +1172,154 @@ outside a repository, the turn simply has no checkpoint.
   numbers. Why turns and not commits, and what to borrow from Entire's commit-time
   design: `adr/0001-turn-checkpoints-not-commit-checkpoints.md`.
 
+## Embedded headless sessions
+
+`axel-core` embeds finite ACP sessions in other applications. It depends on
+`axel-acp` with default features disabled. The `managed` feature preserves
+the existing CLI host, adapters, store projection, identity and Rex support.
+The headless dependency graph includes none of those application crates.
+
+The caller supplies the executable, working directory, environment and MCP
+servers. `run` owns the child process group and drives a scoped callback.
+The callback issues sequential turns and receives typed ACP updates through
+a nonblocking observer. Observer failure, protocol limits and deadlines stop
+the session. Interrupted prompts cannot be retried on the same session.
+Permissions default to cancellation. The process inherits no environment.
+These controls complement an external sandbox; they cannot constrain tools
+implemented inside the adapter itself.
+
+The embedding application owns durable inputs, inboxes, tool authority,
+provider policy and restart recovery. This keeps model supervision outside
+latency-sensitive application loops. There is no database or per-update disk
+I/O in the core. Expected provider latency is seconds; local framing and
+callback dispatch should be small by comparison. Input memory is bounded to
+one 1 MiB frame at the transport edge; the SDK also owns protocol state.
+We make no end-to-end latency claim without a provider benchmark.
+
+See [the crate guide](../crates/core/README.md) for the API and limits and
+[the contract](CONTRACTS.md#axel-core) for ownership guarantees.
+## Local swarm admission and replay
+
+`axel-swarm` implements the first foundation of
+[RFD 0010](rfd/0010-bounded-swarms.md). The library supplies deterministic command
+application and a local SQLite journal. The CLI adds a local research controller
+and a dedicated live panel. Existing teams and messages retain their behavior.
+
+A run identifies a root thread, controller environment and finite resource
+policy. Tasks declare existing dependencies. Admission allocates a unique
+attempt generation and reserves active capacity and estimated spend atomically.
+Waiting parents retain their spend reservation while yielding active capacity.
+
+Every write takes an immediate SQLite transaction, replays the bounded journal,
+validates the command and commits its receipt. Request keys are idempotent.
+The host can launch only after a fresh `BeginLaunch` receipt. A repeated receipt
+requires reconciliation and never authorizes another process start.
+
+Lease expiry rejects stale results while retaining capacity and spend.
+Host observations resolve launching or unknown attempts to a known session or a
+confirmed exit. Only exit releases reservations. Evidence submission, confirmed
+exit and explicit trusted-host acceptance are separate steps. Cancellation
+remains pending until every launched attempt has a confirmed exit.
+
+The library trusts its host to verify authority, process identity and evidence.
+The run snapshot returned to a caller is a read model, not a writable authority.
+Its journal is local control state; it is not replicated claim authority.
+See [ADR 0013](adr/0013-local-swarm-controller.md) and the
+[API contract](CONTRACTS.md#axel-swarm-local-run-foundation).
+
+Replay is deliberately bounded for the small-run pilot. At the implementation
+ceilings, 4353 entries of at most 16 KiB plus framing occupy about 69 MiB on disk
+before SQLite overhead; decoding also holds strings and task state in memory.
+Each command performs linear replay and one commit. For a six-start pilot,
+commit latency is expected to dominate CPU. No network or model work occurs.
+Measure before adding snapshots or batching, which complicate recovery.
+
+### Launch a research swarm
+
+Run `axel swarm start "Investigate this module" --agents scout,critic --budget-usd 5`.
+Use names from `axel agent ls`. Each profile needs a local ACP adapter. The first
+agent also writes the final synthesis. Two through four agents are supported;
+`--workers 2` and `--minutes 30` bound concurrency and elapsed time. Each worker
+gets one turn in Plan mode. This is research mode, not verified code promotion.
+
+Start creates an ordinary thread and a detached local controller. In Rex it
+opens a floating swarm panel automatically. Elsewhere it watches in the current
+terminal. The panel shows queued, working, report-ready, failed and unknown
+attempts, plus progress and accounted spend. `q` detaches, `c` cancels and `t`
+opens the thread in Rex. `axel swarm watch RUN` reopens the panel. The final
+synthesis and full worker transcripts live in the thread. The synthesis receives
+bounded report excerpts with session and turn references, not entire transcripts.
+
+The controller holds an OS file lock, commits launch intent, prepares a managed
+session and owns the host child directly. The host exits after one turn and
+reaps its adapter before successful exit. It also has an independent timeout,
+so loss of the controller does not remove the worker deadline. A restarted
+controller treats previously launched workers as unknown until their host's
+atomic completion receipt proves adapter cleanup. It can then recover their
+reports without starting them again. Unlaunched reservations may still start;
+ambiguous launches never do. Cancellation retains unknown reservations.
+
+Each turn reserves an equal share of the owner-supplied estimate. Reported cost
+estimates replace reservations after confirmed exit; missing cost retains the
+whole reservation as an estimate. The panel labels this explicitly. Provider
+native children and escaped processes are outside this pilot's control. Plan
+mode and disabled Axel MCP servers narrow permissions but are not an OS sandbox.
+The controller accepts a successful nonempty research report as synthesis input,
+not as proof of correctness or permission to merge code.
+
+No recursive delegation or arbitrary DAG authoring is exposed by this mode yet.
+The admission library retains those primitives for the later workflows in
+RFD 0010. No model call is made by the test suite.
+
+
+For this five-turn pilot, model round trips dominate expected latency. The
+controller polls at 250 ms, the view at one second. Each journal operation
+replays at most 128 ordinary commands for this mode, each bounded by 16 KiB;
+five reports retain at most 20 KiB of evidence. Existing host transcript storage
+has its own limits and is not included in that estimate. We make no throughput
+claim without a provider benchmark. Signed-event appends take the SQLite writer
+lock before reading, avoiding stale WAL snapshot upgrades between parallel hosts.
+See [ADR 0015](adr/0015-research-swarm-mode.md).
+
+The thread composer also launches research runs with
+`/swarm astra,sol $5 your research brief`. The allowance is required.
+The command uses the thread's workspace and opens the live swarm panel in Rex.
+It is handled locally before agent dispatch. Invalid commands keep their draft
+and show an error. The empty composer advertises the command syntax.
+
+An agent can also run `axel swarm start` when the owner asks in plain language.
+We admit the request under that agent's existing summon policy and persist its
+identity in the plan. Each worker remains a child of the requesting session,
+including after a controller restart. A swarm worker cannot start another swarm.
+This replaces the blanket owner-only start restriction; cancel and resume still
+require the owner.
+
+Codex user-input requests pass through the same pending-question path as Claude
+questions. The host marks the session blocked, emits OSC 7501 with
+`kind=question`, and the composer opens the Rex prompt or its pane fallback.
+Selecting an answer sends its label back under Codex's original question ID.
+Choosing to answer in chat leaves an empty answer list, never an invented choice.
+
+### Rex Activity reporting
+
+The visible thread pane reports a root record titled with the thread and one
+child per agent. It preserves the selected live session's status message and
+measured progress. A pending question or current tool summary supplies more
+specific detail. The root highlights the most urgent agent's message without
+combining unrelated percentages. Detail changes replace records without ringing
+again. Existing OSC encoding bounds text and removes terminal control characters.
+
+The swarm panel reports `task/N` children with worker names and a synthesis row.
+Its percentage counts accepted tasks out of admitted tasks, including synthesis.
+Unknown outcomes and unaccepted exited workers report errors, never completion.
+Detaching clears the panel's records. Updates use the existing refresh interval
+and write only when the serialized activity changes, at most six records per
+pilot run. This adds no network calls or model requests to the refresh path.
+
+### Opening the working directory
+
+Ctrl+P in the thread composer or conversation opens its current directory in
+Finder on macOS, Explorer on Windows, or the default file manager through
+`xdg-open` on Linux. We resolve the thread's worktree on each press, falling back
+to its project directory and then the pane directory. The file manager runs on
+the host running Axel; a remote host does not open a directory on another client.

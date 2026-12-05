@@ -122,7 +122,8 @@ impl Store {
                 envs.len()
             )));
         }
-        let tx = self.conn.unchecked_transaction()?;
+        // Acquire the writer before reading: parallel hosts cannot upgrade stale WAL snapshots.
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
         let mut owed = Replays::default();
         let mut stored: Vec<Option<Stored>> = Vec::with_capacity(envs.len());
         for env in envs {
@@ -219,7 +220,8 @@ impl Store {
     /// Truncate every projection table and replay the whole log.  Local-only
     /// `sessions.transcript_offset` values survive.
     pub fn rebuild_projections(&self) -> Result<(), Error> {
-        let tx = self.conn.unchecked_transaction()?;
+        // Acquire the writer before reading: parallel hosts cannot upgrade stale WAL snapshots.
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
         let offsets = snapshot_offsets(&tx, None)?;
         for table in PROJECTION_TABLES {
             tx.execute(&format!("DELETE FROM {table}"), [])?;

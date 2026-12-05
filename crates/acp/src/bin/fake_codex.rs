@@ -73,6 +73,18 @@ fn main() {
                 reply(json!({ "turn": { "id": turn, "status": "inProgress", "items": [] } }));
                 let text = params["input"][0]["text"].as_str().unwrap_or("").to_string();
                 note("turn/started", json!({ "threadId": THREAD, "turn": { "id": turn } }));
+                if text == "ask" {
+                    send(json!({ "id": 904, "method": "item/tool/requestUserInput", "params": {
+                        "threadId": THREAD, "turnId": turn, "itemId": "question-1", "isBlocking": false,
+                        "questions": [{ "id": "launch", "header": "Swarm", "question": "How did you launch it?",
+                            "options": [{ "label": "Plain language", "description": "Asked the agent" },
+                                        { "label": "Slash command", "description": "Entered /swarm" }] }]
+                    } }));
+                    let answer = wait_reply(&mut lines, 904);
+                    note("item/completed", json!({ "item": { "type": "agentMessage", "id": "answer", "text": answer.to_string() } }));
+                    note("turn/completed", json!({ "threadId": THREAD, "turn": { "id": turn, "status": "completed" } }));
+                    continue;
+                }
                 if text == "sleep" {
                     while let Some(Ok(l)) = lines.next() {
                         let Ok(m) = serde_json::from_str::<Value>(&l) else { continue };

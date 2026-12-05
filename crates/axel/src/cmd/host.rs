@@ -1457,7 +1457,7 @@ fn move_here(ctx: &Ctx, s: &axel_store::Session, agent: &axel_store::Agent, from
         attachments: vec![],
     };
     let opts = launch::LaunchOptions {
-        target: launch::Target::NewWindow,
+        mode_cap: None,        target: launch::Target::NewWindow,
         runtime: Some(axel_store::SessionRuntime::Managed),
         prompt: Some(prompt),
         attachments: vec![],
@@ -1850,7 +1850,7 @@ fn start_job(ctx: &Ctx, job: &Job) -> Result<String> {
         attachments: vec![],
     };
     let opts = launch::LaunchOptions {
-        target: launch::Target::NewWindow,
+        mode_cap: None,        target: launch::Target::NewWindow,
         runtime: Some(axel_store::SessionRuntime::Managed),
         prompt: Some(job.prompt.clone()),
         attachments,

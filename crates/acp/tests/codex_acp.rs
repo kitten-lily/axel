@@ -286,3 +286,29 @@ fn the_agents_effort_is_a_config_override_on_new_and_resumed_threads() {
     assert_eq!(starts[1]["config"]["mcp_servers"]["axel"]["command"], "/bin/axel", "the MCP override stays");
     assert_eq!(logged(&log, "thread/resume")[0]["config"], json!({ "model_reasoning_effort": "low" }));
 }
+
+#[test]
+fn user_questions_reach_the_client_and_answers_return_by_question_id() {
+    for choice in ["answer:0", "answer:none"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = Agent::start(dir.path());
+        init(&mut agent);
+        let (_, session) = agent.call("session/new", json!({ "cwd": dir.path(), "mcpServers": [] }), |_| json!({}));
+        let mut asked = 0;
+        let (_, reply) = agent.call("session/prompt", json!({
+            "sessionId": session["result"]["sessionId"], "prompt": [{ "type": "text", "text": "ask" }]
+        }), |request| {
+            asked += 1;
+            assert_eq!(request["method"], "session/request_permission");
+            assert_eq!(request["params"]["toolCall"]["title"], "Swarm: How did you launch it?");
+            assert_eq!(request["params"]["options"][0]["optionId"], "answer:0");
+            json!({ "outcome": { "outcome": "selected", "optionId": choice } })
+        });
+        assert_eq!(asked, 1);
+        assert_eq!(reply["result"]["stopReason"], "end_turn");
+        let log = codex_log(dir.path());
+        let answer = log.iter().find_map(|entry| entry.get("approval_reply")).unwrap();
+        let expected = if choice == "answer:0" { json!(["Plain language"]) } else { json!([]) };
+        assert_eq!(answer["answers"]["launch"]["answers"], expected);
+    }
+}

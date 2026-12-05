@@ -55,3 +55,7 @@ or a plan with open questions (an RFD).
 | [0010](0010-native-scrollback-for-diff-reading.md) | Native terminal scrollback for reading diffs, explicit line review | accepted |
 | [0011](0011-schema-upgrades-never-lose-data.md) | Opening the database never loses data: copy before upgrading, refuse what we don't understand | accepted |
 | [0012](0012-agents-are-profiles-with-instances-per-machine.md) | An agent is a profile with an instance per machine, and a machine's key is its device key | accepted |
+| [0014](0014-embed-scoped-headless-agent-sessions.md) | Embed scoped headless agent sessions without the managed host | accepted |
+| [0013](0013-local-swarm-controller.md) | Keep swarm admission under one local controller | accepted |
+| [0015](0015-research-swarm-mode.md) | Ship research swarms as finite managed turns with a live panel | accepted |
+| [0016](0016-agent-requested-research-swarms.md) | Admit agent-requested research swarms through summon policy | accepted |

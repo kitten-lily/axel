@@ -36,6 +36,10 @@ pub fn run(cmd: ThreadCommand) -> Result<()> {
             drop(ctx);
             super::links::show_tools(&thread, &fold)
         }
+        ThreadCommand::Activity { thread, after, agent } => {
+            drop(ctx);
+            super::links::show_activity(&thread, &after, &agent)
+        }
         ThreadCommand::Diff { thread, session, turn, stat, pane } => {
             drop(ctx);
             super::diff::run(&thread, session.as_deref(), turn, stat, pane)
@@ -133,7 +137,7 @@ fn new_thread(ctx: &Ctx, args: NewThread) -> Result<()> {
         return Ok(());
     }
     let req = LaunchRequest { title, projects, agent_pubkey: a.pubkey, workspace, branch, thread_id: None, attachments: vec![] };
-    let opts = launch::LaunchOptions { target: launch::Target::NewWindow, runtime: runtime.map(rt), prompt: None, attachments: vec![], work_dir: None, resume: None };
+    let opts = launch::LaunchOptions { mode_cap: None, target: launch::Target::NewWindow, runtime: runtime.map(rt), prompt: None, attachments: vec![], work_dir: None, resume: None };
     report(launch::launch(ctx, req, opts)?)
 }
 
@@ -147,7 +151,7 @@ fn spawn(ctx: &Ctx, thread: &str, agent: &str, prompt: Option<String>, runtime: 
         return Ok(());
     }
     let req = LaunchRequest { title: t.title.clone(), projects: vec![], agent_pubkey: a.pubkey, workspace: WorkspaceKind::InPlace, branch: None, thread_id: Some(t.id), attachments: vec![] };
-    let opts = launch::LaunchOptions { target: launch::Target::NewWindow, runtime: runtime.map(rt), prompt, attachments: vec![], work_dir: None, resume: None };
+    let opts = launch::LaunchOptions { mode_cap: None, target: launch::Target::NewWindow, runtime: runtime.map(rt), prompt, attachments: vec![], work_dir: None, resume: None };
     report(launch::launch(ctx, req, opts)?)
 }
 

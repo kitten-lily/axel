@@ -32,11 +32,12 @@ pub fn render(frame: &mut Frame, p: &ThreadPicker, focused: bool, now: i64) {
         top,
     );
     let (open, settled) = p.counts();
-    let count = match (p.filter.is_empty(), settled) {
+    let mut count = match (p.filter.is_empty(), settled) {
         (true, 0) => open.to_string(),
         (true, s) => t!("{open} open · {settled} settled", open = open, settled = s),
         (false, _) => format!("{}/{}", visible.len(), p.threads.len()),
     };
+    if !p.marked.is_empty() { count = t!("{n} selected · {count}", n = p.marked.len(), count = count); }
     frame.render_widget(Paragraph::new(Line::from(Span::styled(count, theme::dim())).right_aligned()), top);
     if let Some(n) = &p.notice {
         frame.render_widget(Paragraph::new(Line::from(Span::styled(n.clone(), theme::danger()))), bottom);
@@ -63,12 +64,14 @@ pub fn render(frame: &mut Frame, p: &ThreadPicker, focused: bool, now: i64) {
         frame.render_widget(Paragraph::new(Line::from(Span::styled(msg, theme::dim()))), list);
         return;
     }
-    let cols = plan_thread_cols(list.width as usize);
+    let cols = plan_thread_cols(list.width.saturating_sub(4) as usize);
     let rows = list.height as usize;
     let first = p.sel.saturating_sub(rows.saturating_sub(1));
     for (n, &i) in visible.iter().enumerate().skip(first).take(rows) {
-        let row = Rect::new(list.x, list.y + cells(n - first), list.width, 1);
+        let row = Rect::new(list.x + 4, list.y + cells(n - first), list.width.saturating_sub(4), 1);
         let t = &p.threads[i];
+        let mark = if p.marked.contains(&t.id) { "[x]" } else { "[ ]" };
+        frame.render_widget(Paragraph::new(Span::styled(mark, theme::accent())), Rect::new(list.x, row.y, 3, 1));
         render_thread_row(frame, t, row, &cols, focused && n == p.sel, now);
         if t.settled {
             // The settled shelf: a check instead of the live glyph, the row dimmed.
@@ -78,6 +81,25 @@ pub fn render(frame: &mut Frame, p: &ThreadPicker, focused: bool, now: i64) {
                 cell.set_fg(theme::DIM);
             }
             buf[(row.x, row.y)].set_symbol("✓");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+    #[test]
+    fn selected_rows_and_total_are_visible_in_narrow_and_wide_panes() {
+        for width in [10, 40, 100] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 8)).unwrap();
+            let mut picker = ThreadPicker::new(vec![crate::model::ThreadRow { id: "a".into(), title: "Thread A".into(), ..Default::default() }]);
+            picker.marked.insert("a".into());
+            terminal.draw(|frame| render(frame, &picker, true, 0)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+            assert!(text.contains("[x]"), "{text}");
+            if width >= 40 { assert!(text.contains("1 selected"), "{text}"); }
         }
     }
 }

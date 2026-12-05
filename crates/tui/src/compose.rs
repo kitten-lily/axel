@@ -150,16 +150,31 @@ enum Next {
 /// Carry out what a key asked for.
 fn carry_out(deps: &Deps, thread_id: &str, v: &mut ThreadView, action: ThreadAction, toggle_log: &dyn Fn(&str)) -> Next {
     match action {
+        ThreadAction::StartSwarm { command } => launch_swarm(deps, v, &command),
         ThreadAction::None => {}
         ThreadAction::OpenLog(session_id) => toggle_log(&session_id),
+        // The stream pane above reads the switch from the store at its next tick.
+        ThreadAction::Declutter(on) => {
+            if let Err(e) = glue::set_declutter(deps.store, thread_id, on) {
+                v.set_error(t!("error: {message}", message = format!("{e:#}")));
+            }
+        }
         ThreadAction::Back => return Next::Exit(ComposeExit::Back),
         ThreadAction::Quit => return Next::Exit(ComposeExit::Quit),
         ThreadAction::Send { session_id, cmd } => {
+            if let crate::thread::SendCommand::Prompt { text, .. } = &cmd {
+                // Addressed by name: this thread shows everything of it from now on.
+                // A view setting: failing to save it must not hold the message.
+                let _ = glue::expand_mentioned(deps.store, thread_id, text);
+            }
             let reply = (deps.send)(&session_id, cmd).map_err(|e| format!("{e:#}"));
             v.on_reply(reply);
             return Next::Refresh;
         }
         ThreadAction::Summon { thread_id, agent, text, attachments } => {
+            // A bare `@name` summons with no text: the name is the mention.
+            let mention = if text.is_empty() { format!("@{agent}") } else { text.clone() };
+            let _ = glue::expand_mentioned(deps.store, &thread_id, &mention);
             let reply = (deps.summon)(&thread_id, &agent, &text, &attachments).map_err(|e| format!("{e:#}"));
             v.on_reply(reply.map(|_| crate::thread::SendReply::Ok));
             return Next::Refresh;
@@ -167,6 +182,13 @@ fn carry_out(deps: &Deps, thread_id: &str, v: &mut ThreadView, action: ThreadAct
         ThreadAction::Manage => {
             if let Some(open) = deps.open_controls {
                 open(thread_id);
+            }
+        }
+        ThreadAction::OpenDirectory => {
+            if let Some(open) = deps.open_directory
+                && let Err(error) = open(thread_id)
+            {
+                v.on_reply(Err(format!("{error:#}")));
             }
         }
         ThreadAction::OpenTerminal => {
@@ -521,6 +543,7 @@ mod tests {
             send: &|_, _| unreachable!(), summon: &|_, _, _, _| unreachable!(),
             runtime_label: &|_| unreachable!(), open_thread: None, focus_peer: None,
             fit_prompt: None, manage_thread: None, open_controls: None, open_terminal: None,
+            start_swarm: None, open_directory: None,
         };
         let mut view = ThreadView::new("T1", fixtures::data());
         for (action, exit) in [(ThreadAction::Back, ComposeExit::Back), (ThreadAction::Quit, ComposeExit::Quit)] {
@@ -564,6 +587,7 @@ mod tests {
             let pending = v.pending_choice();
             assert_eq!(v.handle_compose_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)), ThreadAction::Manage);
             assert_eq!(v.handle_compose_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)), ThreadAction::OpenTerminal);
+            assert_eq!(v.handle_compose_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)), ThreadAction::OpenDirectory);
             assert_eq!(v.composer.text(), draft);
             assert_eq!(v.pending_choice(), pending);
         }
@@ -812,4 +836,13 @@ mod tests {
         v.handle_compose_key(key(KeyCode::Up));
         assert_eq!(v.composer.text(), "Fix the login bug");
     }
+}
+
+/// Shared by the docked composer and the inline thread view.
+pub(crate) fn launch_swarm(deps: &Deps, view: &mut ThreadView, command: &str) {
+    let reply = match deps.start_swarm {
+        Some(start) => start(&view.thread_id, command).map_err(|error| format!("{error:#}")),
+        None => Err("swarm launch is unavailable in this view".into()),
+    };
+    view.on_swarm_reply(reply);
 }

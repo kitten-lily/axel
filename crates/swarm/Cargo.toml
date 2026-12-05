@@ -1,0 +1,15 @@
+[package]
+name = "axel-swarm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bounded local swarm admission and replay journal"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+rusqlite.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

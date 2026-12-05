@@ -258,6 +258,8 @@ pub fn run_inline(screen: Option<ScreenArg>, thread: Option<String>) -> Result<(
     let focus_peer_ref: Option<&dyn Fn()> = if peer.is_some() { Some(&focus_peer) } else { None };
     let is_prompt = peer.as_ref().is_some_and(|p| p.i_am_prompt);
     let fit_prompt_ref: Option<&dyn Fn(axel_tui::PromptSize)> = if is_prompt { Some(&fit_prompt) } else { None };
+    let start_swarm = |thread: &str, command: &str| super::swarm::from_composer(&ctx, thread, command);
+    let open_directory = |thread: &str| super::directory::open(&ctx, thread);
     let deps = Deps {
         store: &ctx.store,
         keystore: &ctx.keystore,
@@ -271,7 +273,7 @@ pub fn run_inline(screen: Option<ScreenArg>, thread: Option<String>) -> Result<(
         fit_prompt: fit_prompt_ref,
         manage_thread: Some(&manage_thread),
         open_controls: None,
-        open_terminal: None,
+        start_swarm: Some(&start_swarm), open_terminal: None, open_directory: Some(&open_directory),
     };
     let outcome = axel_tui::run(deps, initial)?;
     finish(&ctx, outcome, peer.as_ref())
@@ -365,7 +367,7 @@ fn launch_from_launcher(ctx: &Ctx, req: axel_tui::LaunchRequest) -> Result<()> {
     }
     // Inside Rex the launcher pane becomes the agent pane (pane runtime)
     // or the thread view (managed runtime).
-    let opts = launch::LaunchOptions { target: launch::Target::Here, ..Default::default() };
+    let opts = launch::LaunchOptions { mode_cap: None, target: launch::Target::Here, ..Default::default() };
     match launch::launch(ctx, req, opts)? {
         launch::Launched::Managed { thread_id, host_spec: Some(spec), .. } => {
             // Outside Rex: this terminal becomes the host; the view is `axel thread open`.
@@ -585,6 +587,12 @@ fn stream_with_input(ctx: &Ctx, thread_id: &str) -> Result<()> {
             axel_tui::StreamInput::Text(text) => text,
             axel_tui::StreamInput::Controls => {
                 open_controls(rex, thread_id);
+                return Ok(());
+            }
+            axel_tui::StreamInput::Directory => {
+                if let Err(error) = super::directory::open(ctx, thread_id) {
+                    eprintln!("axel: {error:#}");
+                }
                 return Ok(());
             }
             axel_tui::StreamInput::Terminal => {
@@ -958,7 +966,9 @@ pub fn run_compose(thread_id: &str, return_dashboard: Option<&str>) -> Result<()
         }
     };
     let open_terminal = |thread_id: &str| open_thread_terminal(&ctx, thread_id);
-    let deps = Deps { store: &ctx.store, keystore: &ctx.keystore, cwd, harnesses: harnesses(), send: &send, summon: &summon, runtime_label: &runtime_label, open_thread: None, focus_peer: None, fit_prompt: None, manage_thread: None, open_controls: Some(&open_controls), open_terminal: Some(&open_terminal) };
+    let start_swarm = |thread: &str, command: &str| super::swarm::from_composer(&ctx, thread, command);
+    let open_directory = |thread: &str| super::directory::open(&ctx, thread);
+    let deps = Deps { store: &ctx.store, keystore: &ctx.keystore, cwd, harnesses: harnesses(), send: &send, summon: &summon, runtime_label: &runtime_label, open_thread: None, focus_peer: None, fit_prompt: None, manage_thread: None, open_controls: Some(&open_controls), start_swarm: Some(&start_swarm), open_terminal: Some(&open_terminal), open_directory: Some(&open_directory) };
     let (stream, usage) = ctx.rex.as_ref().map(composer_neighbours).unwrap_or_default();
     if let (Some(rex), Some(stream), Some(usage)) = (&ctx.rex, &stream, &usage) {
         fit_usage_pane(rex, usage, stream);
@@ -1191,7 +1201,9 @@ pub fn run_ask(thread_id: &str, item_id: &str) -> Result<()> {
     let send = |session_id: &str, cmd: SendCommand| -> Result<SendReply> { send_to_session(&ctx, session_id, cmd) };
     let summon = |_: &str, _: &str, _: &str, _: &[std::path::PathBuf]| -> Result<String> { anyhow::bail!("not from here") };
     let runtime_label = |h: &axel_store::Harness| launch::runtime_label(h);
-    let deps = Deps { store: &ctx.store, keystore: &ctx.keystore, cwd, harnesses: harnesses(), send: &send, summon: &summon, runtime_label: &runtime_label, open_thread: None, focus_peer: None, fit_prompt: None, manage_thread: None, open_controls: None, open_terminal: None };
+    let start_swarm = |thread: &str, command: &str| super::swarm::from_composer(&ctx, thread, command);
+    let open_directory = |thread: &str| super::directory::open(&ctx, thread);
+    let deps = Deps { store: &ctx.store, keystore: &ctx.keystore, cwd, harnesses: harnesses(), send: &send, summon: &summon, runtime_label: &runtime_label, open_thread: None, focus_peer: None, fit_prompt: None, manage_thread: None, open_controls: None, start_swarm: Some(&start_swarm), open_terminal: None, open_directory: Some(&open_directory) };
     let ask = |pick: &axel_rex::prompt::Pick, stop: &dyn Fn() -> bool| rex.ask(pick, stop).map_err(anyhow::Error::from);
     match axel_tui::run_rex_question(&deps, thread_id, item_id, &ask)? {
         axel_tui::RexQuestion::Answered | axel_tui::RexQuestion::Left => Ok(()),
@@ -1306,7 +1318,9 @@ pub fn run_answer(thread_id: &str, item_id: &str) -> Result<()> {
     let send = |session_id: &str, cmd: SendCommand| -> Result<SendReply> { send_to_session(&ctx, session_id, cmd) };
     let summon = |_: &str, _: &str, _: &str, _: &[std::path::PathBuf]| -> Result<String> { anyhow::bail!("not from here") };
     let runtime_label = |h: &axel_store::Harness| launch::runtime_label(h);
-    let deps = Deps { store: &ctx.store, keystore: &ctx.keystore, cwd, harnesses: harnesses(), send: &send, summon: &summon, runtime_label: &runtime_label, open_thread: None, focus_peer: None, fit_prompt: None, manage_thread: None, open_controls: None, open_terminal: None };
+    let start_swarm = |thread: &str, command: &str| super::swarm::from_composer(&ctx, thread, command);
+    let open_directory = |thread: &str| super::directory::open(&ctx, thread);
+    let deps = Deps { store: &ctx.store, keystore: &ctx.keystore, cwd, harnesses: harnesses(), send: &send, summon: &summon, runtime_label: &runtime_label, open_thread: None, focus_peer: None, fit_prompt: None, manage_thread: None, open_controls: None, start_swarm: Some(&start_swarm), open_terminal: None, open_directory: Some(&open_directory) };
     let res = axel_tui::run_answer(deps, thread_id, item_id);
     close_own_layer(&ctx);
     res
@@ -1509,7 +1523,7 @@ fn block_rect(view: &serde_json::Value, block: &str) -> Option<[f64; 4]> {
 /// Environment the floating pane should inherit from the invoking shell.
 /// Panes Axel opens run with no login shell, so PATH must come from here or
 /// adapters installed by nvm/homebrew are invisible to them.
-fn passthrough_env() -> Vec<(String, String)> {
+pub(super) fn passthrough_env() -> Vec<(String, String)> {
     ["PATH", "HOME", "AXEL_DB", "AXEL_HOME", "AXEL_HOOK_WAIT_SECS", "AXEL_KEYSTORE"]
         .iter()
         .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
@@ -1598,7 +1612,7 @@ fn revive(ctx: &Ctx, session: &axel_store::Session, text: &str, attachments: &[s
         attachments: vec![],
     };
     let opts = launch::LaunchOptions {
-        target: launch::Target::NewWindow,
+        mode_cap: None,        target: launch::Target::NewWindow,
         runtime: Some(SessionRuntime::Managed),
         prompt: Some(text.to_string()),
         attachments: attachments.to_vec(),
@@ -1644,7 +1658,7 @@ pub(crate) fn summon_with(ctx: &Ctx, thread_id: &str, agent_name: &str, text: &s
         thread_id: Some(thread.id),
         attachments: vec![],
     };
-    let opts = launch::LaunchOptions { target: launch::Target::NewWindow, runtime: Some(SessionRuntime::Managed), prompt: Some(text.to_string()), attachments: files.to_vec(), work_dir: None, resume };
+    let opts = launch::LaunchOptions { mode_cap: None, target: launch::Target::NewWindow, runtime: Some(SessionRuntime::Managed), prompt: Some(text.to_string()), attachments: files.to_vec(), work_dir: None, resume };
     match launch::launch(ctx, req, opts)? {
         // No Rex to host it in (e.g. summoned from an agent's process): run detached.
         launch::Launched::Managed { session_id, host_spec: Some(spec), .. } => {

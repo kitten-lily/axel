@@ -26,6 +26,8 @@ pub enum Launched {
 #[derive(Clone, Debug, Default)]
 pub struct LaunchOptions {
     pub target: Target,
+    /// Narrow a supervisor-owned session without changing the profile.
+    pub mode_cap: Option<RuntimeMode>,
     /// None = managed when the ACP adapter is installed, else pane.
     pub runtime: Option<SessionRuntime>,
     /// First message for the agent; defaults to the thread intent.
@@ -139,6 +141,7 @@ pub fn launch(ctx: &Ctx, req: LaunchRequest, opts: LaunchOptions) -> Result<Laun
     let env = ctx.store.local_environment()?;
     record_rex_host(ctx, &env);
     let Cleared { agent, agent_kp, parent_session, runtime_mode } = clear_agent(ctx, &req)?;
+    let runtime_mode = opts.mode_cap.map_or(runtime_mode, |cap| axel_store::narrower(runtime_mode, cap));
     let claude_profile = ClaudeProfile::load(&agent.pubkey)?;
     let claude_state = claude_profile.as_ref().map(ClaudeProfile::state_path).transpose()?;
 

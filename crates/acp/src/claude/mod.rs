@@ -1150,7 +1150,7 @@ fn answer_indices(answer: &str, size: usize, multiple: bool) -> Option<Vec<usize
 /// The permission request for question `qi` of an `AskUserQuestion` call:
 /// the tool call (its own id per question, the question as its title), the
 /// options (each choice, then "none of these"), and the choices' labels.
-fn question_request(tool_use_id: &Value, qi: usize, q: &Value) -> (Value, Value, Vec<String>) {
+pub(crate) fn question_request(tool_use_id: &Value, qi: usize, q: &Value) -> (Value, Value, Vec<String>) {
     let text = q.get("question").and_then(Value::as_str).unwrap_or("").trim();
     let header = q.get("header").and_then(Value::as_str).map(str::trim).filter(|h| !h.is_empty());
     let multi = q.get("multiSelect").and_then(Value::as_bool).unwrap_or(false);

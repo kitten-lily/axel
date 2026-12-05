@@ -711,11 +711,33 @@ impl Agent {
                 };
                 s.codex.reply(id, grant);
             }
-            // Questions to the user and MCP elicitations can't be answered over ACP.
-            "item/tool/requestUserInput" => s.codex.reply(id, json!({ "answers": {} })),
+            "item/tool/requestUserInput" => match self.ask_questions(s, p) {
+                Ok(answers) => s.codex.reply(id, json!({ "answers": answers })),
+                Err(message) => s.codex.stdin.send(&json!({ "id": id, "error": { "code": -32602, "message": message } })),
+            },
+            // MCP elicitations have a separate schema; they remain explicitly declined.
             "mcpServer/elicitation/request" => s.codex.reply(id, json!({ "action": "decline" })),
             other => s.codex.stdin.send(&json!({ "id": id, "error": { "code": -32601, "message": format!("axel does not handle {other}") } })),
         }
+    }
+
+    /// Use the host's question path so Autopilot cannot answer for the owner.
+    fn ask_questions(&self, session: &Session, params: &Value) -> Result<Value, String> {
+        let questions = user_questions(params)?;
+        let mut answers = serde_json::Map::new();
+        for (index, question) in questions.iter().enumerate() {
+            let (call, options, labels) = crate::claude::question_request(&params["itemId"], index, question);
+            let options = options.as_array().expect("question options are an array").clone();
+            let selected = self.ask(session, &call, options);
+            let label = selected.as_deref()
+                .and_then(|id| id.strip_prefix(crate::claude::ANSWER_PREFIX))
+                .and_then(|index| index.parse::<usize>().ok())
+                .and_then(|index| labels.get(index));
+            let values: Vec<&String> = label.into_iter().collect();
+            let id = question["id"].as_str().expect("validated question id");
+            assert!(answers.insert(id.into(), json!({ "answers": values })).is_none());
+        }
+        Ok(Value::Object(answers))
     }
 
     /// `session/request_permission`: the option picked, or `None` if cancelled.
@@ -726,6 +748,36 @@ impl Agent {
         let outcome = reply.get("outcome")?;
         (outcome.get("outcome").and_then(Value::as_str) == Some("selected")).then(|| outcome.get("optionId").and_then(Value::as_str).map(String::from)).flatten()
     }
+}
+
+/// A bounded batch can be shown sequentially without flooding the owner.
+fn user_questions(params: &Value) -> Result<&Vec<Value>, String> {
+    // Codex normally asks at most three questions; leave room for other clients.
+    const QUESTIONS_MAX: usize = 16;
+    // Larger pick lists are unwieldy in a terminal popup.
+    const OPTIONS_MAX: usize = 32;
+    let questions = params.get("questions").and_then(Value::as_array)
+        .ok_or("missing question list")?;
+    if questions.is_empty() || questions.len() > QUESTIONS_MAX {
+        return Err("expected 1..16 questions".into());
+    }
+    let mut ids = HashSet::new();
+    for question in questions {
+        let id = question.get("id").and_then(Value::as_str).filter(|id| !id.is_empty())
+            .ok_or("missing question id")?;
+        if !ids.insert(id) { return Err("duplicate question id".into()) }
+        if question.get("question").and_then(Value::as_str).is_none_or(|text| text.trim().is_empty()) {
+            return Err("missing question text".into());
+        }
+        if let Some(options) = question.get("options").filter(|value| !value.is_null()) {
+            let options = options.as_array().ok_or("invalid question options")?;
+            if options.len() > OPTIONS_MAX { return Err("too many question options".into()) }
+            if options.iter().any(|option| option.get("label").and_then(Value::as_str).is_none_or(|label| label.trim().is_empty())) {
+                return Err("missing option label".into());
+            }
+        }
+    }
+    Ok(questions)
 }
 
 /// `codex app-server` in `cwd`, with a reader that routes its messages.
@@ -977,5 +1029,23 @@ mod tests {
     fn mcp_servers_become_codex_config() {
         let c = mcp_config(&json!({ "mcpServers": [{ "name": "axel", "command": "/bin/axel", "args": ["mcp"], "env": [{ "name": "A", "value": "1" }] }] }));
         assert_eq!(c["axel"], json!({ "command": "/bin/axel", "args": ["mcp"], "env": { "A": "1" } }));
+    }
+}
+
+#[cfg(test)]
+mod question_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_or_excessive_questions_are_rejected_before_prompting() {
+        let question = json!({ "id": "one", "question": "Choose?", "options": [{ "label": "yes" }] });
+        assert!(user_questions(&json!({ "questions": [question.clone()] })).is_ok());
+        for questions in [json!([]), json!([question.clone(), question.clone()]), json!([{"id":"one"}]), json!([{"question":"Choose?"}])] {
+            assert!(user_questions(&json!({ "questions": questions })).is_err());
+        }
+        assert!(user_questions(&json!({ "questions": vec![question.clone(); 17] })).is_err());
+        let mut too_many = question;
+        too_many["options"] = json!(vec![json!({ "label": "yes" }); 33]);
+        assert!(user_questions(&json!({ "questions": [too_many] })).is_err());
     }
 }

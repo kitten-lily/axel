@@ -1,7 +1,9 @@
 //! Recent threads: the pane under the launcher's prompt.  Pure: it consumes
 //! [`KeyEvent`]s and produces [`PickAction`]s.  Type to filter, ↑↓ to move,
 //! Enter to open; ↑ on the first row goes back to the prompt.  Ctrl+S
-//! settles (or reopens), Ctrl+X archives, Ctrl+D twice deletes.
+//! settles (or reopens), Ctrl+X archives, Ctrl+D twice deletes. Tab marks rows.
+
+use std::collections::BTreeSet;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -21,7 +23,11 @@ pub enum PickAction {
     FocusPrompt,
     /// Settle, reopen, archive or delete this thread.
     Manage(String, ThreadOp),
+    ManageMany(Vec<String>, ThreadOp),
 }
+
+/// Caps one bulk operation to keep selection memory and work bounded.
+pub const PICK_SELECTION_MAX: usize = 1000;
 
 #[derive(Clone, Debug, Default)]
 pub struct ThreadPicker {
@@ -30,7 +36,8 @@ pub struct ThreadPicker {
     /// Index into [`ThreadPicker::visible`].
     pub sel: usize,
     /// Thread waiting for a second Ctrl+D.
-    pub confirm_delete: Option<String>,
+    pub confirm_delete: Option<Vec<String>>,
+    pub marked: BTreeSet<String>,
     /// One line about the last action, or what the next key will do.
     pub notice: Option<String>,
     /// Whether settle/archive/delete are available.
@@ -46,6 +53,7 @@ impl ThreadPicker {
     pub fn set_threads(&mut self, threads: Vec<ThreadRow>) {
         let current = self.selected().map(|t| t.id.clone());
         self.threads = threads;
+        self.marked.retain(|id| self.threads.iter().any(|t| &t.id == id));
         let visible = self.visible();
         self.sel = current
             .and_then(|id| visible.iter().position(|&i| self.threads[i].id == id))
@@ -76,7 +84,11 @@ impl ThreadPicker {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> PickAction {
+        if key.kind == crossterm::event::KeyEventKind::Release { return PickAction::None; }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('d') && key.kind == crossterm::event::KeyEventKind::Repeat {
+            return PickAction::None;
+        }
         if ctrl && key.code == KeyCode::Char('c') {
             return PickAction::Quit;
         }
@@ -85,24 +97,24 @@ impl ThreadPicker {
         if !(ctrl && key.code == KeyCode::Char('d')) {
             self.notice = None;
         }
-        if self.can_manage && ctrl {
-            let target = self.selected().map(|t| (t.id.clone(), t.title.clone(), t.settled));
-            match (key.code, target) {
-                (KeyCode::Char('s'), Some((id, _, settled))) => {
-                    return PickAction::Manage(id, if settled { ThreadOp::Reopen } else { ThreadOp::Settle });
+        if self.can_manage {
+            if key.code == KeyCode::Tab {
+                if let Some(id) = self.selected().map(|t| t.id.clone())
+                    && !self.marked.remove(&id) && self.marked.len() < PICK_SELECTION_MAX {
+                    self.marked.insert(id);
                 }
-                (KeyCode::Char('x'), Some((id, _, _))) => return PickAction::Manage(id, ThreadOp::Archive),
-                (KeyCode::Char('d'), Some((id, title, _))) => {
-                    if armed.as_deref() == Some(id.as_str()) {
-                        self.notice = None;
-                        return PickAction::Manage(id, ThreadOp::Delete);
-                    }
-                    self.notice = Some(format!("Ctrl+D again deletes “{title}”"));
-                    self.confirm_delete = Some(id);
-                    return PickAction::None;
+                self.sel = (self.sel + 1).min(n.saturating_sub(1));
+                return PickAction::None;
+            }
+            if ctrl && key.code == KeyCode::Char('a') {
+                for i in self.visible() {
+                    if self.marked.len() == PICK_SELECTION_MAX { break; }
+                    self.marked.insert(self.threads[i].id.clone());
                 }
-                (KeyCode::Char('s' | 'x' | 'd'), None) => return PickAction::None,
-                _ => {}
+                return PickAction::None;
+            }
+            if ctrl && matches!(key.code, KeyCode::Char('s' | 'x' | 'd')) {
+                return self.manage_key(key.code, armed);
             }
         }
         match key.code {
@@ -119,6 +131,7 @@ impl ThreadPicker {
                     return PickAction::Open(t.id.clone());
                 }
             }
+            KeyCode::Esc if !self.marked.is_empty() => { self.marked.clear(); }
             KeyCode::Esc if !self.filter.is_empty() => {
                 self.filter.clear();
                 self.sel = 0;
@@ -133,12 +146,45 @@ impl ThreadPicker {
         PickAction::None
     }
 
+    fn manage_key(&mut self, code: KeyCode, armed: Option<Vec<String>>) -> PickAction {
+        assert!(self.marked.len() <= PICK_SELECTION_MAX);
+        let ids: Vec<String> = if self.marked.is_empty() {
+            self.selected().map(|t| vec![t.id.clone()]).unwrap_or_default()
+        } else { self.marked.iter().cloned().collect() };
+        if ids.is_empty() { return PickAction::None; }
+        let op = match code {
+            KeyCode::Char('s') => {
+                let all_settled = ids.iter().all(|id| self.threads.iter().any(|t| &t.id == id && t.settled));
+                if all_settled { ThreadOp::Reopen } else { ThreadOp::Settle }
+            }
+            KeyCode::Char('x') => ThreadOp::Archive,
+            KeyCode::Char('d') => {
+                if armed.as_ref() != Some(&ids) {
+                    self.notice = Some(if ids.len() == 1 {
+                        let title = &self.threads.iter().find(|t| t.id == ids[0]).expect("selected thread exists").title;
+                        t!("Ctrl+D again deletes “{title}”", title = title)
+                    } else { t!("Ctrl+D again deletes {n} threads and stops their sessions", n = ids.len()) });
+                    self.confirm_delete = Some(ids);
+                    return PickAction::None;
+                }
+                self.notice = None;
+                ThreadOp::Delete
+            }
+            _ => unreachable!("only management shortcuts reach manage_key"),
+        };
+        assert!(ids.len() <= PICK_SELECTION_MAX);
+        if self.marked.is_empty() { PickAction::Manage(ids[0].clone(), op) }
+        else { PickAction::ManageMany(ids, op) }
+    }
+
     pub fn help(&self) -> Vec<(&'static str, &'static str)> {
         let esc = if self.filter.is_empty() { t!("close") } else { t!("clear") };
         let mut v = vec![("Enter", t!("open"))];
         if self.can_manage {
-            let settle = if self.selected().is_some_and(|t| t.settled) { t!("reopen") } else { t!("settle") };
-            v.extend([("^S", settle), ("^X", t!("archive")), ("^D", t!("delete"))]);
+            let all_settled = if self.marked.is_empty() { self.selected().is_some_and(|t| t.settled) }
+                else { self.threads.iter().filter(|t| self.marked.contains(&t.id)).all(|t| t.settled) };
+            let settle = if all_settled { t!("reopen") } else { t!("settle") };
+            v.extend([("Tab", t!("toggle")), ("^D", t!("delete")), ("^X", t!("archive")), ("^S", settle), ("^A", t!("select all"))]);
         }
         v.extend([(t!("type"), t!("filter")), ("Esc", esc)]);
         v
@@ -228,4 +274,57 @@ mod tests {
         p.set_threads(vec![row("t9", "New one", 40), row("t1", "Fix the login bug", 30), row("t2", "Remote hosts", 20)]);
         assert_eq!(p.selected().map(|t| t.id.as_str()), Some("t2"));
     }
+    #[test]
+    fn selection_survives_filter_and_refresh_but_confirmation_tracks_exact_ids() {
+        let mut p = picker();
+        p.can_manage = true;
+        p.handle_key(key(KeyCode::Tab));
+        p.handle_key(key(KeyCode::Tab));
+        assert_eq!(p.marked.len(), 2);
+        p.handle_key(key(KeyCode::Char('z')));
+        assert!(p.visible().is_empty());
+        assert_eq!(p.handle_key(ctrl('d')), PickAction::None);
+        assert_eq!(p.handle_key(ctrl('d')), PickAction::ManageMany(vec!["t1".into(), "t2".into()], ThreadOp::Delete));
+        p.handle_key(ctrl('d'));
+        p.set_threads(vec![row("t1", "Fix", 30)]);
+        assert_eq!(p.marked.len(), 1);
+        assert_eq!(p.handle_key(ctrl('d')), PickAction::None, "removed row changes confirmed set");
+        assert_eq!(p.handle_key(key(KeyCode::Esc)), PickAction::None);
+        assert!(p.marked.is_empty());
+        assert!(!p.filter.is_empty(), "first escape clears selection only");
+    }
+
+    #[test]
+    fn select_all_is_filtered_bounded_and_mixed_selection_settles() {
+        let mut p = picker();
+        p.can_manage = true;
+        p.threads[0].settled = true;
+        p.handle_key(ctrl('a'));
+        assert!(matches!(p.handle_key(ctrl('s')), PickAction::ManageMany(_, ThreadOp::Settle)));
+        for t in &mut p.threads { t.settled = true; }
+        assert!(matches!(p.handle_key(ctrl('s')), PickAction::ManageMany(_, ThreadOp::Reopen)));
+        p.handle_key(key(KeyCode::Esc));
+        for c in "remote".chars() { p.handle_key(key(KeyCode::Char(c))); }
+        p.handle_key(ctrl('a'));
+        assert_eq!(p.marked, BTreeSet::from(["t2".into()]));
+        p.filter.clear();
+        p.set_threads((0..PICK_SELECTION_MAX + 1).map(|i| row(&i.to_string(), "thread", 0)).collect());
+        p.handle_key(ctrl('a'));
+        assert_eq!(p.marked.len(), PICK_SELECTION_MAX);
+    }
+
+    #[test]
+    fn held_delete_does_not_confirm_and_navigation_disarms() {
+        let mut p = picker();
+        p.can_manage = true;
+        p.handle_key(ctrl('a'));
+        p.handle_key(ctrl('d'));
+        let mut repeat = ctrl('d');
+        repeat.kind = crossterm::event::KeyEventKind::Repeat;
+        assert_eq!(p.handle_key(repeat), PickAction::None);
+        p.handle_key(key(KeyCode::Down));
+        assert_eq!(p.handle_key(ctrl('d')), PickAction::None);
+        assert!(matches!(p.handle_key(ctrl('d')), PickAction::ManageMany(_, ThreadOp::Delete)));
+    }
+
 }
