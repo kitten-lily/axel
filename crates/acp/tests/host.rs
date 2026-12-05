@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use axel_acp::socket::{self, Command, Reply};
 use axel_acp::{HostConfig, run_host};
 use axel_store::{
-    Harness, ItemKind, ItemStatus, Keypair, NewSession, RuntimeMode, SessionRuntime, SessionState,
-    Store,
+    Harness, ItemKind, ItemStatus, Keypair, NewAgent, NewSession, RuntimeMode, SessionRuntime,
+    SessionState, Store,
 };
 
 /// A `Write` that appends into a shared buffer (what the host pane would show).
@@ -921,6 +921,11 @@ fn each_turn_starts_with_what_the_agent_missed_and_notes_wait_for_it() {
 fn the_host_reports_program_status_to_its_pane_as_osc_7501() {
     use base64::Engine;
     let f = fixture(RuntimeMode::Autopilot, fake_harness(), None);
+    // The title is the stored agent's name, whatever `$AXEL_AGENT_NAME` the
+    // test process inherited (it is the caller's name inside an Axel session).
+    f.store
+        .insert_agent(&NewAgent { pubkey: f.cfg.agent_pubkey.clone(), name: "scout".into(), ..Default::default() })
+        .unwrap();
     let host = spawn_host(&f);
     let sock = f.cfg.socket_path.clone();
     wait_until("idle after setup", Duration::from_secs(10), || {
@@ -949,7 +954,7 @@ fn the_host_reports_program_status_to_its_pane_as_osc_7501() {
     assert!(working < done && states.last() == Some(&"state=clear"), "{states:?}");
     // Every report is whole: app and the agent's name as title, every time.
     for r in &reports {
-        assert!(r.contains(":app=axel") && r.contains(&format!(":title={}", b64("agent"))), "{r}");
+        assert!(r.contains(":app=axel") && r.contains(&format!(":title={}", b64("scout"))), "{r}");
     }
     assert!(reports[working].contains(&format!(":msg={}", b64("fix the login bug"))), "{}", reports[working]);
 }
@@ -965,13 +970,14 @@ fn a_question_waits_for_the_owner_even_in_autopilot() {
     send_ok(&sock, Command::Prompt { text: "ask".into(), attachments: vec![], steer: false, from: None });
     // Autopilot would allow a permission at once; a question waits for the owner.
     let question = || f.store.items(&f.session_id, 0, 1000).unwrap().into_iter().find(|i| i.kind == ItemKind::Question);
-    wait_until("the question", Duration::from_secs(10), || question().is_some_and(|q| q.status == Some(ItemStatus::Pending)));
-    std::thread::sleep(Duration::from_millis(200));
+    // The question item is published before the host marks the session blocked.
+    wait_until("the pane to report a blocked question", Duration::from_secs(10), || {
+        f.pane.text().contains("state=blocked:kind=question")
+    });
     let q = question().unwrap();
     assert_eq!(q.status, Some(ItemStatus::Pending), "nobody answered for the owner");
     assert_eq!(q.content["title"], "Database: Which one?");
     assert_eq!(f.store.get_session(&f.session_id).unwrap().unwrap().state, SessionState::Blocked);
-    assert!(f.pane.text().contains("state=blocked:kind=question"), "Rex hears it's a question");
 
     send_ok(&sock, Command::Answer { item_id: q.id.clone(), option_id: "answer:1".into() });
     wait_until("turn", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 1);
@@ -1045,18 +1051,22 @@ fn item_of(f: &Fixture, id: &str) -> Option<axel_store::ConversationItem> {
     f.store.item(id).unwrap()
 }
 
-fn running_turn(sock: &Path, turn: i64) {
-    wait_until(&format!("turn {turn} running"), Duration::from_secs(20), || {
-        matches!(socket::send(sock, &Command::Status), Ok(Reply::Status { state: SessionState::Running, turn: t, .. }) if t == turn)
-    });
-}
-
 #[test]
 fn a_message_sent_mid_turn_goes_into_it_and_can_be_edited_until_read() {
     let (f, claude_log) = claude_fixture(Some("work"));
     let host = spawn_host(&f);
     let sock = f.cfg.socket_path.clone();
-    running_turn(&sock, 1);
+    // The host can report Running before Claude has received the prompt.
+    // Wait for the fake's tool call, which it sends from inside that turn.
+    let wait_for_work = |turn| {
+        wait_until("Claude to start its work tool", Duration::from_secs(20), || {
+            f.store.items(&f.session_id, 0, 1000).unwrap().iter().any(|item| {
+                item.turn == turn && item.kind == ItemKind::ToolCall
+                    && item.ref_id.as_deref() == Some("toolu_w")
+            })
+        });
+    };
+    wait_for_work(1);
     let prompt = |text: &str| socket::send(&sock, &Command::Prompt { text: text.into(), attachments: vec![], steer: false, from: None }).unwrap();
 
     // Into the running turn, not after it: pending until the agent reads it.
@@ -1087,7 +1097,7 @@ fn a_message_sent_mid_turn_goes_into_it_and_can_be_edited_until_read() {
 
     // Withdrawn before it's read: gone.
     let Reply::Ok = prompt("work") else { panic!("a new turn") };
-    running_turn(&sock, 2);
+    wait_for_work(2);
     let Reply::Steering { item_id: oops } = prompt("oops") else { panic!("expected steering") };
     send_ok(&sock, Command::Dequeue { item_id: oops.clone() });
     assert!(item_of(&f, &oops).is_none());
@@ -1103,7 +1113,7 @@ fn a_message_sent_mid_turn_goes_into_it_and_can_be_edited_until_read() {
 
     // Another agent's message mid-turn still waits for its own turn, so its answer goes back to it.
     let Reply::Ok = prompt("work") else { panic!("a new turn") };
-    running_turn(&sock, 4);
+    wait_for_work(4);
     let from = axel_acp::socket::Sender::new("PKnova", "nova");
     let reply = socket::send(&sock, &Command::Prompt { text: "from nova".into(), attachments: vec![], steer: false, from: Some(from) }).unwrap();
     assert!(matches!(reply, Reply::Queued { .. }), "{reply:?}");
