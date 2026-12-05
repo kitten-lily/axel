@@ -276,6 +276,10 @@
   zh-Hans: "{turns} 轮 · {calls} 次工具调用"
 "{n} tokens":
   zh-Hans: "{n} token"
+"{n} cached":
+  zh-Hans: "{n} 缓存读取"
+"cached":
+  zh-Hans: "缓存"
 "{action} which agent?":
   zh-Hans: "{action}哪个智能体？"
 "{agent} · agent controls":
@@ -780,8 +784,8 @@
   zh-Hans: "无法获取主目录"
 "Reconciled {n} sessions from local harness logs. Axel estimates, rolling 24h:":
   zh-Hans: "已根据本地 harness 日志核对 {n} 个会话。Axel 估算的最近 24 小时用量："
-"{name}: ${cost} · {tokens} tokens":
-  zh-Hans: "{name}：${cost} · {tokens} token"
+"{name}: ${cost} · {tokens} tokens · {cached} cached":
+  zh-Hans: "{name}：${cost} · {tokens} token · {cached} 缓存读取"
 "usage reconciliation: {error}":
   zh-Hans: "用量核对：{error}"
 "{dir}: 1 checkpoint ref pruned":

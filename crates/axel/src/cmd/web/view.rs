@@ -27,6 +27,7 @@ pub fn thread(data: &ThreadData, usage: &UsageData) -> Value {
         "implicit_target": axel_tui::thread::ComposerTarget::implicit(data),
         "environments": data.environments,
         "tokens": data.tokens,
+        "cache_read": data.cache_read,
         "cost_usd": data.cost_usd,
         "live": data.live_sessions.iter().map(live).collect::<Vec<_>>(),
         "items": items,
@@ -57,7 +58,7 @@ fn spend(a: &AgentSpend) -> Value {
 }
 
 fn totals(t: &axel_store::UsageTotals) -> Value {
-    json!({ "tokens": t.tokens(), "cost_usd": t.cost_usd, "turns": t.turns })
+    json!({ "tokens": t.tokens(), "cache_read": t.cache_read(), "cost_usd": t.cost_usd, "turns": t.turns })
 }
 
 fn plan(p: &PlanRow) -> Value {
@@ -203,6 +204,21 @@ mod tests {
         assert_eq!(v["items"][1]["body"]["text"], "<b>on it</b>", "text goes as text: the page escapes it");
         assert_eq!(v["items"][1]["agent"]["color"], "orange");
         assert_eq!(v["items"][0]["agent"], Value::Null, "the owner's own message");
+    }
+
+    #[test]
+    fn cache_reads_go_beside_the_tokens() {
+        let data = ThreadData { tokens: 180_005, cache_read: 4_000_000, ..Default::default() };
+        let spent = axel_store::UsageTotals { input_tokens: 5, cache_write_tokens: 150_000, output_tokens: 30_000, cache_read_tokens: 4_000_000, ..Default::default() };
+        let usage = UsageData {
+            agents: vec![AgentSpend { name: "atlas".into(), total: spent.clone(), ..Default::default() }],
+            total: spent,
+            ..Default::default()
+        };
+        let v = thread(&data, &usage);
+        assert_eq!((v["tokens"].as_i64(), v["cache_read"].as_i64()), (Some(180_005), Some(4_000_000)));
+        assert_eq!((v["usage"]["total"]["tokens"].as_i64(), v["usage"]["total"]["cache_read"].as_i64()), (Some(180_005), Some(4_000_000)));
+        assert_eq!(v["usage"]["agents"][0]["total"]["cache_read"], 4_000_000);
     }
 
     #[test]

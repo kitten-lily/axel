@@ -329,7 +329,10 @@ pub struct ThreadData {
     /// (name, colour, live state) per agent on the thread.
     pub agents: Vec<(String, Option<AgentColor>, StatusState)>,
     pub environments: Vec<String>,
+    /// The headline: input, cache writes and output, every session together.
     pub tokens: i64,
+    /// Tokens read back from the prompt cache, shown beside `tokens`.
+    pub cache_read: i64,
     pub cost_usd: f64,
     pub items: Vec<ThreadItem>,
     /// Newest first.

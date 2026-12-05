@@ -28,10 +28,19 @@ claude   5h ▰▰▰▰▱  84% ↻2h    wk ▱▱▱▱▱   9% ↻5d
 | Column | |
 |---|---|
 | **24h**, **~$ 24h** | Tokens and estimated cost over the last 24 hours. Wider panes add all time. |
+| **cached** | Tokens read back from the prompt cache over the last 24 hours, dimmed. Shown when there are some and the chart already has its full width. |
 | **ctx** | How full the agent's context window is right now, for a session that reports it. |
 | **last hour** | A chart of the last 60 minutes, two bars per cell, every agent on the same scale. A quiet minute is a dot on the floor. |
 | **all** | Everyone together, when there's more than one agent. |
 | **plan limits** | Each harness's windows: Claude's five hours and week, Codex's windows or its monthly credit, and Antigravity's two buckets (`agy gemini` and `agy claude/gpt`), each with its own five hours and week. The bar, the share used and when it resets (`↻2h`). A window at 100% keeps its reset time however narrow the pane, since that's when your agents start again. |
+
+Tokens are input, cache writes and output. Cache reads are not in that number: each
+Claude call re-reads the whole conversation from the cache, so a typical session reads
+millions of tokens that way, and adding them would make it look far heavier than it is.
+They show beside it instead, dimmed, as `4.0M cached`: in the pane, the thread header,
+the thread controls (Ctrl+D), the web panes (hover a figure to see what it counts) and
+`axel usage --refresh`. They still count toward the estimated cost. The charts follow
+the tokens, so an agent that only read from the cache keeps its row with a quiet chart.
 
 A tall pane adds the threads that spent in the last 24 hours. A sliver of a pane is one line: the last
 hour's tokens and the 24-hour estimated cost. The dashboard shows the same numbers per thread and per

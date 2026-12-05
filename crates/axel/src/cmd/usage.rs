@@ -158,7 +158,8 @@ pub fn refresh() -> Result<()> {
     for u in store.usage_by_agent(now, None)? {
         let name = store.agent_by_pubkey(&u.key)?.map(|a| a.name).unwrap_or(u.key);
         let cost = format!("{:.2}", u.last_day.cost_usd);
-        println!("{}", t!("{name}: ${cost} · {tokens} tokens", name = name, cost = cost, tokens = u.last_day.tokens()));
+        // Cache reads re-read the conversation on every call: apart, so they don't swamp the rest.
+        println!("{}", t!("{name}: ${cost} · {tokens} tokens · {cached} cached", name = name, cost = cost, tokens = u.last_day.tokens(), cached = u.last_day.cache_read()));
     }
     Ok(())
 }

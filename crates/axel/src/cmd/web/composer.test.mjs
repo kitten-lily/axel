@@ -98,3 +98,24 @@ test("the composer preserves its attachment and text pins through refreshes and 
   element("input").handlers.input({});
   assert.match(element("target").innerHTML, /Atlas/);
 });
+
+test("cache reads stand beside the tokens, dimmed, and the tooltip says what each counts", () => {
+  const element = () => ({ value: "", classList: { toggle() {} }, addEventListener() {}, focus() {} });
+  const context = createContext({
+    AbortController, setTimeout, clearTimeout,
+    document: { body: { dataset: { view: "composer" } }, getElementById: element, addEventListener() {} },
+    EventSource: class {},
+    fetch: () => new Promise(() => {}),
+  });
+  const inPage = (code) => runInContext(code, context);
+  inPage(readFileSync(new URL("./assets/app.js", import.meta.url), "utf8"));
+  const strip = inPage('usageStrip("atlas", null, 180005, 4000000, 1.5, null, "idle")');
+  assert.match(strip, /<b>180k<\/b> <span class="dim">~\$1\.50<\/span> <span class="dim cached">4M cached<\/span>/);
+  assert.match(strip, /title="180,005 tokens: input, cache writes and output · 4,000,000 read from the cache, not counted"/);
+  // Only read from the cache: the reads still show.
+  assert.match(inPage('usageStrip("fable", null, 0, 900000, 0, null, "idle")'), /<b>0<\/b>.*900k cached/);
+  // No cache reads, no note.
+  const plain = inPage('usageStrip("vega", null, 1200, 0, 0, null, "idle")');
+  assert.doesNotMatch(plain, /cached/);
+  assert.match(plain, /title="1,200 tokens: input, cache writes and output"/);
+});

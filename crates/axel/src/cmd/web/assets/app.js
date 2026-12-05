@@ -646,13 +646,22 @@ const pct = (fraction) => `${Math.round(fraction * 100)}%`;
 const heat = (fraction) => (fraction > 0.95 ? "full" : fraction > 0.8 ? "hot" : "");
 const STATE_MARK = { working: "⠿ working", blocked: "! needs you", error: "✗ error" };
 
+// What a token figure counts, for its tooltip. Cache reads re-read the whole
+// conversation on every call, so they stand beside the tokens, never in them.
+function tokensTitle(tokens, cached) {
+  const counted = `${(tokens || 0).toLocaleString("en-US")} tokens: input, cache writes and output`;
+  return cached ? `${counted} · ${cached.toLocaleString("en-US")} read from the cache, not counted` : counted;
+}
+
+const cachedNote = (cached) => (cached ? ` <span class="dim cached">${compact(cached)} cached</span>` : "");
+
 // Usage and the dashboard share a strip: identity, stacked metrics, chart.
-function usageStrip(name, color, tokens, cost, context, state) {
+function usageStrip(name, color, tokens, cached, cost, context, state) {
   const fraction = context && context.size ? context.used / context.size : null;
   const status = STATE_MARK[state] || state || "idle";
   return `<div class="usage-strip ${cc(color)}">
     <span class="strip-name" title="${esc(name)} · ${esc(status)}">${esc(name)}</span>
-    <div class="strip-metrics"><div><b>${compact(tokens)}</b> <span class="dim">${money(cost)}</span></div>
+    <div class="strip-metrics"><div title="${esc(tokensTitle(tokens, cached))}"><b>${compact(tokens)}</b> <span class="dim">${money(cost)}</span>${cachedNote(cached)}</div>
     <div class="ctx">${fraction === null ? '<span class="dim">ctx —</span>' : `<span class="gauge"></span><span class="${heat(fraction)}">${pct(fraction)}</span>`}</div></div>
     <div class="strip-chart" role="img" aria-label="${esc(name)} tokens over the last hour"></div></div>`;
 }
@@ -671,9 +680,9 @@ function renderActivity() {
   const states = new Map(thread.agents.map((a) => [a.name, a.state]));
   const byName = new Map(u.agents.map((a) => [a.name, a]));
   const names = [...new Set([...thread.agents.map((a) => a.name), ...u.agents.map((a) => a.name)])];
-  const values = names.map((name) => byName.get(name) || { name, total: { tokens: 0, cost_usd: 0 }, spark: [] });
+  const values = names.map((name) => byName.get(name) || { name, total: { tokens: 0, cache_read: 0, cost_usd: 0 }, spark: [] });
   const rows = values.map((spend, i) => usageStrip(names[i], thread.agents.find((a) => a.name === names[i]) || spend,
-    spend.total.tokens, spend.total.cost_usd, spend.context, states.get(names[i])));
+    spend.total.tokens, spend.total.cache_read, spend.total.cost_usd, spend.context, states.get(names[i])));
   const limits = u.limits.flatMap((p) => p.windows.filter((w) => w.used_pct !== null).map((w) => {
     const label = { five_hour: "5h", week: "wk", month: "mo" }[w.window] || esc(w.window);
     return { label, fraction: w.used_pct / 100 };
@@ -703,10 +712,10 @@ function renderControls() {
   const sessions = d.sessions.map((s) => {
     const where = s.host ? ` on ${esc(s.host)}` : "";
     return `<div class="session ${s.live ? "" : "ended"}">
-      ${usageStrip(s.agent, s, s.tokens, s.cost_usd, s.context, s.state)}
+      ${usageStrip(s.agent, s, s.tokens, s.cache_read, s.cost_usd, s.context, s.state)}
       <div class="session-detail dim">${esc(s.runs)}${where} · ${esc(s.state)}${hostSchemaNote(s.host_schema)} · ${sessionsLine(s.turns, "turn", "turns")} · ${s.tool_calls} calls · ${esc(s.duration)}</div></div>`;
   }).join("");
-  const totals = `<span><b>${compact(d.tokens)}</b> tokens</span><span>${money(d.cost_usd)}</span><span>${sessionsLine(d.turns, "turn", "turns")}</span><span>${d.tool_calls} calls</span><span>${sessionsLine(d.files_changed, "file", "files")}</span>`;
+  const totals = `<span title="${esc(tokensTitle(d.tokens, d.cache_read))}"><b>${compact(d.tokens)}</b> tokens${cachedNote(d.cache_read)}</span><span>${money(d.cost_usd)}</span><span>${sessionsLine(d.turns, "turn", "turns")}</span><span>${d.tool_calls} calls</span><span>${sessionsLine(d.files_changed, "file", "files")}</span>`;
   $("controls-body").innerHTML = `
     <div class="ctl-title"><h2>${esc(d.title)}</h2><span class="meta">${meta}</span></div>
     ${sessions ? `<div class="section-label">sessions</div>${sessions}` : '<div class="dim">no sessions yet</div>'}

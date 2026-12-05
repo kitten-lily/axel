@@ -68,6 +68,9 @@ fn render_header(frame: &mut Frame, v: &ThreadView, area: Rect) {
         spans.push(Span::styled(format!("  ·  {}", d.environments.join(", ")), theme::dim()));
     }
     spans.push(Span::styled(format!("  ·  {}", format_tokens(d.tokens)), theme::dim()));
+    if d.cache_read > 0 {
+        spans.push(Span::styled(format!(" · {}", t!("{n} cached", n = format_tokens(d.cache_read))), theme::dim()));
+    }
     spans.push(Span::styled(format!("  ·  {}", t!("${cost} est", cost = format!("{:.2}", d.cost_usd))), theme::dim()));
     // The title takes up to half the row, less when the rest needs it (a
     // CJK title is twice as wide), so what's on the right isn't cut.

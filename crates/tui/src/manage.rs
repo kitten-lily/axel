@@ -36,7 +36,10 @@ pub struct ManageData {
     pub sessions: Vec<SessionRow>,
     /// Tokens per minute over the last hour, oldest first, every session together.
     pub spark: Vec<i64>,
+    /// The headline: input, cache writes and output.
     pub tokens: i64,
+    /// Tokens read back from the prompt cache, shown beside `tokens`.
+    pub cache_read: i64,
     pub cost_usd: f64,
     pub turns: i64,
     pub tool_calls: i64,
@@ -155,6 +158,7 @@ impl Default for ManageData {
             sessions: Vec::new(),
             spark: Vec::new(),
             tokens: 0,
+            cache_read: 0,
             cost_usd: 0.0,
             turns: 0,
             tool_calls: 0,
@@ -211,7 +215,10 @@ pub struct SessionRow {
     pub host_schema: Option<axel_store::HostSchema>,
     pub turns: i64,
     pub tool_calls: i64,
+    /// The headline: input, cache writes and output.
     pub tokens: i64,
+    /// Tokens read back from the prompt cache.
+    pub cache_read: i64,
     pub cost_usd: f64,
     /// `(used, size)` of its context window, when it reports it.
     pub context: Option<(i64, i64)>,
@@ -807,10 +814,11 @@ fn render_totals(rows: &mut Rows, d: &ManageData, width: usize) {
     let peak = crate::view::chart::peak(&d.spark, spark_width);
     let files = if d.files_changed > 0 { format!(" · {}", t!("{n} files changed", n = d.files_changed)) } else { String::new() };
     let numbers = t!("{turns} turns · {calls} tool calls", turns = d.turns, calls = d.tool_calls);
-    let mut spans = vec![
-        Span::styled(t!("{n} tokens", n = format_tokens(d.tokens)), theme::bold()),
-        Span::styled(format!(" ${:.2} · {numbers}{files}  ", d.cost_usd), theme::dim()),
-    ];
+    let mut spans = vec![Span::styled(t!("{n} tokens", n = format_tokens(d.tokens)), theme::bold())];
+    if d.cache_read > 0 {
+        spans.push(Span::styled(format!(" · {}", t!("{n} cached", n = format_tokens(d.cache_read))), theme::dim()));
+    }
+    spans.push(Span::styled(format!(" ${:.2} · {numbers}{files}  ", d.cost_usd), theme::dim()));
     spans.extend(crate::view::chart::activity(&d.spark, spark_width, peak, theme::accent()));
     rows.push(Line::from(spans));
 }
@@ -1039,6 +1047,7 @@ mod tests {
             ],
             spark: vec![0; 60],
             tokens: 37_400_000,
+            cache_read: 410_000_000,
             cost_usd: 62.06,
             turns: 16,
             tool_calls: 177,
@@ -1122,7 +1131,7 @@ mod tests {
         assert!(text[0].starts_with("Ship it") && text[0].ends_with("open · 2d · 2 sessions"), "{:?}", text[0]);
         assert!(text[3].contains("state") && text[3].contains("tokens") && text[3].contains("ctx") && text[3].contains("for"), "{:?}", text[3]);
         assert!(text[4].starts_with("OPUS") && text[4].contains("claude/opus") && text[4].contains("idle") && text[4].contains("34M") && text[4].contains("62%") && text[4].contains("5h 12m"), "{:?}", text[4]);
-        assert!(text[6].starts_with("37M tokens") && text[6].contains("16 turns") && text[6].contains("9 files changed"), "{:?}", text[6]);
+        assert!(text[6].starts_with("37M tokens · 410M cached $62.06") && text[6].contains("16 turns") && text[6].contains("9 files changed"), "{:?}", text[6]);
         assert!(text[8].starts_with("› r Reset") && text[9].starts_with("  m Move"), "{:?}", &text[8..10]);
         assert!(text[15].starts_with("  h Hard reset"), "last, apart: {:?}", text[15]);
         let red = term.backend().buffer()[(4, 15)].style().fg;

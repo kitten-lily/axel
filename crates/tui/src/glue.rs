@@ -609,9 +609,9 @@ pub fn load_thread(store: &Store, owner_pk: &str, thread_id: &str, _now: i64) ->
         store.statuses().map_err(se)?.into_iter().map(|s| (s.session_id.clone(), s)).collect();
 
     let summary = store.thread_summary(thread_id).map_err(se)?;
-    let (title, environments, tokens, cost_usd) = match &summary {
-        Some(s) => (s.thread.title.clone(), s.environments.clone(), s.usage.input_tokens + s.usage.output_tokens, s.usage.cost_usd_est),
-        None => (thread_id.to_string(), Vec::new(), 0, 0.0),
+    let (title, environments, tokens, cache_read, cost_usd) = match &summary {
+        Some(s) => (s.thread.title.clone(), s.environments.clone(), s.usage.tokens(), s.usage.cache_read(), s.usage.cost_usd_est),
+        None => (thread_id.to_string(), Vec::new(), 0, 0, 0.0),
     };
 
     let mut sessions = store
@@ -650,6 +650,7 @@ pub fn load_thread(store: &Store, owner_pk: &str, thread_id: &str, _now: i64) ->
         agents,
         environments,
         tokens,
+        cache_read,
         cost_usd,
         items,
         live_sessions,
@@ -905,7 +906,7 @@ pub fn load_usage(store: &Store, now: i64, thread: Option<&str>) -> Result<crate
         add(&mut data.total, &w.total);
         // Retain historical totals without reviving dormant archived agents as
         // anonymous rows that crowd the live pane's labels out.
-        if agent.is_none() && w.last_day.tokens() == 0 && w.last_day.cost_usd == 0.0 { continue }
+        if agent.is_none() && w.last_day.tokens() + w.last_day.cache_read() == 0 && w.last_day.cost_usd == 0.0 { continue }
         let archived = if agent.is_none() { store.agent_by_pubkey(&w.key).map_err(se)? } else { None };
         let agent = agent.or(archived.as_ref());
         data.agents.push(AgentSpend {
@@ -922,7 +923,8 @@ pub fn load_usage(store: &Store, now: i64, thread: Option<&str>) -> Result<crate
     // On one thread, a list of threads would only repeat it.
     let threads = if thread.is_some() { Vec::new() } else { store.usage_by_thread(now, 20).map_err(se)? };
     for w in threads {
-        if w.last_day.tokens() == 0 && w.last_day.cost_usd == 0.0 { continue }
+        // A thread that only read from the cache still spent: it stays listed.
+        if w.last_day.tokens() + w.last_day.cache_read() == 0 && w.last_day.cost_usd == 0.0 { continue }
         let title = store.get_thread(&w.key).map_err(se)?.map(|t| t.title).unwrap_or_else(|| w.key.chars().take(8).collect());
         data.threads.push(ThreadSpend { title, last_day: w.last_day, total: w.total });
     }
@@ -1009,6 +1011,26 @@ mod tests {
         assert_eq!(b.agents[0].last_hour.input_tokens,300);
         assert_eq!(b.agents[0].spark.iter().sum::<i64>(),300,"the chart counts only this thread");
         assert!(b.threads.is_empty(),"no list of threads on one thread");
+    }
+
+    #[test]
+    fn spend_that_only_read_the_cache_keeps_its_rows_without_a_chart() {
+        let store = Store::open_memory().unwrap();
+        let owner = axel_identity::Keypair::generate();
+        // No agent record: the row an archived or unknown agent leaves.
+        let pk = owner.public().to_string();
+        let thread=store.create_thread(&owner,"cached","",None).unwrap();
+        let session=store.start_session(&owner,&axel_store::NewSession {thread_id:thread.id.clone(),agent_pubkey:pk.clone(),environment_id:"local".into(),environment_label:"local".into(),project_repo_key:None,harness:axel_store::Harness::Claude,runtime_mode:Default::default(),resumed_from:None,runtime:SessionRuntime::Managed}).unwrap();
+        store.add_usage(&owner,&session.id,&axel_store::UsageDelta {cache_read_tokens:900_000,..Default::default()},None).unwrap();
+        let now=chrono::Utc::now().timestamp()+60;
+        let all=load_usage(&store,now,None).unwrap();
+        assert_eq!((all.last_day.tokens(),all.last_day.cache_read()),(0,900_000));
+        assert_eq!(all.agents.len(),1,"the agent's row stays");
+        assert!(all.agents[0].spark.iter().all(|&n| n==0),"the chart follows the headline");
+        assert_eq!(all.threads.len(),1,"the thread's row stays");
+        assert_eq!(all.threads[0].last_day.cache_read(),900_000);
+        let data=load_thread(&store,&pk,&thread.id,now).unwrap();
+        assert_eq!((data.tokens,data.cache_read),(0,900_000));
     }
 
     #[test]
