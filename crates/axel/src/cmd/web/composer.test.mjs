@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { createContext, runInContext } from "node:vm";
 
-test("attachment upload pins the recipient through a newer reply and a failed send", async () => {
+test("the composer preserves its attachment and text pins through refreshes and failed sends", async () => {
   const elements = new Map();
   function element(id) {
     if (!elements.has(id)) {
@@ -83,4 +83,18 @@ test("attachment upload pins the recipient through a newer reply and a failed se
   element("input").handlers.input({});
   await inPage("send(false)");
   assert.deepEqual(sends[2], { text: "new draft", steer: false, attachments: [], target: atlas });
+
+  rejectSend = true;
+  element("input").value = "@Vega review this";
+  element("input").handlers.input({});
+  assert.match(element("target").innerHTML, /Vega.*summon/);
+  implicitTarget = nova;
+  await inPage("load()");
+  await inPage("send(false)");
+  assert.deepEqual(sends[3], { text: "@Vega review this", steer: false, attachments: [], target: atlas });
+  assert.equal(element("input").value, "@Vega review this");
+  assert.match(element("target").innerHTML, /Vega.*summon/);
+  element("input").value = "review this";
+  element("input").handlers.input({});
+  assert.match(element("target").innerHTML, /Atlas/);
 });

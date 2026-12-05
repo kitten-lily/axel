@@ -29,7 +29,7 @@ use anyhow::{Context, Result, bail};
 use axel_i18n::t;
 use axel_tui::manage::Outcome;
 use axel_tui::model::ThreadData;
-use axel_tui::thread::{ComposerTarget, Dispatch, dispatch_pinned};
+use axel_tui::thread::{ComposerTarget, Dispatch, dispatch_mention, dispatch_pinned};
 use axel_tui::{SendCommand, SendReply};
 use serde_json::{Value, json};
 
@@ -222,7 +222,10 @@ impl UpdateState {
 }
 
 fn message_dispatch(store: &axel_store::Store, data: &ThreadData, text: &str, target: Option<&Value>) -> Result<Dispatch> {
-    let Some(target) = target else { return Ok(dispatch_pinned(text, data, None)) };
+    if let Some(dispatch) = dispatch_mention(text, data) {
+        return Ok(dispatch);
+    }
+    let Some(target) = target.filter(|value| !value.is_null()) else { return Ok(dispatch_pinned(text, data, None)) };
     let target = target.as_object().context("composer target must be an object")?;
     let field = |key| match target.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -230,6 +233,7 @@ fn message_dispatch(store: &axel_store::Store, data: &ThreadData, text: &str, ta
     };
     let agent = field("agent")?;
     let session_id = field("session_id")?;
+    let on_thread = |agent: &str| data.agents.iter().any(|(name, _, _)| name.eq_ignore_ascii_case(agent));
     let agent = if let Some(id) = session_id {
         let session = store.get_session(id)?.with_context(|| t!("no session {id}", id = id))?;
         if session.thread_id != data.thread_id {
@@ -237,7 +241,9 @@ fn message_dispatch(store: &axel_store::Store, data: &ThreadData, text: &str, ta
         }
         let name = match data.live_sessions.iter().find(|s| s.id == id) {
             Some(live) => live.agent_name.clone(),
-            None => store.agent_by_pubkey(&session.agent_pubkey)?.context("the target agent is unavailable")?.name,
+            None => store.agent_by_pubkey(&session.agent_pubkey)?.map(|agent| agent.name)
+                .or_else(|| agent.filter(|agent| on_thread(agent)).map(str::to_string))
+                .context("the target agent is unavailable")?,
         };
         if agent.is_some_and(|agent| !name.eq_ignore_ascii_case(agent)) {
             bail!("composer target agent does not match the session");
@@ -245,7 +251,7 @@ fn message_dispatch(store: &axel_store::Store, data: &ThreadData, text: &str, ta
         name
     } else {
         let agent = agent.context("composer target needs an agent or session ID")?;
-        if !data.agents.iter().any(|(name, _, _)| name.eq_ignore_ascii_case(agent))
+        if !on_thread(agent)
             && !data.last_agent_name.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(agent))
         {
             bail!("the target agent is not on this thread");
@@ -432,6 +438,25 @@ mod tests {
         assert_eq!(message_dispatch(&store, &data, "hi", None).unwrap(), prompt("newest"));
         assert!(message_dispatch(&store, &data, "hi", Some(&json!({"session_id": foreign}))).is_err());
         assert!(message_dispatch(&store, &data, "hi", Some(&json!({"session_id": pinned, "agent": "Nova"}))).is_err());
+        assert_eq!(message_dispatch(&store, &data, "hi", Some(&Value::Null)).unwrap(), prompt("newest"));
+        assert!(message_dispatch(&store, &data, "hi", Some(&json!({"agent": "unrelated"}))).is_err());
+
+        store.end_session(&owner, &pinned, None).unwrap();
+        let mut data = data;
+        data.agents.push(("Atlas".into(), None, axel_store::StatusState::Idle));
+        data.live_sessions.pop();
+        let stale = json!({"session_id": pinned, "agent": "Atlas"});
+        assert_eq!(
+            message_dispatch(&store, &data, "hi", Some(&stale)).unwrap(),
+            Dispatch::Summon { agent: "Atlas".into(), text: "hi".into() }
+        );
+        let invalid = json!({"session_id": "missing", "agent": "unavailable"});
+        assert_eq!(
+            message_dispatch(&store, &data, "@nova hi", Some(&invalid)).unwrap(),
+            Dispatch::Prompt { session_id: "newest".into(), text: "@nova hi".into() }
+        );
+        data.live_sessions.push(live("replacement", "Atlas", 1));
+        assert_eq!(message_dispatch(&store, &data, "hi", Some(&stale)).unwrap(), prompt("replacement"));
     }
 
     #[test]

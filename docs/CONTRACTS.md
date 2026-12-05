@@ -670,6 +670,7 @@ impl Store { pub fn change_marker(&self) -> Result<(i64, i64), Error>; }   // (l
 // Composer JSON includes implicit_target: Option<ComposerTarget>.
 pub struct ComposerTarget { pub agent: String, pub session_id: Option<String> }
 impl ComposerTarget { pub fn implicit(data: &ThreadData) -> Option<Self>; }
+pub fn dispatch_mention(text: &str, data: &ThreadData) -> Option<Dispatch>;
 pub fn dispatch_pinned(text: &str, data: &ThreadData, pin: Option<&ComposerTarget>) -> Dispatch;
 // A leading mention wins. Otherwise a pin prefers its managed session, then a
 // replacement managed session of the same agent on this thread, then summons it.
@@ -678,8 +679,9 @@ pub fn dispatch_pinned(text: &str, data: &ThreadData, pin: Option<&ComposerTarge
 // POST /api/attach {name: String, data: String} stores one base64 image, same response.
 // Up to 8 attachments, 10 MiB each; upload body at most 14 MiB. Images: PNG, JPEG, GIF, WebP.
 // POST (JSON, Origin of this server) /api/send {text, steer, attachments?: [String], target?: {agent?: String, session_id?: String}}
-//   · target requires an agent or session ID from this thread. When both are
-//     given they must match. With no target, resolve against the latest thread data.
+//   · A leading mention takes precedence. Otherwise a target requires an agent
+//     or session ID from this thread. If the session has a known agent, both
+//     fields must agree. With an omitted or null target, use the latest thread data.
 //   · /api/answer {session_id, item_id, option_id} · /api/cancel {session_id}
 //   · /api/cycle_mode {session_id} → {mode}; thread-owned live managed sessions only, same cycle as terminal Shift+Tab
 //   · /api/control {outcome, confirmed} → {confirm} | {note} | {close} · /api/open_controls {} → 200 JSON, or 409 {error}

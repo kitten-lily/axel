@@ -251,23 +251,31 @@ pub fn dispatch(text: &str, data: &ThreadData) -> Dispatch {
     dispatch_pinned(text, data, None)
 }
 
-pub fn dispatch_pinned(text: &str, data: &ThreadData, pin: Option<&ComposerTarget>) -> Dispatch {
+/// Resolve an explicit leading mention, if the draft has one.
+pub fn dispatch_mention(text: &str, data: &ThreadData) -> Option<Dispatch> {
     let text = text.trim();
-    if let Some(rest) = text.strip_prefix('@') {
-        let (name, rest) = match rest.find(char::is_whitespace) {
-            Some(i) => (&rest[..i], rest[i..].trim()),
-            None => (rest, ""),
-        };
-        if !name.is_empty() {
-            // `@atlas@mini …` asks for atlas on host mini; a live atlas takes it either way.
-            let agent = name.split_once('@').map_or(name, |(a, _)| a);
-            if let Some(s) = data.live_sessions.iter().find(|s| s.managed && s.agent_name.eq_ignore_ascii_case(agent)) {
-                return Dispatch::Prompt { session_id: s.id.clone(), text: text.to_string() };
-            }
-            let text = if rest.is_empty() { String::new() } else { text.to_string() };
-            return Dispatch::Summon { agent: name.to_string(), text };
-        }
+    let rest = text.strip_prefix('@')?;
+    let (name, rest) = match rest.find(char::is_whitespace) {
+        Some(i) => (&rest[..i], rest[i..].trim()),
+        None => (rest, ""),
+    };
+    if name.is_empty() {
+        return None;
     }
+    // A live session takes `@agent@host` the same way it takes `@agent`.
+    let agent = name.split_once('@').map_or(name, |(a, _)| a);
+    if let Some(s) = data.live_sessions.iter().find(|s| s.managed && s.agent_name.eq_ignore_ascii_case(agent)) {
+        return Some(Dispatch::Prompt { session_id: s.id.clone(), text: text.to_string() });
+    }
+    let text = if rest.is_empty() { String::new() } else { text.to_string() };
+    Some(Dispatch::Summon { agent: name.to_string(), text })
+}
+
+pub fn dispatch_pinned(text: &str, data: &ThreadData, pin: Option<&ComposerTarget>) -> Dispatch {
+    if let Some(dispatch) = dispatch_mention(text, data) {
+        return dispatch;
+    }
+    let text = text.trim();
     if let Some(pin) = pin {
         return match pin.session(data) {
             Some(s) => Dispatch::Prompt { session_id: s.id.clone(), text: text.to_string() },
@@ -836,9 +844,7 @@ impl ThreadView {
             (Some(InFlight::Prompt { text, composer_text, attachments, pin, .. }), _) if failed => {
                 if self.composer.is_empty() {
                     self.composer.set_text(composer_text);
-                    if was_empty {
-                        self.draft_pin = pin.clone();
-                    }
+                    self.draft_pin = pin.clone();
                     if self.attachments.is_empty() {
                         self.attachments = attachments.clone();
                     }
@@ -1049,10 +1055,10 @@ impl ThreadView {
 
     /// The session the composer talks to (and Shift+Tab switches the mode of).
     pub fn mode_session(&self) -> Option<&crate::model::LiveSession> {
-        let text = self.composer.text();
-        let session_id = if let Some(editing) = &self.editing {
-            self.data.items.iter().find(|item| &item.id == editing)?.session_id.clone()
+        let session_id = if self.editing.is_some() {
+            self.editing_item()?.session_id.clone()
         } else {
+            let text = self.composer.text();
             if text.split_whitespace().next() == Some("/swarm") {
                 return None;
             }
@@ -1060,6 +1066,11 @@ impl ThreadView {
             session_id
         };
         self.data.live_sessions.iter().find(|s| s.managed && s.id == session_id)
+    }
+
+    fn editing_item(&self) -> Option<&ThreadItem> {
+        let id = self.editing.as_ref()?;
+        self.data.items.iter().find(|item| &item.id == id)
     }
 
     fn composer_dispatch(&self, text: &str) -> Dispatch {
@@ -1093,8 +1104,8 @@ impl ThreadView {
         };
         let session = if self.focus != Focus::Composer {
             None
-        } else if let Some(editing) = &self.editing {
-            self.data.items.iter().find(|item| &item.id == editing)
+        } else if self.editing.is_some() {
+            self.editing_item()
                 .filter(|item| !text.trim_start().starts_with('@') || target().as_ref() == Some(&item.session_id))
                 .map(|item| item.session_id.clone())
         } else {
@@ -1105,6 +1116,10 @@ impl ThreadView {
 
     /// Who the composer's text would reach (see [`target_label`]).
     pub fn target(&self) -> Option<String> {
+        if self.editing.is_some() {
+            let item = self.editing_item()?;
+            return self.data.live_sessions.iter().find(|s| s.id == item.session_id).map(|s| s.agent_name.to_lowercase());
+        }
         target_label_pinned(&self.composer.text(), &self.data, self.draft_pin.as_ref())
     }
 
@@ -1115,7 +1130,7 @@ impl ThreadView {
             return ThreadAction::None;
         }
         let Some(session_id) = self.mode_session().map(|s| s.id.clone()) else {
-            self.set_status(t!("no managed session to switch modes on"));
+            self.set_status(t!("the composer target has no managed session to switch modes on"));
             return ThreadAction::None;
         };
         let s = self.data.live_sessions.iter_mut().find(|s| s.id == session_id).expect("mode session is live");
@@ -2465,6 +2480,31 @@ mod tests {
     }
 
     #[test]
+    fn failed_send_restores_the_texts_pin_even_with_a_new_attachment() {
+        let mut v = ThreadView::new("T1", data());
+        type_str(&mut v, "original prompt");
+        assert!(matches!(v.handle_key(key(KeyCode::Enter)), ThreadAction::Send { session_id, .. } if session_id == "S1"));
+
+        let mut refreshed = v.data.clone();
+        let mut nova = refreshed.live_sessions[0].clone();
+        nova.id = "S2".into();
+        nova.agent_name = "Nova".into();
+        nova.last_reply_at = Some(i64::MAX);
+        refreshed.live_sessions.insert(0, nova);
+        v.set_data(refreshed);
+        let path = std::env::temp_dir().join(format!("axel-tui-in-flight-{}", std::process::id()));
+        std::fs::write(&path, b"attachment").unwrap();
+        v.handle_paste(path.to_str().unwrap());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(v.target().as_deref(), Some("nova"));
+
+        v.on_reply(Err("offline".into()));
+        assert_eq!(v.composer.text(), "original prompt");
+        assert_eq!(v.target().as_deref(), Some("atlas"));
+        assert_eq!(v.attachments.len(), 1);
+    }
+
+    #[test]
     fn a_send_that_failed_but_arrived_clears_the_text_it_gave_back() {
         let arrived = |id: &str, text: &str| {
             let mut d = data();
@@ -2536,6 +2576,24 @@ mod tests {
         let mut idle = ThreadView::new("T1", idle_data);
         assert_eq!(idle.handle_key(ctrl_s), ThreadAction::None);
         assert!(!idle.help().iter().any(|(k, _)| *k == "^S"));
+    }
+
+    #[test]
+    fn queue_edit_shows_and_switches_the_queued_sessions_mode() {
+        let mut d = busy_data();
+        let mut nova = d.live_sessions[0].clone();
+        nova.id = "S2".into();
+        nova.agent_name = "Nova".into();
+        nova.last_reply_at = Some(i64::MAX);
+        d.live_sessions.insert(0, nova);
+        d.items.push(queued_item("q1", "@nova review the logs"));
+        let mut v = ThreadView::new("T1", d);
+        assert_eq!(v.target().as_deref(), Some("nova"));
+        v.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        assert_eq!(v.target().as_deref(), Some("atlas"));
+        assert!(matches!(v.handle_key(key(KeyCode::BackTab)), ThreadAction::Send { session_id, cmd: SendCommand::SetMode { .. } } if session_id == "S1"));
+        v.on_reply(Ok(SendReply::Ok));
+        assert!(matches!(v.handle_key(key(KeyCode::Enter)), ThreadAction::Send { session_id, cmd: SendCommand::Edit { .. } } if session_id == "S1"));
     }
 
     #[test]
