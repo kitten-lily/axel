@@ -59,6 +59,7 @@ mod tests {
         // Codex takes overrides ahead of its `resume` subcommand.
         let (args, _) = launched(Harness::Codex, &["resume", "0199-thread", "--model", "gpt-5.5"], Some(Effort::High));
         assert_eq!(args, ["-c", "model_reasoning_effort=high", "resume", "0199-thread", "--model", "gpt-5.5"]);
+        assert_eq!(launched(Harness::Hermes, &[], Some(Effort::Max)).0, ["--reasoning", "max"]);
         assert_eq!(launched(Harness::Pi, &[], Some(Effort::Max)).0, ["--thinking", "max"]);
         assert_eq!(launched(Harness::Grok, &[], Some(Effort::Low)).0, ["--reasoning-effort", "low"]);
         let (args, warnings) = launched(Harness::Grok, &["go"], Some(Effort::Xhigh));

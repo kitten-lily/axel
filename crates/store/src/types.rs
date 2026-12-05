@@ -343,12 +343,12 @@ impl Harness {
     }
 
     /// The harness CLI's own word for `effort`, when it documents that level:
-    /// Claude Code (`--effort`) and Pi (`--thinking`) take all five; Codex
-    /// (`model_reasoning_effort`), Grok (`--reasoning-effort`) and
+    /// Claude Code (`--effort`), Pi (`--thinking`), and Hermes (`--reasoning`)
+    /// take all five; Codex (`model_reasoning_effort`), Grok (`--reasoning-effort`) and
     /// Antigravity (`--effort`) stop at xhigh.
     pub fn native_effort(&self, effort: Effort) -> Option<&'static str> {
         match (self, effort) {
-            (Harness::Claude | Harness::Pi, e) => Some(e.as_str()),
+            (Harness::Claude | Harness::Pi | Harness::Hermes, e) => Some(e.as_str()),
             (Harness::Codex | Harness::Grok | Harness::Antigravity, Effort::Max) => None,
             (Harness::Codex | Harness::Grok | Harness::Antigravity, e) => Some(e.as_str()),
             _ => None,
@@ -363,6 +363,7 @@ impl Harness {
             Harness::Claude | Harness::Antigravity => vec!["--effort".into(), level.into()],
             Harness::Codex => vec!["-c".into(), format!("model_reasoning_effort={level}")],
             Harness::Pi => vec!["--thinking".into(), level.into()],
+            Harness::Hermes => vec!["--reasoning".into(), level.into()],
             Harness::Grok => vec!["--reasoning-effort".into(), level.into()],
             _ => return None,
         })
@@ -397,7 +398,7 @@ impl Harness {
             Harness::Grok => "see https://docs.x.ai/build/overview",
             Harness::Kimi => "see https://kimi.ai/download",
             Harness::Amp => "npm i -g @sourcegraph/amp amp-acp",
-            Harness::Hermes => "see https://hermes-agent.nousresearch.com",
+            Harness::Hermes => "curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash",
             Harness::Openclaw => "see https://docs.openclaw.ai/start/getting-started",
             Harness::Antigravity => "see https://antigravity.google/docs/install?tab=cli",
             Harness::Custom(_) => "",
@@ -414,6 +415,7 @@ impl Harness {
             Harness::Goose => "run `goose configure`".into(),
             Harness::Cursor => "run `cursor-agent login`".into(),
             Harness::Pi => "run `pi auth login <provider>` (anthropic, openai, …), or set an API key such as ANTHROPIC_API_KEY".into(),
+            Harness::Hermes => "run `hermes setup` (or `hermes model`), then check ACP with `hermes acp --check`".into(),
             other => format!("run `{}` once and log in", other.program()),
         }
     }

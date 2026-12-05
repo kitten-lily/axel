@@ -96,7 +96,7 @@ rather than by a dialog in some pane.
 | Grok Build | `grok` | `grok agent stdio` | [docs.x.ai](https://docs.x.ai/build/overview) |
 | Kimi Code | `kimi` | `kimi acp` | [kimi.ai](https://kimi.ai/download) |
 | Amp | `amp` | `amp-acp` | `npm i -g @sourcegraph/amp amp-acp` |
-| Hermes Agent | `hermes` | `hermes-acp` | [hermes-agent.nousresearch.com](https://hermes-agent.nousresearch.com) |
+| Hermes Agent | `hermes` | `hermes-acp` | `curl -fsSL https://hermes-agent.nousresearch.com/install.sh \| bash` |
 | Antigravity | `antigravity` or `agy` | `agy acp` | [antigravity.google](https://antigravity.google/docs/install?tab=cli) |
 | OpenClaw | `openclaw` | `openclaw acp` | [docs.openclaw.ai](https://docs.openclaw.ai/start/getting-started) |
 
@@ -107,6 +107,19 @@ and OpenCode; the others get your `AXEL.md` in their prompt.
 
 Without an adapter, an agent runs as its normal CLI in a Rex pane, and reports its status
 through hooks that Axel installs at launch.
+
+### Hermes Agent setup
+
+The installer puts `hermes` and `hermes-acp` in `~/.local/bin`. Use the installer,
+Docker or Nix. The PyPI package is out of date, and the current source build rejects wheels
+and source distributions used by pip, uv and mise `pipx:` installs.
+
+Run `hermes setup` or `hermes model` to configure a provider. Hermes can save provider API
+keys in `~/.hermes/.env`. Run `hermes acp --check` to check ACP dependencies. The ACP adapter
+starts the Hermes gateway on demand.
+
+Use `provider:model` for Hermes model IDs, as in
+`axel agent new hermes-bot hermes/openrouter:z-ai/glm-5.1`.
 
 ## A key binding
 

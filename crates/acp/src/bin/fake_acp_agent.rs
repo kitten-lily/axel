@@ -8,6 +8,7 @@
 //! thought chunk.  Set `FAKE_AGENT_PERMISSION=0` to skip the permission request.
 //! `FAKE_AGENT_LOAD` makes it take `session/load`; `FAKE_AGENT_EFFORT` makes it
 //! advertise a reasoning-effort selector in its `configOptions`.
+//! `FAKE_AGENT_MODES` advertises a set of permission modes.
 //!
 //! Run as `--print /usage` it is Antigravity's quota report instead (linked
 //! as `agy`): it appends its working directory and how many entries it held
@@ -67,6 +68,16 @@ fn main() {
             ),
             "session/new" | "session/load" => {
                 let mut result = json!({ "sessionId": "fake-session-1" });
+                let modes = match std::env::var("FAKE_AGENT_MODES").as_deref() {
+                    Ok("snake") => &["default", "accept_edits", "dont_ask"][..],
+                    Ok("claude-root") => &["default", "acceptEdits", "plan", "dontAsk"],
+                    Ok("collision") => &["default", "accept_edits", "acceptEdits"],
+                    _ => &[],
+                };
+                if !modes.is_empty() {
+                    let available: Vec<_> = modes.iter().map(|mode| json!({ "id": mode, "name": mode })).collect();
+                    result["modes"] = json!({ "currentModeId": "default", "availableModes": available });
+                }
                 let available = json!([{ "modelId": "provider/flash", "name": "Flash" }, { "modelId": "provider/slow", "name": "Slow" }]);
                 match std::env::var("FAKE_AGENT_MODELS").as_deref() {
                     Ok("config") => {
@@ -139,6 +150,7 @@ fn main() {
                 assert_eq!(params["value"], "provider/flash");
                 respond(id, json!({ "configOptions": [] }));
             }
+            "session/set_mode" => respond(id, json!({})),
             "session/set_model" if std::env::var("FAKE_AGENT_MODELS").as_deref() == Ok("legacy") => {
                 assert_eq!(params["modelId"], "provider/flash");
                 respond(id, json!({}));

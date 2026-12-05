@@ -744,6 +744,55 @@ fn prompts_sent_mid_turn_queue_and_steer_interrupts() {
 }
 
 #[test]
+fn managed_runtime_modes_use_the_adapters_advertised_ids() {
+    const CHILD_FLAG: &str = "AXEL_TEST_RUNTIME_MODES_CHILD";
+    // Isolate adapter overrides from the other host tests.
+    if std::env::var_os(CHILD_FLAG).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "managed_runtime_modes_use_the_adapters_advertised_ids", "--nocapture"])
+            .env(CHILD_FLAG, "1")
+            .env("AXEL_ACP_HERMES", env!("CARGO_BIN_EXE_fake_acp_agent"))
+            .env("AXEL_ACP_CLAUDE", env!("CARGO_BIN_EXE_fake_acp_agent"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+
+    use RuntimeMode::{Autopilot, Edits, Plan};
+    for (harness, mode, advertised, expected) in [
+        (Harness::Hermes, Autopilot, "snake", &["dont_ask", "default"][..]),
+        (Harness::Hermes, Edits, "snake", &["accept_edits"]),
+        (Harness::Hermes, Plan, "snake", &[]),
+        (Harness::Claude, Autopilot, "claude-root", &[]),
+        (Harness::Claude, Edits, "collision", &["acceptEdits"]),
+    ] {
+        let mut f = fixture(mode, harness.clone(), None);
+        f.cfg.env.push(("FAKE_AGENT_MODES".into(), advertised.into()));
+        if harness == Harness::Hermes && mode == Autopilot {
+            let host = spawn_host(&f);
+            wait_until("session idle", Duration::from_secs(10), || {
+                f.store.get_session(&f.session_id).unwrap().unwrap().state == SessionState::Idle
+            });
+            send_ok(&f.cfg.socket_path, Command::SetMode { mode: Plan });
+            wait_until("adapter back in default", Duration::from_secs(10), || {
+                f.pane.text().contains("mode default (plan)")
+            });
+            send_ok(&f.cfg.socket_path, Command::Stop);
+            host.join().unwrap().unwrap();
+        } else {
+            host_until_idle(&f);
+        }
+        let requests = logged_requests(&f, "session/set_mode");
+        let ids: Vec<_> = requests.iter().map(|params| params["modeId"].as_str().unwrap()).collect();
+        assert_eq!(ids, expected, "{harness} {mode}");
+        if harness == Harness::Hermes && matches!(mode, Autopilot | Plan) {
+            assert!(f.pane.text().contains("agent has no plan mode; staying in default"), "{}", f.pane.text());
+        }
+    }
+}
+
+#[test]
 fn set_mode_mid_session_reaches_policy_writes_and_the_session_row() {
     let f = fixture(RuntimeMode::Autopilot, fake_harness(), None);
     let host = spawn_host(&f);
@@ -1319,11 +1368,15 @@ fn multiple_choice_questions_validate_and_deliver_the_complete_set() {
 
 /// The `session/set_config_option` requests the host sent, from its frame log.
 fn config_options_set(f: &Fixture) -> Vec<serde_json::Value> {
+    logged_requests(f, "session/set_config_option")
+}
+
+fn logged_requests(f: &Fixture, method: &str) -> Vec<serde_json::Value> {
     std::fs::read_to_string(&f.cfg.log_path)
         .unwrap()
         .lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|v| v["dir"] == "out" && v["frame"]["method"] == "session/set_config_option")
+        .filter(|v| v["dir"] == "out" && v["frame"]["method"] == method)
         .map(|v| v["frame"]["params"].clone())
         .collect()
 }

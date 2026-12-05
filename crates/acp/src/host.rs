@@ -228,22 +228,35 @@ fn model_values(options: &[Value]) -> Vec<Value> {
     }).collect()
 }
 
-/// The adapter's native permission mode for a runtime mode, by the mode ids
-/// Claude Code's adapter advertises (`default`, `acceptEdits`, `plan`,
-/// `dontAsk`, `bypassPermissions`).
+/// Ordered native permission mode IDs for Axel's runtime modes.
 ///
 /// Leaving the adapter in `default` while Axel answers by policy is not
 /// enough: Claude's background sub-agents cannot ask, so the adapter refuses
 /// their tools (reads outside the cwd, shell) without a request ever reaching
 /// the host.  Matching the native mode keeps the harness and the policy in
 /// agreement, as t3code does with the Agent SDK's `permissionMode`.
-pub fn native_mode(mode: RuntimeMode) -> &'static str {
+fn native_modes(harness: &Harness, mode: RuntimeMode) -> &'static [&'static str] {
     match mode {
-        RuntimeMode::Autopilot => "bypassPermissions",
-        RuntimeMode::Edits => "acceptEdits",
-        RuntimeMode::Supervised => "default",
-        RuntimeMode::Plan => "plan",
+        RuntimeMode::Autopilot if *harness == Harness::Hermes => &["bypassPermissions", "dontAsk"],
+        RuntimeMode::Autopilot => &["bypassPermissions"],
+        RuntimeMode::Edits => &["acceptEdits"],
+        RuntimeMode::Supervised => &["default"],
+        // Hermes's edit auto-approval would bypass Axel's Plan policy.
+        RuntimeMode::Plan if *harness == Harness::Hermes => &["plan", "default"],
+        RuntimeMode::Plan => &["plan"],
     }
+}
+
+fn same_mode_id(a: &str, b: &str) -> bool {
+    let chars = |ch: &u8| !matches!(ch, b'_' | b'-');
+    a.bytes().filter(chars).map(|ch| ch.to_ascii_lowercase())
+        .eq(b.bytes().filter(chars).map(|ch| ch.to_ascii_lowercase()))
+}
+
+fn advertised_mode(modes: &acp::SessionModeState, want: &str) -> Option<acp::SessionModeId> {
+    modes.available_modes.iter().find(|mode| mode.id.0.as_ref() == want)
+        .or_else(|| modes.available_modes.iter().find(|mode| same_mode_id(&mode.id.0, want)))
+        .map(|mode| mode.id.clone())
 }
 
 /// Stored tool input and output stop at this many bytes (a read file, a
@@ -1267,27 +1280,37 @@ impl<W: Write> Host<W> {
         sid: &acp::SessionId,
         modes: Option<&acp::SessionModeState>,
     ) {
-        let Some(modes) = modes.cloned() else { return };
-        let modes = &modes;
+        let Some(modes) = modes else { return };
         self.native_modes = Some(modes.clone());
-        let want = native_mode(self.cfg.runtime_mode);
-        if modes.current_mode_id.to_string() == want {
+        let candidates = native_modes(&self.cfg.harness, self.cfg.runtime_mode);
+        let Some((candidate, want)) = candidates.iter().find_map(|candidate| {
+            advertised_mode(modes, candidate).map(|mode| (*candidate, mode))
+        }) else {
+            if !same_mode_id(&modes.current_mode_id.0, candidates[0]) {
+                self.dim(&t!("agent has no {mode} mode; staying in {current}", mode = candidates[0], current = modes.current_mode_id));
+            }
             return;
-        }
-        if !modes.available_modes.iter().any(|m| m.id.to_string() == want) {
-            self.dim(&t!("agent has no {mode} mode; staying in {current}", mode = want, current = modes.current_mode_id));
+        };
+        let report_plan_fallback = |host: &mut Self| {
+            if candidate == "default" && host.cfg.runtime_mode == RuntimeMode::Plan {
+                host.dim(&t!("agent has no {mode} mode; staying in {current}", mode = "plan", current = want));
+            }
+        };
+        if modes.current_mode_id == want {
+            report_plan_fallback(self);
             return;
         }
         let res = cx
-            .send_request(acp::SetSessionModeRequest::new(sid.clone(), want.to_string()))
+            .send_request(acp::SetSessionModeRequest::new(sid.clone(), want.clone()))
             .block_task()
             .await;
         match res {
             Ok(_) => {
                 self.line(CYAN, "●", &t!("mode {mode} ({runtime_mode})", mode = want, runtime_mode = self.cfg.runtime_mode));
                 if let Some(m) = self.native_modes.as_mut() {
-                    m.current_mode_id = acp::SessionModeId::new(want.to_string());
+                    m.current_mode_id = want.clone();
                 }
+                report_plan_fallback(self);
             }
             Err(e) => {
                 let msg = t!(
@@ -3119,6 +3142,15 @@ fn setup_failure_message(harness: &Harness, err: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_mode_ids_ignore_ascii_case_and_separators() {
+        assert!(same_mode_id("aCCEPT-Edits", "accept_edits"));
+        assert!(same_mode_id("dontAsk", "dont_ask"));
+        assert!(!same_mode_id("dontAsk", "bypassPermissions"));
+        assert_eq!(native_modes(&Harness::Hermes, RuntimeMode::Autopilot), ["bypassPermissions", "dontAsk"]);
+        assert_eq!(native_modes(&Harness::Claude, RuntimeMode::Autopilot), ["bypassPermissions"]);
+    }
 
     #[test]
     fn composite_answers_are_bounded_unique_and_never_permission_grants() {
