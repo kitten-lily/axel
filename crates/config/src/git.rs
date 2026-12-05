@@ -92,21 +92,37 @@ pub fn branch_exists(repo: &Path, branch: &str) -> bool {
     .is_ok()
 }
 
-/// `remote/branch` for the first remote that has `branch`. A failed lookup reads as
-/// "no remote has it": the worktree then gets a new branch, and git itself refuses
-/// later if that clashes.
-fn remote_branch(repo: &Path, branch: &str) -> Option<String> {
-    run_git(
-        repo,
-        [
-            "for-each-ref",
-            "--format=%(refname:short)",
-            &format!("refs/remotes/*/{branch}"),
-        ],
-    )
-    .ok()
-    .and_then(|out| out.lines().next().map(str::trim).map(str::to_string))
-    .filter(|r| !r.is_empty())
+/// Find the configured upstream first, then origin, then the remaining remotes.
+fn remote_branch(repo: &Path, branch: &str, fetch: bool) -> Option<String> {
+    let remotes = run_git(repo, ["remote"]).ok()?;
+    let upstream = run_git(repo, ["config", "--get", &format!("branch.{branch}.remote")])
+        .ok()
+        .filter(|remote| remotes.lines().any(|name| name == remote))
+        .zip(run_git(repo, ["config", "--get", &format!("branch.{branch}.merge")]).ok());
+    let mut candidates = Vec::new();
+    if let Some((remote, merge)) = &upstream
+        && let Some(upstream_branch) = merge.strip_prefix("refs/heads/")
+    {
+        candidates.push((remote.as_str(), upstream_branch));
+    }
+    if remotes.lines().any(|remote| remote == "origin") && !candidates.contains(&("origin", branch)) {
+        candidates.push(("origin", branch));
+    }
+    for remote in remotes.lines() {
+        if !candidates.contains(&(remote, branch)) {
+            candidates.push((remote, branch));
+        }
+    }
+
+    for (remote, branch) in candidates {
+        let tracking = format!("refs/remotes/{remote}/{branch}");
+        if run_git(repo, ["show-ref", "--verify", "--quiet", &tracking]).is_ok()
+            || (fetch && fetch_branch(repo, remote, branch, &tracking))
+        {
+            return Some(tracking);
+        }
+    }
+    None
 }
 
 /// All worktrees of the repository as `(path, branch)`. A detached worktree reports
@@ -281,9 +297,7 @@ fn add_worktree(root: &Path, branch: &str, dest: &Path, create_branch: bool) -> 
                 OsStr::new(branch),
             ],
         )?;
-    } else if let Some(remote) = remote_branch(root, branch).or_else(|| {
-        if create_branch { None } else { fetch_branch(root, branch) }
-    }) {
+    } else if let Some(remote) = remote_branch(root, branch, !create_branch) {
         run_git(
             root,
             [
@@ -315,17 +329,22 @@ fn add_worktree(root: &Path, branch: &str, dest: &Path, create_branch: bool) -> 
 }
 
 /// Fetch only the requested branch without changing the configured refspec.
-fn fetch_branch(root: &Path, branch: &str) -> Option<String> {
-    let source = format!("refs/heads/{branch}");
-    let remotes = run_git(root, ["remote"]).ok()?;
-    for remote in remotes.lines() {
-        let tracking = format!("{remote}/{branch}");
-        let refspec = format!("{source}:refs/remotes/{tracking}");
-        if run_git(root, ["fetch", "--no-tags", "--", remote, &refspec]).is_ok() {
-            return Some(tracking);
-        }
-    }
-    None
+fn fetch_branch(root: &Path, remote: &str, branch: &str, tracking: &str) -> bool {
+    eprintln!("fetching {branch} from {remote}");
+    let refspec = format!("refs/heads/{branch}:{tracking}");
+    Command::new("git")
+        .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "false")
+        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=10")
+        .args([
+            "-c", "credential.interactive=false",
+            "-c", "http.lowSpeedLimit=1",
+            "-c", "http.lowSpeedTime=10",
+            "fetch", "--no-tags", "--", remote, &refspec,
+        ])
+        .output()
+        .is_ok_and(|output| output.status.success())
 }
 
 /// Symlink the repo's `AXEL.md` into the worktree at `dest` when it has none (the
@@ -416,6 +435,31 @@ mod tests {
         // assert on a path that does not exist.
         assert!(repo_root(&dir.path().join("missing")).is_none());
         assert!(current_branch(&dir.path().join("missing")).is_none());
+    }
+
+    #[test]
+    fn restoration_prefers_upstream_then_origin_over_a_cached_fork() {
+        let Some((_dir, repo)) = temp_repo() else { return };
+        for remote in ["fork", "origin"] {
+            run_git(&repo, ["remote", "add", remote, "."]).unwrap();
+            run_git(&repo, ["update-ref", &format!("refs/remotes/{remote}/feat"), "HEAD"]).unwrap();
+        }
+        assert_eq!(remote_branch(&repo, "feat", true).as_deref(), Some("refs/remotes/origin/feat"));
+
+        run_git(&repo, ["config", "branch.feat.remote", "fork"]).unwrap();
+        run_git(&repo, ["config", "branch.feat.merge", "refs/heads/review"]).unwrap();
+        run_git(&repo, ["update-ref", "refs/remotes/fork/review", "HEAD"]).unwrap();
+        assert_eq!(remote_branch(&repo, "feat", true).as_deref(), Some("refs/remotes/fork/review"));
+    }
+
+    #[test]
+    fn restoration_does_not_create_a_branch_after_fetch_failure() {
+        let Some((dir, repo)) = temp_repo() else { return };
+        run_git(&repo, ["remote", "add", "origin", "./missing-repo"]).unwrap();
+        let dest = dir.path().join("worktree");
+        assert!(restore_worktree(&repo, "missing", &dest).is_err());
+        assert!(!branch_exists(&repo, "missing"));
+        assert!(!dest.exists());
     }
 
     #[test]

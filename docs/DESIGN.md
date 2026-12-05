@@ -283,8 +283,10 @@ $ axel                               # in any Rex terminal
 session. A later `thread spawn` or `thread resume` uses that recorded worktree
 regardless of the current directory. If the recorded worktree is missing, Axel
 restores it from the named branch in a matching local checkout or fetches that
-branch from a configured Git remote. If restoration fails, the launch names the
-missing path.
+branch from a configured Git remote. The restored worktree reflects the branch
+as this device sees it. An existing local branch is used without fetching, and
+unpushed commits from another device cannot be restored. If restoration fails,
+the launch names the missing path.
 
 ## Web panes (RFD 0007)
 
