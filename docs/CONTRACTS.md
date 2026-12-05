@@ -76,7 +76,7 @@ pub fn resolve_mentions(text: &str, profiles: &[Profile]) -> Vec<String>;  // de
 
 ```rust
 pub struct Harness { pub kind: HarnessKind, pub command: Option<String>, pub args: Vec<String> }
-pub enum HarnessKind { Claude, Codex, Opencode, Custom }
+pub enum HarnessKind { Claude, Codex, Opencode, Hermes, Custom }
 pub struct AgentProfile { pub id: String, pub name: Option<String>, pub harness: Harness, pub model: Option<String>,
     pub skills: Vec<String>, pub prompt: Option<String>, pub allowed_tools: Vec<String>, pub disallowed_tools: Vec<String>,
     pub args: Vec<String>, pub color: Option<String>, pub pubkey: Option<String>, pub api: Option<ApiConfig> }
@@ -104,10 +104,15 @@ pub fn resolve_skills(requested: &[String], all: &IndexMap<String, Skill>) -> Ve
 pub mod drivers {
     pub trait SkillDriver { fn install(&self, project: &Path, skills: &[Skill]) -> Result<(), Error>; fn cleanup(&self, project: &Path) -> Result<(), Error>; fn install_context(&self, project: &Path, axel_md: &Path) -> Result<bool, Error> /* false: the project has its own context file */; }
     pub fn for_harness(kind: HarnessKind) -> Option<Box<dyn SkillDriver>>;
+    pub mod hermes {
+        pub struct HermesDriver;
+        pub fn project_root(dir: &Path) -> Option<PathBuf>;  // nearest .git directory or worktree file
+        pub fn project_is_trusted(root: &Path, work_dir: &Path) -> bool; // read-only Hermes config lookup
+    }
 }
 pub mod launch {
     pub struct LaunchSpec { pub program: String, pub args: Vec<String>, pub env: Vec<(String, String)> }
-    pub fn build(profile: &AgentProfile, prompt: Option<&str>) -> LaunchSpec;  // claude: --model, --allowedTools...; codex: -c project_doc_fallback_filenames=...; custom: command
+    pub fn build(profile: &AgentProfile, prompt: Option<&str>) -> LaunchSpec;  // claude: --model, --allowedTools...; codex: -c project_doc_fallback_filenames=...; hermes: hermes; custom: command
 }
 pub mod git { pub fn repo_root(dir: &Path) -> Option<PathBuf>; pub fn current_branch(dir: &Path) -> Option<String>;
     pub fn ensure_worktree(repo: &Path, branch: &str, dest: &Path) -> Result<PathBuf, Error>; pub fn restore_worktree(repo: &Path, branch: &str, dest: &Path) -> Result<PathBuf, Error>; pub fn list_worktrees(repo: &Path) -> Result<Vec<(PathBuf, String)>, Error>; }

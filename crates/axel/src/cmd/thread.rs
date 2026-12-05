@@ -165,20 +165,23 @@ fn resume(ctx: &Ctx, thread: &str, agent: Option<String>, here: bool) -> Result<
         .into_iter()
         .next()
         .context(t!("this thread has no session to resume"))?;
-    let agent_pk = match agent {
-        Some(n) => ctx.store.agent_by_name(&n)?.with_context(|| t!("no agent named {name}", name = format!("{n:?}")))?.pubkey,
-        None => last.agent_pubkey.clone(),
+    let selected = match agent {
+        Some(n) => ctx.store.agent_by_name(&n)?.with_context(|| t!("no agent named {name}", name = format!("{n:?}")))?,
+        None => ctx.store.agent_by_pubkey(&last.agent_pubkey)?.context(t!("the last session's agent is missing"))?,
     };
-    // Resuming is a spawn whose harness gets `--resume <id>`; the launch
-    // code reads AXEL_RESUME from the request's environment hint.
-    if let Some(hs) = &last.harness_session_id {
-        // SAFETY: single-threaded CLI; set before launch reads it.
-        unsafe { std::env::set_var("AXEL_RESUME", hs) };
-    } else {
+    let same_agent = selected.pubkey == last.agent_pubkey && selected.harness == last.harness;
+    let hermes = selected.harness == axel_store::Harness::Hermes || last.harness == axel_store::Harness::Hermes;
+    let resume = if !hermes || same_agent { last.harness_session_id.clone() } else { None };
+    if resume.is_none() {
         eprintln!("axel: {}", t!("the last session has no harness session id yet; starting fresh on the same thread"));
     }
-    let req = LaunchRequest { title: t.title.clone(), projects: vec![], agent_pubkey: agent_pk, workspace: WorkspaceKind::InPlace, branch: None, thread_id: Some(t.id), attachments: vec![] };
-    let opts = launch::LaunchOptions { target: target(here), ..Default::default() };
+    let req = LaunchRequest { title: t.title.clone(), projects: vec![], agent_pubkey: selected.pubkey, workspace: WorkspaceKind::InPlace, branch: None, thread_id: Some(t.id), attachments: vec![] };
+    let opts = launch::LaunchOptions {
+        target: target(here),
+        runtime: (hermes && same_agent).then_some(last.runtime),
+        resume,
+        ..Default::default()
+    };
     report(ctx, launch::launch(ctx, req, opts)?, here)
 }
 

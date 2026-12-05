@@ -25,13 +25,17 @@ skills:
 ## The context
 
 At launch, Axel links `AXEL.md` as the harness's own context file: `CLAUDE.md` for Claude
-Code, `AGENTS.md` for Codex and OpenCode. The link is relative (`CLAUDE.md -> AXEL.md`),
+Code, `AGENTS.md` for Codex, OpenCode and Hermes Agent. The link is relative (`CLAUDE.md -> AXEL.md`),
 so you can commit it and it still works in a clone.
 
 If the project already has its own `CLAUDE.md` or `AGENTS.md`, Axel leaves that file
 alone. It appends `AXEL.md` to the agent's system prompt instead, so the agent reads both.
 
 ## Skills
+
+Axel links Hermes skills under `.hermes/skills` at the nearest Git root. Run
+`hermes skills trust <root>` to enable discovery for that checkout. Each
+linked worktree has its own root and needs its own trust decision.
 
 Each entry under `skills:` is one source:
 

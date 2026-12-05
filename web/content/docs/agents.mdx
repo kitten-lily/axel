@@ -112,6 +112,10 @@ This is capability-based and works for custom harnesses as well as the built-ins
 
 Managed Hermes uses `dont_ask` for Autopilot and `accept_edits` for Edits. Plan uses
 Hermes’s `default` mode with Axel policy, and shell approval requests still reach that policy.
+A Hermes pane uses `--yolo` in Autopilot and Hermes's default approvals in other modes.
+A pane can resume a known session ID. Axel passes `--no-restore-cwd`, but Hermes
+v0.23.5 can still restore the session's saved directory. Axel does not discover
+Hermes pane session IDs, so a resume without one starts a fresh conversation.
 
 ## Reasoning effort
 

@@ -59,7 +59,7 @@ pub fn api_key_target(kind: HarnessKind) -> Option<&'static str> {
     match kind {
         HarnessKind::Claude => Some("ANTHROPIC_API_KEY"),
         HarnessKind::Codex => Some("OPENAI_API_KEY"),
-        HarnessKind::Opencode | HarnessKind::Custom => None,
+        HarnessKind::Opencode | HarnessKind::Hermes | HarnessKind::Custom => None,
     }
 }
 
@@ -68,6 +68,7 @@ pub fn api_key_target(kind: HarnessKind) -> Option<&'static str> {
 /// - claude: `claude [--model M] [--allowedTools a,b] [--disallowedTools c] <harness args> <profile args> [prompt]`
 /// - codex: `codex -c project_doc_fallback_filenames=["AXEL.md"] [--model M] <args> [prompt]`
 /// - opencode: `opencode [--model M] <args> [--prompt prompt]`
+/// - hermes: `hermes <harness args> <profile args>`
 /// - custom: `<command words> <harness args> <profile args>` (prompt ignored); with no
 ///   command, `$SHELL` (or `sh`).
 ///
@@ -94,7 +95,7 @@ pub fn build(profile: &AgentProfile, prompt: Option<&str>) -> LaunchSpec {
         HarnessKind::Opencode => {
             push_opt(&mut args, "--model", profile.model.as_deref());
         }
-        HarnessKind::Custom => {}
+        HarnessKind::Hermes | HarnessKind::Custom => {}
     }
 
     args.extend(profile.harness.args.iter().cloned());
@@ -107,7 +108,7 @@ pub fn build(profile: &AgentProfile, prompt: Option<&str>) -> LaunchSpec {
                 args.push("--prompt".to_string());
                 args.push(prompt.to_string());
             }
-            HarnessKind::Custom => {}
+            HarnessKind::Hermes | HarnessKind::Custom => {}
         }
     }
 
@@ -116,7 +117,7 @@ pub fn build(profile: &AgentProfile, prompt: Option<&str>) -> LaunchSpec {
         let (url_key, model_key) = match kind {
             HarnessKind::Claude => ("ANTHROPIC_BASE_URL", Some("ANTHROPIC_MODEL")),
             HarnessKind::Codex => ("OPENAI_BASE_URL", Some("CODEX_MODEL")),
-            HarnessKind::Opencode | HarnessKind::Custom => ("AXEL_API_BASE_URL", None),
+            HarnessKind::Opencode | HarnessKind::Hermes | HarnessKind::Custom => ("AXEL_API_BASE_URL", None),
         };
         if let Some(url) = &api.base_url {
             env.push((url_key.to_string(), url.clone()));

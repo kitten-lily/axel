@@ -261,8 +261,13 @@ fn resume(session_id: &str) -> Result<()> {
         println!("{}", t!("already running as session {id}", id = live.id));
         return Ok(());
     }
-    let Some(latest) = mine.iter().find(|s| s.harness_session_id.is_some()) else {
-        bail!("{}", t!("session {id} has no conversation to continue", id = session_id));
+    let latest = match mine.iter().find(|s| s.harness_session_id.is_some()) {
+        Some(latest) => latest,
+        None if reported.harness == axel_store::Harness::Hermes && reported.runtime == SessionRuntime::Pane => {
+            eprintln!("axel: {}", t!("the last session has no harness session id yet; starting fresh on the same thread"));
+            &reported
+        }
+        None => bail!("{}", t!("session {id} has no conversation to continue", id = session_id)),
     };
     for s in mine.iter().filter(|s| s.state != SessionState::Ended) {
         ctx.store.end_session(&ctx.owner()?, &s.id, Some("its terminal restarted"))?;

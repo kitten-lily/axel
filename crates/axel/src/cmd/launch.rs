@@ -4,8 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use axel_i18n::t;
 use axel_config::{AgentProfile, Harness, HarnessKind, WorkspaceConfig, drivers, git, launch as cfg_launch};
+use axel_i18n::t;
+use axel_inbox::{EnvelopeBuilder, kind};
 use axel_store::{NewSession, RuntimeMode, SessionRuntime, SessionState, SessionUpdate, StatusReport, StatusState, ThreadWorkspace, WorkspaceKind};
 use axel_tui::LaunchRequest;
 
@@ -225,7 +226,7 @@ pub fn launch(ctx: &Ctx, req: LaunchRequest, opts: LaunchOptions) -> Result<Laun
     let profile = build_profile(&agent);
 
     // 4. Skills (remote ones fetched and pinned in AXEL.lock, then its teams'), the project context and the roster.
-    let roster = prepare_skills(ctx, &agent, &profile, &work_dir, config.as_ref())?;
+    let (roster, trust_notice) = prepare_skills(ctx, &agent, &profile, &work_dir, config.as_ref())?;
     if profile.harness.kind == HarnessKind::Claude {
         prepare_claude_state(claude_state, claude_profile.is_some(), &work_dir, runtime_mode)?;
     }
@@ -252,11 +253,25 @@ pub fn launch(ctx: &Ctx, req: LaunchRequest, opts: LaunchOptions) -> Result<Laun
         ctx.store.link_session(&session.id, parent)?;
     }
     ctx.store.touch_agent(&agent.pubkey)?;
+    if let Some(notice) = trust_notice
+        && !ctx.store.thread_messages(&thread.id)?.iter().any(|message| message.kind == kind::NOTE && message.content == notice)
+    {
+        let note = EnvelopeBuilder::new(kind::NOTE, &notice)
+            .thread(&thread.id)
+            .session(&session.id)
+            .mention(&owner.public().to_string())
+            .sign(&agent_kp)?;
+        ctx.store.post(&note)?;
+        eprintln!("axel: {notice}");
+    }
 
     // 6. Command line.
     let prompt = first_prompt(opts.prompt.as_deref(), req.thread_id.is_some(), &thread.intent);
-    let mut spec = cfg_launch::build(&profile, if resume.is_some() { None } else { Some(&prompt) });
-    if let Some(harness_session) = &resume {
+    let prompt_arg = resume.is_none().then_some(prompt.as_str());
+    let mut spec = cfg_launch::build(&profile, prompt_arg);
+    if runtime == SessionRuntime::Pane
+        && let Some(harness_session) = &resume
+    {
         prepend_resume(&mut spec, profile.harness.kind, harness_session);
     }
     finish_spec(&mut spec, &profile, &agent, &work_dir, runtime_mode, &roster)?;
@@ -497,13 +512,22 @@ fn prepare_skills(
     profile: &AgentProfile,
     work_dir: &Path,
     config: Option<&WorkspaceConfig>,
-) -> Result<String> {
+) -> Result<(String, Option<String>)> {
+    let mut trust_notice = None;
     let team_sources = super::team::skill_sources(&ctx.store, &agent.profile_id)?;
     if let Some(driver) = drivers::for_harness(profile.harness.kind) {
         let levels = SkillLevels { requested: &profile.skills, config, global: &paths::global_skills_dir(), team: &team_sources };
-        install_skills(driver.as_ref(), work_dir, &levels)?;
+        let installed = install_skills(driver.as_ref(), work_dir, &levels)?;
+        if profile.harness.kind == HarnessKind::Hermes
+            && !installed.is_empty()
+            && let Some(root) = drivers::hermes::project_root(work_dir)
+            && !drivers::hermes::project_is_trusted(&root, work_dir)
+        {
+            let path = cfg_launch::shell_quote(&root.to_string_lossy());
+            trust_notice = Some(t!("To load this checkout's Hermes skills, run `hermes skills trust {path}`.", path = path));
+        }
     }
-    super::team::roster(&ctx.store, &agent.profile_id)
+    Ok((super::team::roster(&ctx.store, &agent.profile_id)?, trust_notice))
 }
 
 /// What only a pane session needs: a managed session's host applies the
@@ -521,7 +545,8 @@ fn apply_pane_only(spec: &mut cfg_launch::LaunchSpec, agent: &axel_store::Agent,
 /// Continue the harness's own conversation `harness_session` instead of a new one.
 fn prepend_resume(spec: &mut cfg_launch::LaunchSpec, kind: HarnessKind, harness_session: &str) {
     let mut args = match kind {
-        HarnessKind::Claude => vec!["--resume".to_string(), harness_session.to_string()],
+        HarnessKind::Claude => vec!["--resume".into(), harness_session.into()],
+        HarnessKind::Hermes => vec!["--resume".into(), harness_session.into(), "--no-restore-cwd".into()],
         // `codex resume <id>` is a subcommand: it must come right after the program.
         HarnessKind::Codex => vec!["resume".to_string(), harness_session.to_string()],
         HarnessKind::Opencode | HarnessKind::Custom => return,
@@ -1047,8 +1072,9 @@ fn inject_runtime_mode(spec: &mut cfg_launch::LaunchSpec, kind: HarnessKind, mod
         (HarnessKind::Codex, RuntimeMode::Autopilot) => vec!["--full-auto".into()],
         (HarnessKind::Codex, RuntimeMode::Edits) => vec!["-a".into(), "on-request".into()],
         (HarnessKind::Codex, RuntimeMode::Plan) => vec!["-s".into(), "read-only".into()],
-        // Supervised is every harness's own default; custom harnesses get no flags.
-        (_, RuntimeMode::Supervised) | (HarnessKind::Opencode | HarnessKind::Custom, _) => vec![],
+        (HarnessKind::Hermes, RuntimeMode::Autopilot) => vec!["--yolo".into()],
+        // Supervised is every harness's own default. Hermes panes have no Edits or Plan flag.
+        (_, RuntimeMode::Supervised) | (HarnessKind::Opencode | HarnessKind::Hermes | HarnessKind::Custom, _) => vec![],
     };
     if flags.is_empty() {
         return;
@@ -1332,6 +1358,116 @@ mod tests {
         std::os::unix::fs::symlink("AXEL.md", dir.path().join("CLAUDE.md")).unwrap();
         assert_eq!(super::unlinked_context(&Harness::Claude, dir.path()), None, "claude reads it through CLAUDE.md");
         assert!(super::unlinked_context(&Harness::Cursor, dir.path()).is_some());
+    }
+
+    #[test]
+    fn hermes_installs_at_the_worktree_root_and_preserves_axel_context() {
+        use axel_store::Harness;
+        use std::{fs, process::Command};
+
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let worktree = temp.path().join("worktree");
+        let git = |args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        fs::create_dir(&repo).unwrap();
+        git(&["init", "-q"]);
+        git(&["worktree", "add", "--orphan", "-b", "hermes-check", worktree.to_str().unwrap()]);
+        let cwd = worktree.join("nested");
+        fs::create_dir(&cwd).unwrap();
+        fs::write(cwd.join("AXEL.md"), "Run the workspace tests.\n").unwrap();
+        let global = temp.path().join("global");
+        fs::create_dir(&global).unwrap();
+        fs::write(global.join("review.md"), "Review the changes.\n").unwrap();
+
+        let profile_kind = super::convert::harness_kind(&Harness::Hermes);
+        let driver = drivers::for_harness(profile_kind).unwrap();
+        let config = WorkspaceConfig::load(&cwd).unwrap();
+        let requested = ["review".into()];
+        let levels = levels(&requested, config.as_ref(), &global);
+        install_skills(driver.as_ref(), &cwd, &levels).unwrap();
+
+        let link = worktree.join(".hermes/skills/review/SKILL.md");
+        assert_eq!(fs::read_to_string(&link).unwrap(), "Review the changes.\n");
+        assert!(!cwd.join(".hermes").exists());
+        assert!(!repo.join(".hermes").exists());
+        assert_eq!(fs::read_link(cwd.join("AGENTS.md")).unwrap(), std::path::Path::new("AXEL.md"));
+        assert_eq!(super::unlinked_context(&Harness::Hermes, &cwd), None);
+        let exclude = fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+        assert!(exclude.contains("/.hermes/skills/review\n"), "{exclude}");
+        assert!(exclude.contains("/nested/AGENTS.md\n"), "{exclude}");
+
+        fs::remove_file(cwd.join("AGENTS.md")).unwrap();
+        fs::write(cwd.join("AGENTS.md"), "My own context.\n").unwrap();
+        fs::remove_file(&link).unwrap();
+        fs::write(&link, "My own skill.\n").unwrap();
+        install_skills(driver.as_ref(), &cwd, &levels).unwrap();
+        driver.cleanup(&cwd).unwrap();
+        assert_eq!(fs::read_to_string(&link).unwrap(), "My own skill.\n");
+        assert_eq!(fs::read_to_string(cwd.join("AGENTS.md")).unwrap(), "My own context.\n");
+        assert_eq!(super::unlinked_context(&Harness::Hermes, &cwd).as_deref(), Some("Run the workspace tests."));
+    }
+
+    #[test]
+    fn hermes_pane_launch_composes_mode_resume_and_effort_flags() {
+        use super::{Ctx, LaunchOptions, Launched, RuntimeMode, SessionRuntime, WorkspaceKind};
+        use axel_identity::{Keypair, Keystore};
+        use axel_store::{Effort, Harness, NewAgent, Store};
+
+        let _owner = super::super::policy::act_as_owner();
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = Ctx {
+            store: Store::open_memory().unwrap(),
+            keystore: Keystore::open_at(temp.path().join("keys.json"), false).unwrap(),
+            rex: None,
+        };
+        let agent = Keypair::generate();
+        ctx.keystore.put_agent(&agent).unwrap();
+        let agent_pubkey = agent.public().to_base58();
+        ctx.store.insert_agent(&NewAgent {
+            pubkey: agent_pubkey.clone(),
+            name: "hermes-test".into(),
+            harness: Harness::Hermes,
+            effort: Some(Effort::High),
+            runtime_mode: RuntimeMode::Autopilot,
+            ..Default::default()
+        }).unwrap();
+        let work_dir = temp.path().join("worktree");
+        std::fs::create_dir(&work_dir).unwrap();
+
+        for (mode, resume, expected) in [
+            (RuntimeMode::Autopilot, Some("hermes-session-42"), vec!["--reasoning", "high", "--yolo", "--resume", "hermes-session-42", "--no-restore-cwd"]),
+            (RuntimeMode::Autopilot, None, vec!["--reasoning", "high", "--yolo"]),
+            (RuntimeMode::Supervised, Some("hermes-session-42"), vec!["--reasoning", "high", "--resume", "hermes-session-42", "--no-restore-cwd"]),
+            (RuntimeMode::Supervised, None, vec!["--reasoning", "high"]),
+            (RuntimeMode::Edits, None, vec!["--reasoning", "high"]),
+            (RuntimeMode::Plan, None, vec!["--reasoning", "high"]),
+        ] {
+            ctx.store.set_agent_runtime_mode(&agent_pubkey, mode).unwrap();
+            let req = axel_tui::LaunchRequest {
+                title: "Hermes pane".into(),
+                projects: vec![],
+                agent_pubkey: agent_pubkey.clone(),
+                workspace: WorkspaceKind::InPlace,
+                branch: None,
+                thread_id: None,
+                attachments: vec![],
+            };
+            let opts = LaunchOptions {
+                runtime: Some(SessionRuntime::Pane),
+                work_dir: Some(work_dir.clone()),
+                resume: resume.map(str::to_owned),
+                ..Default::default()
+            };
+            let Launched::Inline { spec, .. } = super::launch(&ctx, req, opts).unwrap() else {
+                panic!("expected an inline pane launch");
+            };
+            assert!(std::path::Path::new(&spec.program).ends_with("hermes"), "{}", spec.program);
+            assert_eq!(spec.args, expected);
+            assert_eq!(spec.env_var("AXEL_CWD"), work_dir.to_str());
+        }
     }
 
     #[test]
