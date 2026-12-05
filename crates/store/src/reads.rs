@@ -640,7 +640,7 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Tokens spent in each of `buckets` slices of `bucket_secs` ending at
+    /// Headline tokens (cache reads left out) spent in each of `buckets` slices of `bucket_secs` ending at
     /// `now`, oldest first: a sparkline's worth.  `agent` `None` is everyone;
     /// `thread` `None` is every thread.
     pub fn usage_series(&self, agent: Option<&str>, thread: Option<&str>, now: i64, bucket_secs: i64, buckets: usize) -> Result<Vec<i64>, Error> {
@@ -648,7 +648,7 @@ impl Store {
         let since = now.saturating_sub(bucket_secs.saturating_mul(sql_limit(buckets)));
         let mut out = vec![0i64; buckets];
         let mut statement = self.conn.prepare(
-            "SELECT (at - ?1) / ?2, SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens)
+            "SELECT (at - ?1) / ?2, SUM(input_tokens + cache_write_tokens + output_tokens)
              FROM effective_usage_log WHERE at >= ?1 AND at < ?3 AND (?4 IS NULL OR agent_pubkey = ?4)
                AND (?5 IS NULL OR thread_id = ?5) GROUP BY 1",
         )?;
