@@ -233,6 +233,30 @@ impl TextInput {
         self.last = None;
     }
 
+    /// The whitespace-delimited word around the cursor: its start, its end,
+    /// and the part before the cursor.
+    pub(crate) fn word_at_cursor(&self) -> (usize, usize, String) {
+        let start = self.chars[..self.cursor].iter().rposition(|c| c.is_whitespace()).map_or(0, |i| i + 1);
+        let end = self.chars[self.cursor..].iter().position(|c| c.is_whitespace()).map_or(self.chars.len(), |n| self.cursor + n);
+        (start, end, self.chars[start..self.cursor].iter().collect())
+    }
+
+    /// Remove `at..end` and one space it leaves doubled: one undoable step.
+    pub(crate) fn remove_word(&mut self, at: usize, end: usize) {
+        let end = end.min(self.chars.len());
+        if at >= end {
+            return;
+        }
+        self.save(Edit::Other);
+        self.chars.drain(at..end);
+        let before = at.checked_sub(1).and_then(|i| self.chars.get(i));
+        if self.chars.get(at).is_some_and(|c| *c == ' ') && before.is_none_or(|c| c.is_whitespace()) {
+            self.chars.remove(at);
+        }
+        self.cursor = at;
+        self.last = None;
+    }
+
     /// A line break (Shift+Enter in the composer).
     pub fn insert_newline(&mut self) {
         self.save(Edit::Other);

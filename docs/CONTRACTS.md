@@ -599,12 +599,14 @@ pub async fn run_host(cfg: HostConfig, store: axel_store::Store, signer: axel_id
 //   - exits when socket `stop`, adapter exits, or stdin closes; then store.end_session(reason)
 
 pub mod socket {  // JSON lines over a unix socket
-    pub enum Command { Prompt { text: String, attachments, steer: bool, from: Option<Sender>, skills: Vec<SkillRef> }, Note { .. }, Steer { item_id }, Dequeue { item_id }, Edit { item_id, text, skills: Vec<SkillRef> }, SetMode { mode }, Cancel, Answer { item_id: String, option_id: String }, Status, Commands, Stop }
-    pub enum Reply { Ok, Queued { item_id }, Steering { item_id }, Status { state: axel_store::SessionState, turn: i64, pending: usize, queued: usize }, Commands { commands: Vec<SlashCommand> }, Error { message: String } }
+    pub enum Command { Prompt { text: String, attachments, steer: bool, from: Option<Sender>, skills: Vec<SkillRef> }, Note { .. }, Steer { item_id }, Dequeue { item_id }, Edit { item_id, text, skills: Vec<SkillRef> }, SetMode { mode }, Cancel, Answer { item_id: String, option_id: String }, Status, Commands, Workspace, Stop }
+    pub enum Reply { Ok, Queued { item_id }, Steering { item_id }, Status { state: axel_store::SessionState, turn: i64, pending: usize, queued: usize }, Commands { commands: Vec<SlashCommand> }, Workspace { cwd: PathBuf }, Error { message: String } }
     pub struct SlashCommand { pub name: String, pub description: String, pub hint: Option<String>, pub skill_path: Option<PathBuf> }
     pub struct SkillRef { pub name: String, pub path: PathBuf }
     impl SkillRef { pub fn is_named_in(&self, text: &str) -> bool; }
     // Commands reads the command catalog advertised by this running session.
+    // Workspace reads the directory the session was launched in (HostConfig::cwd); hosts
+    // built before it reply Error, and the composer's file search stays off for them.
     // Codex lists enabled skills for the session cwd (skills/list), refreshing on skills/changed.
     // Codex session responses carry the initial catalog in _meta.axel.availableCommands.
     // ACP commands mark a skill with _meta.axel { kind: "skill", path }; socket entries carry skill_path.
@@ -748,6 +750,19 @@ pub fn dispatch_pinned(text: &str, data: &ThreadData, pin: Option<&ComposerTarge
 // its descendant processes; Resume restores the previous state in place.
 // Store::thread_agents(thread_id: &str) -> Result<Vec<String>, Error> derives
 // the roster from session starts and applied participant add/remove events.
+// Composer file search (crate-private, no Deps change): `files::FileMenu` lists the
+// files of the composer recipient's launch directory (socket `Workspace`) on a worker
+// thread: `git ls-files -co --exclude-standard -z`, or a capped walk outside git;
+// deleted tracked paths and paths that resolve outside the root are dropped; at most
+// `files::CAP` paths are read. Off for remote recipients and when no live local
+// managed session receives the draft, or its host replies Error to `Workspace`. A
+// recipient change drops the menu and any listing in flight. A listing that arrives
+// is taken in by `ThreadView::before_draw` (called right before drawing, never before
+// a key), so keys act on the rows on screen. Ctrl+G searches file names; Tab on a path-shaped word (`./`,
+// `../`, `~/`, or a `/` after its first character) completes it. A pick removes the
+// word and adds the canonical absolute path to `ThreadView::attachments`.
+// `completion::{nav, Nav}` is the shared ↑↓/Tab/Enter/Esc handling of the slash,
+// mention and file menus.
 pub enum ItemBody { …, Changes { files: usize, authored: usize, added: i64, removed: i64, between_turns: bool } }   // a TurnEnd that changed files
 pub enum Row { …, Changes(usize) }   // the change line under a turn: "↗ 3 files  +42 −7"
 pub struct util::DiffLink { pub thread: String, pub session_id: String, pub turn: i64, pub rex_session: String, pub server: Option<String> }   // axel-links://diff?…

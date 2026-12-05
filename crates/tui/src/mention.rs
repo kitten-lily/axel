@@ -3,10 +3,11 @@
 //! ↑/↓ pick one, Tab or Enter puts it in, Esc hides the list.
 //! Pure: it reads a [`TextInput`] and the agent names, and edits the input.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
+use crate::completion::{self, Nav};
 use crate::input::TextInput;
 use crate::model::AgentColor;
 use crate::theme;
@@ -90,36 +91,24 @@ impl MentionMenu {
             return true;
         }
         let options = self.options(input, names);
-        let plain = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
-        let ctrl = key.modifiers == KeyModifiers::CONTROL;
-        if !options.is_empty() {
-            let n = options.len();
-            let sel = self.selected(n);
-            match key.code {
-                KeyCode::Up if plain => self.sel = sel.checked_sub(1).unwrap_or(n - 1),
-                KeyCode::Char('p') if ctrl => self.sel = sel.checked_sub(1).unwrap_or(n - 1),
-                KeyCode::Down if plain => self.sel = (sel + 1) % n,
-                KeyCode::Char('n') if ctrl => self.sel = (sel + 1) % n,
-                KeyCode::Tab | KeyCode::Enter if key.modifiers.is_empty() => {
-                    if let Some((at, _)) = input.mention_at_cursor() {
-                        input.complete_mention(at, &options[sel].0);
-                    }
-                    self.opened = None;
-                    self.sel = 0;
+        match completion::nav(key, &mut self.sel, options.len()) {
+            Nav::Moved => true,
+            Nav::Accept(sel) => {
+                if let Some((at, _)) = input.mention_at_cursor() {
+                    input.complete_mention(at, &options[sel].0);
                 }
-                KeyCode::Esc => {
-                    self.opened = None;
-                    self.sel = 0;
-                }
-                _ => {
-                    self.typed(key);
-                    return false;
-                }
+                self.opened = None;
+                true
             }
-            return true;
+            Nav::Dismiss => {
+                self.opened = None;
+                true
+            }
+            Nav::Pass => {
+                self.typed(key);
+                false
+            }
         }
-        self.typed(key);
-        false
     }
 
     fn typed(&mut self, key: KeyEvent) {
@@ -163,6 +152,7 @@ impl MentionMenu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::KeyModifiers;
 
     fn names() -> Vec<Name> {
         ["nova", "atlas", "nora", "orion"].iter().map(|n| (n.to_string(), None)).collect()

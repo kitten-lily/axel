@@ -182,6 +182,11 @@ fn supervised_session_asks_streams_and_records_turns() {
             queued: 0,
         }
     );
+    assert_eq!(
+        socket::send(&sock, &Command::Workspace).unwrap(),
+        Reply::Workspace { cwd: f.cfg.cwd.clone() },
+        "the launch directory, even while blocked"
+    );
     let live = f.store.status(&f.session_id).unwrap().unwrap();
     assert_eq!(live.state, axel_store::StatusState::Blocked);
     assert_eq!(live.kind, Some(axel_store::BlockedKind::Permission));

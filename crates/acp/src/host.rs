@@ -1529,6 +1529,7 @@ impl<W: Write> Host<W> {
                 Action::None,
             ),
             Command::Commands => (Reply::Commands { commands: self.commands.clone() }, Action::None),
+            Command::Workspace => (Reply::Workspace { cwd: self.cfg.cwd.clone() }, Action::None),
             Command::Stop => (Reply::Ok, Action::Stop),
         }
     }

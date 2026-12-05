@@ -12,6 +12,8 @@ use std::path::PathBuf;
 mod app;
 pub mod attach;
 mod compose;
+mod completion;
+mod files;
 mod slash;
 mod stream;
 mod updates;

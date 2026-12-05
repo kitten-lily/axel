@@ -2062,3 +2062,15 @@
   zh-Hans: "停止文件管理器启动器"
 "The file manager launcher timed out.":
   zh-Hans: "文件管理器启动器超时。"
+"attach":
+  zh-Hans: "附加"
+"files":
+  zh-Hans: "文件"
+"searching files…":
+  zh-Hans: "正在搜索文件…"
+"no matching files":
+  zh-Hans: "没有匹配的文件"
+"file search needs a live agent session on this machine":
+  zh-Hans: "文件搜索需要本机上运行中的智能体会话"
+"this agent's host predates file search; restart its session":
+  zh-Hans: "此智能体的主机版本过旧，不支持文件搜索；请重启其会话"

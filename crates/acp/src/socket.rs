@@ -70,6 +70,8 @@ pub enum Command {
     Status,
     /// Read the current session command catalog.
     Commands,
+    /// Read the directory the session was launched in.
+    Workspace,
     /// End the session and exit the host.
     Stop,
 }
@@ -97,6 +99,8 @@ pub enum Reply {
         queued: usize,
     },
     Commands { commands: Vec<SlashCommand> },
+    /// The session's launch directory, the agent's cwd.
+    Workspace { cwd: PathBuf },
     Error {
         message: String,
     },
