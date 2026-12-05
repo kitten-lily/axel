@@ -203,6 +203,14 @@ impl Store {
         Store::init(Connection::open_in_memory()?, None)
     }
 
+    /// A transaction that takes the write lock up front (`BEGIN IMMEDIATE`).
+    /// A deferred one that reads first and then writes can get `SQLITE_BUSY`
+    /// at once, without waiting out the busy timeout, when another
+    /// connection wrote in between: its read snapshot can't be upgraded.
+    pub(crate) fn write_tx(&self) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+        rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
+    }
+
     /// `disk` is the file `conn` was opened from, or `None` in memory.
     fn init(mut conn: Connection, disk: Option<&Path>) -> Result<Store, Error> {
         conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS))?;

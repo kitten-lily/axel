@@ -1960,8 +1960,10 @@ fn items_seq_per_session_patch_pending_and_thread_view() {
         serde_json::json!({"title": "ls -la", "output": "a b"}),
         "replace, add, null removes"
     );
+    let rev_before = s.change_marker().unwrap().1;
     s.update_item(&a2.id, None, None).unwrap();
     assert_eq!(s.item(&a2.id).unwrap().unwrap(), got, "no-op update");
+    assert_eq!(s.change_marker().unwrap().1, rev_before, "a no-op update leaves the revision alone");
     s.update_item(&a1.id, None, Some(serde_json::json!({"text": "hi!"})))
         .unwrap();
     assert_eq!(
@@ -3324,4 +3326,53 @@ fn concurrent_hosts_append_without_losing_events_to_snapshot_upgrades() {
         for result in host.join().unwrap() { result.unwrap(); }
     }
     assert_eq!(store.thread_messages(&thread.id).unwrap().len(), ROUNDS as usize * 2);
+}
+
+#[test]
+fn item_writes_wait_for_another_connections_write_instead_of_failing() {
+    // Another connection holds the write lock and commits while these item
+    // writes wait. A deferred transaction would read first, then find its
+    // snapshot stale and fail at once with SQLITE_BUSY; an IMMEDIATE one
+    // waits for the lock before it reads.
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("axel.db");
+    let s = Store::open(&db).unwrap();
+    let owner = Keypair::generate();
+    let t = s.create_thread(&owner, "t", "i", None).unwrap();
+    let session = s.start_session(&owner, &new_session(&t.id, &owner, "mac")).unwrap();
+    let text = |text: &str| serde_json::json!({ "text": text });
+    let reply = s
+        .push_item(&item(&session, 1, ItemKind::AssistantMessage, Some(ItemStatus::Running), None, text("Hello, ")))
+        .unwrap();
+    let other = s
+        .push_item(&item(&session, 1, ItemKind::Thought, Some(ItemStatus::Running), None, text("hm")))
+        .unwrap();
+
+    let blocker = Connection::open(&db).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    blocker
+        .execute("UPDATE conversation_items SET content_json = '{\"text\":\"hmm\"}' WHERE id = ?1", [&other.id])
+        .unwrap();
+    let writers: Vec<_> = (0..2)
+        .map(|n| {
+            let (db, id, session) = (db.clone(), reply.id.clone(), session.clone());
+            std::thread::spawn(move || {
+                let s = Store::open(&db).unwrap();
+                if n == 0 {
+                    s.update_item(&id, Some(ItemStatus::Completed), Some(serde_json::json!({ "text": "Hello, world." })))
+                } else {
+                    s.push_item(&item(&session, 1, ItemKind::ToolCall, None, None, serde_json::json!({}))).map(drop)
+                }
+            })
+        })
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    blocker.execute_batch("COMMIT").unwrap();
+    for w in writers {
+        w.join().unwrap().unwrap();
+    }
+    let items = s.items(&session.id, 0, 10).unwrap();
+    let stored = items.iter().find(|i| i.id == reply.id).unwrap();
+    assert_eq!((stored.status, stored.content["text"].as_str()), (Some(ItemStatus::Completed), Some("Hello, world.")));
+    assert_eq!(items.len(), 3);
 }

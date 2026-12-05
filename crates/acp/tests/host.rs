@@ -1706,6 +1706,66 @@ fn a_permission_stays_answerable_when_its_status_cannot_be_recorded() {
     host.join().unwrap().unwrap();
 }
 
+/// Run the fake agent's plain turn ("Hello, " then "world.") with `triggers`
+/// installed, and return the turn's first assistant message and the pane.
+fn first_reply_with_store_triggers(triggers: &str) -> (axel_store::ConversationItem, String) {
+    let mut f = fixture(RuntimeMode::Autopilot, fake_harness(), Some("hello"));
+    f.cfg.env.push(("FAKE_AGENT_PERMISSION".into(), "0".into()));
+    f.store.connection().execute_batch(triggers).unwrap();
+    let host = spawn_host(&f);
+    let sock = f.cfg.socket_path.clone();
+    wait_until("turn 1 recorded", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 1);
+    send_ok(&sock, Command::Stop);
+    host.join().unwrap().unwrap();
+    let reply = f
+        .store
+        .items(&f.session_id, 0, 1000)
+        .unwrap()
+        .into_iter()
+        .find(|i| i.kind == ItemKind::AssistantMessage)
+        .expect("an assistant message");
+    (reply, f.pane.text())
+}
+
+#[test]
+fn a_failed_write_of_the_last_chunk_is_repaired_when_the_message_closes() {
+    // The text-only write after the last chunk fails; nothing else streams
+    // into the message, so only the closing write can store its tail.
+    // (`rev` unchanged: not the schema's own trigger that bumps it.)
+    let (reply, pane) = first_reply_with_store_triggers(
+        "CREATE TRIGGER lose_tail BEFORE UPDATE ON conversation_items
+           WHEN NEW.rev = OLD.rev AND NEW.status IS OLD.status AND json_extract(NEW.content_json, '$.text') = 'Hello, world.'
+         BEGIN SELECT RAISE(ABORT, 'write rejected'); END;",
+    );
+    assert!(pane.contains("write rejected"), "{pane}");
+    assert_eq!(reply.status, Some(ItemStatus::Completed), "{reply:?}\n{pane}");
+    assert_eq!(reply.content["text"], "Hello, world.");
+}
+
+#[test]
+fn a_failed_insert_of_the_first_chunk_is_repaired_by_the_next() {
+    let (reply, pane) = first_reply_with_store_triggers(
+        "CREATE TRIGGER lose_head BEFORE INSERT ON conversation_items
+           WHEN NEW.kind = 'assistant_message' AND json_extract(NEW.content_json, '$.text') = 'Hello, '
+         BEGIN SELECT RAISE(ABORT, 'write rejected'); END;",
+    );
+    assert!(pane.contains("write rejected"), "{pane}");
+    assert_eq!(reply.status, Some(ItemStatus::Completed), "{reply:?}\n{pane}");
+    assert_eq!(reply.content["text"], "Hello, world.");
+}
+
+#[test]
+fn a_message_whose_every_insert_failed_is_inserted_when_it_closes() {
+    let (reply, pane) = first_reply_with_store_triggers(
+        "CREATE TRIGGER lose_running BEFORE INSERT ON conversation_items
+           WHEN NEW.kind = 'assistant_message' AND NEW.status = 'running'
+         BEGIN SELECT RAISE(ABORT, 'write rejected'); END;",
+    );
+    assert!(pane.contains("write rejected"), "{pane}");
+    assert_eq!(reply.status, Some(ItemStatus::Completed), "{reply:?}\n{pane}");
+    assert_eq!(reply.content["text"], "Hello, world.");
+}
+
 #[test]
 fn a_host_refuses_new_turns_once_a_newer_axel_upgraded_the_database() {
     let f = fixture(RuntimeMode::Autopilot, fake_harness(), Some("go"));
