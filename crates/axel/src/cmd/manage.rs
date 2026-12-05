@@ -383,10 +383,9 @@ fn count(n: usize) -> i64 {
 /// Add the session's tokens of the last hour to `spark`, a bar a minute.
 fn add_to_spark(store: &axel_store::Store, session_id: &str, now: i64, spark: &mut [i64]) -> Result<()> {
     assert_eq!(spark.len(), SPARK_MINUTES);
-    let since = now - 60 * i64::try_from(SPARK_MINUTES).expect("a small constant");
-    for sample in store.usage_samples(Some(session_id), since)? {
-        let minute = usize::try_from((sample.at - since) / 60).unwrap_or(0).min(SPARK_MINUTES - 1);
-        spark[minute] = spark[minute].saturating_add(sample.input_tokens.saturating_add(sample.output_tokens));
+    // The headline's own series, cache writes included, so the chart adds up to the tokens.
+    for (slot, tokens) in spark.iter_mut().zip(store.session_usage_series(session_id, now, 60, SPARK_MINUTES)?) {
+        *slot = slot.saturating_add(tokens);
     }
     Ok(())
 }
@@ -470,6 +469,8 @@ mod tests {
             axel_store::UsageDelta { input_tokens: 5, cache_write_tokens: 150_000, output_tokens: 30_000, cache_read_tokens: 4_000_000, ..Default::default() },
             // Only read from the cache.
             axel_store::UsageDelta { cache_read_tokens: 900_000, ..Default::default() },
+            // Only wrote to it: a headline, and a chart to match.
+            axel_store::UsageDelta { cache_write_tokens: 2_000, ..Default::default() },
         ];
         for delta in &deltas {
             let session = store.start_session(&agent, &NewSession {
@@ -481,10 +482,11 @@ mod tests {
             store.add_usage(&agent, &session.id, delta, None).unwrap();
         }
         let data = load(&store, &thread.id, None).unwrap();
-        let mut rows: Vec<(i64, i64)> = data.sessions.iter().map(|s| (s.tokens, s.cache_read)).collect();
+        let mut rows: Vec<(i64, i64, i64)> = data.sessions.iter().map(|s| (s.tokens, s.cache_read, s.spark.iter().sum())).collect();
         rows.sort();
-        assert_eq!(rows, [(0, 900_000), (180_005, 4_000_000)]);
-        assert_eq!((data.tokens, data.cache_read), (180_005, 4_900_000));
+        assert_eq!(rows, [(0, 900_000, 0), (2_000, 0, 2_000), (180_005, 4_000_000, 180_005)], "each chart adds up to its headline");
+        assert_eq!((data.tokens, data.cache_read), (182_005, 4_900_000));
+        assert_eq!(data.spark.iter().sum::<i64>(), 182_005);
     }
 
     #[test]

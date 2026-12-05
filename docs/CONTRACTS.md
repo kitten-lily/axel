@@ -901,7 +901,12 @@ priced.
 // axel-store
 impl Usage       { pub fn tokens(&self) -> i64 /* input + cache_write + output */; pub fn cache_read(&self) -> i64; }
 impl UsageTotals { pub fn tokens(&self) -> i64 /* input + cache_write + output */; pub fn cache_read(&self) -> i64; }
-impl Store { pub fn usage_series(..) -> Result<Vec<i64>, Error>; }   // buckets sum the headline, cache reads left out
+impl Store {
+    pub fn usage_series(..) -> Result<Vec<i64>, Error>;   // buckets sum the headline, cache reads left out
+    pub fn session_usage_series(&self, session_id: &str, now: i64, bucket_secs: i64, buckets: usize) -> Result<Vec<i64>, Error>;   // the same, one session
+}
+// Every token chart (usage pane, thread controls, dashboard rows and tokens panel) reads these series.
+// axel-tui: ThreadRow and DashAgentRow tokens are the headline too, and gain pub cache_read: i64.
 // axel-tui: ThreadData, ManageData and manage::SessionRow gain pub cache_read: i64 beside tokens (the headline).
 //   Usage rows (agents, threads) are listed while tokens() + cache_read() > 0; their chart is drawn while tokens() > 0.
 // web pane: thread.cache_read, usage totals {tokens, cache_read, cost_usd, turns},

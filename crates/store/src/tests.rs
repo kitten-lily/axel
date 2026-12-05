@@ -3610,8 +3610,10 @@ fn cache_reads_stand_beside_the_headline_and_cache_writes_count_in_it() {
     let by_agent = s.usage_by_agent(now, None).unwrap();
     assert_eq!((by_agent[0].last_hour.tokens(), by_agent[0].last_hour.cache_read()), (180_005, 4_000_000));
     // The bucket holds the cache writes, so the chart adds up to the headline.
-    // (Events written in one second may be stamped a little after `now`.)
-    assert_eq!(s.usage_series(None, None, now + 10, 60, 2).unwrap(), vec![0, 180_005]);
+    // Events written in one burst may be stamped a little after `now`: still the last bucket.
+    assert_eq!(s.usage_series(None, None, now, 60, 2).unwrap(), vec![0, 180_005]);
+    assert_eq!(s.session_usage_series(&session.id, now, 60, 2).unwrap(), vec![0, 180_005]);
+    assert_eq!(s.session_usage_series("another", now, 60, 2).unwrap(), vec![0, 0]);
 }
 
 #[test]
@@ -3626,6 +3628,6 @@ fn spend_that_only_read_the_cache_has_no_headline_but_keeps_its_reads() {
     let by_agent = s.usage_by_agent(now, None).unwrap();
     assert_eq!(by_agent.len(), 1, "the agent is still listed");
     assert_eq!((by_agent[0].last_day.tokens(), by_agent[0].last_day.cache_read()), (0, 900_000));
-    assert_eq!(s.usage_series(None, None, now + 10, 60, 2).unwrap(), vec![0, 0]);
+    assert_eq!(s.usage_series(None, None, now, 60, 2).unwrap(), vec![0, 0]);
     assert_eq!(s.thread_usage(&t.id).unwrap().cache_read(), 900_000);
 }
