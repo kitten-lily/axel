@@ -540,11 +540,14 @@ mod tests {
         let secret = cookie_of(&server);
         let (_, css) = get(server.port, "/app.css", Some(&secret));
         assert!(css.trim_end().ends_with(":root { --font-size:21.00px; }"), "the next load has the new theme");
-        let (status, font) = get(server.port, "/fonts/JetBrainsMono-Regular.woff2", Some(&secret));
-        assert_eq!(status, 200);
-        assert!(font.contains("font/woff2"), "served as a font");
+        for path in ["/fonts/JetBrainsMono-Regular.woff2", "/fonts/AxelSymbols-Regular.woff2"] {
+            let (status, font) = get(server.port, path, Some(&secret));
+            assert_eq!(status, 200, "{path}");
+            let (headers, _) = font.split_once("\r\n\r\n").unwrap();
+            assert!(headers.lines().any(|line| line == "Content-Type: font/woff2"), "{path}");
+            assert_eq!(get(server.port, path, None).0, 403, "{path} requires the cookie");
+        }
         assert_eq!(get(server.port, "/fonts/nope.woff2", Some(&secret)).0, 404);
-        assert_eq!(get(server.port, "/fonts/JetBrainsMono-Regular.woff2", None).0, 403, "behind the cookie like the rest");
     }
 
     #[test]
