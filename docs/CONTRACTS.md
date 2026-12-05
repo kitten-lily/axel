@@ -904,6 +904,8 @@ impl UsageTotals { pub fn tokens(&self) -> i64 /* input + cache_write + output *
 impl Store {
     pub fn usage_series(..) -> Result<Vec<i64>, Error>;   // buckets sum the headline, cache reads left out
     pub fn session_usage_series(&self, session_id: &str, now: i64, bucket_secs: i64, buckets: usize) -> Result<Vec<i64>, Error>;   // the same, one session
+    pub const SERIES_SKEW_SECS: i64 = 60;   // both series count records up to this far past `now` in their last bucket (burst-stamped
+                                            // events run ahead of the clock); anything later is left out
 }
 // Every token chart (usage pane, thread controls, dashboard rows and tokens panel) reads these series.
 // axel-tui: ThreadRow and DashAgentRow tokens are the headline too, and gain pub cache_read: i64.

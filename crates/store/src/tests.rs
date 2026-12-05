@@ -3631,3 +3631,26 @@ fn spend_that_only_read_the_cache_has_no_headline_but_keeps_its_reads() {
     assert_eq!(s.usage_series(None, None, now, 60, 2).unwrap(), vec![0, 0]);
     assert_eq!(s.thread_usage(&t.id).unwrap().cache_read(), 900_000);
 }
+
+#[test]
+fn series_allow_a_little_clock_skew_and_no_more() {
+    let s = store();
+    let owner = Keypair::generate();
+    let t = s.create_thread(&owner, "t", "i", None).unwrap();
+    let session = s.start_session(&owner, &new_session(&t.id, &owner, "mac")).unwrap();
+    let now = 1_900_000_000;
+    let spend = |at: i64, input: i64| {
+        let env = EnvelopeBuilder::new(kind::USAGE, format!(r#"{{"input": {input}, "turns": 1}}"#))
+            .thread(&t.id)
+            .tag(vec!["s".into(), session.id.clone()])
+            .created_at(at as u64)
+            .sign(&owner)
+            .unwrap();
+        assert!(s.append(&env).unwrap().projected);
+    };
+    spend(now + 30, 7);
+    spend(now + Store::SERIES_SKEW_SECS, 11);
+    spend(now + 3 * 86_400, 1_000);
+    assert_eq!(s.usage_series(None, None, now, 60, 3).unwrap(), vec![0, 0, 18], "just ahead of now: the last bucket");
+    assert_eq!(s.session_usage_series(&session.id, now, 60, 3).unwrap(), vec![0, 0, 18], "days ahead: left out");
+}
