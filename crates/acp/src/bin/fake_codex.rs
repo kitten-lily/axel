@@ -105,7 +105,10 @@ fn main() {
                     note("turn/completed", json!({ "threadId": THREAD, "turn": { "id": turn, "status": "completed" } }));
                     continue;
                 }
-                if text == "sleep" {
+                if matches!(text.as_str(), "sleep" | "sleep-ready") {
+                    if text == "sleep-ready" {
+                        note("item/agentMessage/delta", json!({ "itemId": "ready", "delta": "Fake Codex is ready to steer." }));
+                    }
                     while let Some(Ok(l)) = lines.next() {
                         let Ok(m) = serde_json::from_str::<Value>(&l) else { continue };
                         log(&json!({ "method": m.get("method"), "params": m.get("params") }));

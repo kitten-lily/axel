@@ -252,7 +252,9 @@ $ axel                               # in any Rex terminal
      `AXEL.lock`; a directory skill is linked whole, scripts and all), and links
      `AXEL.md` as `CLAUDE.md` / `AGENTS.md` (relative; when the project has its own,
      `AXEL.md` goes into the appended system prompt instead), then every skill of every
-     live team the agent belongs to (see *Teams*),
+     live team the agent belongs to (see *Teams*). Hermes skills go under
+     `.hermes/skills` at the nearest Git root, including linked worktrees. Hermes
+     loads them after the owner runs `hermes skills trust <root>` for that checkout,
    - writes a **roster** of each of the agent's teams into the appended system prompt:
      the team's name, every member's name and role, and the team's reach rule,
    - writes the owner's **standing rules** into that appended system prompt, in full:
@@ -461,15 +463,19 @@ Agent SDK with `permissionMode: bypassPermissions` (its `full-access` runtime mo
 surfacing `AskUserQuestion` as a user-input request. Axel does the same with the CLI.
 Each agent (overridable per thread) has a **runtime mode**:
 
-| Mode | Claude Code flags | Codex | Managed Hermes | Meaning |
-|---|---|---|---|---|
-| `autopilot` (default) | `--permission-mode bypassPermissions` | `--full-auto` / `-a never -s workspace-write` | `dont_ask` | Never asks for tool permission. A `PreToolUse` guard hook still denies a short list of irreversible actions. |
-| `edits` | `--permission-mode acceptEdits` | `-a on-request` | `accept_edits` | File edits auto-approved; shell commands prompt. |
-| `supervised` | default | default | `default` | Every prompt is forwarded to the inbox. |
-| `plan` | `--permission-mode plan` | read-only sandbox | `default` with Axel Plan policy | Reads only; produces a plan. |
+| Mode | Claude Code flags | Codex | Managed Hermes | Hermes pane | Meaning |
+|---|---|---|---|---|---|
+| `autopilot` (default) | `--permission-mode bypassPermissions` | `--full-auto` / `-a never -s workspace-write` | `dont_ask` | `--yolo` | Never asks for tool permission. A `PreToolUse` guard hook still denies a short list of irreversible actions. |
+| `edits` | `--permission-mode acceptEdits` | `-a on-request` | `accept_edits` | default | File edits auto-approved; shell commands prompt. |
+| `supervised` | default | default | `default` | default | Every prompt is forwarded to the inbox. |
+| `plan` | `--permission-mode plan` | read-only sandbox | `default` with Axel Plan policy | default | Reads only; produces a plan. |
 
 Managed Hermes can auto-approve file edits outside sensitive paths. Shell approval requests
-still reach Axel’s policy.
+still reach Axel’s policy. Hermes panes use Hermes's default approvals for Edits,
+Supervised and Plan. A known Hermes session ID adds `--resume <id> --no-restore-cwd`.
+Hermes v0.23.5 can still restore the saved directory later during session loading.
+Axel has no Hermes pane hook to learn the ID, so a pane with no recorded ID starts
+fresh on the same thread.
 
 The **guard** (`axel hook claude` on `PreToolUse`) returns
 `permissionDecision: "deny"` with a reason for: `git push --force`, `git reset --hard`,

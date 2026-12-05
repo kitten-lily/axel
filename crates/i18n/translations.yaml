@@ -923,6 +923,8 @@
   zh-Hans: "话题 {thread}\n会话 {session}，位于 {host}"
 "this thread has no session to resume":
   zh-Hans: "此话题没有可恢复的会话"
+"the last session's agent is missing":
+  zh-Hans: "找不到上次会话的智能体"
 "the last session has no harness session id yet; starting fresh on the same thread":
   zh-Hans: "上一个会话还没有 harness 会话 ID；将在同一话题上重新开始"
 "choose an agent to start with --agent":
@@ -1272,6 +1274,8 @@
   zh-Hans: "缺少 Claude 状态文件所在目录"
 "failed to exec {program}: {error}":
   zh-Hans: "无法执行 {program}：{error}"
+"To load this checkout's Hermes skills, run `hermes skills trust {path}`.":
+  zh-Hans: "要加载此检出目录中的 Hermes 技能，请运行 `hermes skills trust {path}`。"
 "installing skills":
   zh-Hans: "安装技能"
 "could not read {path}: {error}; skill links stay visible to git":

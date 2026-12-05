@@ -102,8 +102,9 @@ rather than by a dialog in some pane.
 
 Name it when you create an agent, with its model after a `/` if you like:
 `axel agent new gus goose`, `axel agent new opus claude/opus`. `AXEL_ACP_<NAME>` replaces the
-command Axel runs (`AXEL_ACP_PI="npx pi-acp"`). Skills are installed for Claude Code, Codex
-and OpenCode; the others get your `AXEL.md` in their prompt.
+command Axel runs (`AXEL_ACP_PI="npx pi-acp"`). Skills are installed for Claude Code, Codex,
+OpenCode and Hermes Agent. Hermes discovers project skills after you run
+`hermes skills trust <root>` for the checkout.
 
 Without an adapter, an agent runs as its normal CLI in a Rex pane, and reports its status
 through hooks that Axel installs at launch.

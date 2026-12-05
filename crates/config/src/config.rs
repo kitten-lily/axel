@@ -60,15 +60,17 @@ pub enum HarnessKind {
     Claude,
     Codex,
     Opencode,
+    Hermes,
     Custom,
 }
 
 impl HarnessKind {
     /// The harnesses Axel knows how to drive natively.
-    pub const BUILTIN: [HarnessKind; 3] = [
+    pub const BUILTIN: [HarnessKind; 4] = [
         HarnessKind::Claude,
         HarnessKind::Codex,
         HarnessKind::Opencode,
+        HarnessKind::Hermes,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -76,6 +78,7 @@ impl HarnessKind {
             HarnessKind::Claude => "claude",
             HarnessKind::Codex => "codex",
             HarnessKind::Opencode => "opencode",
+            HarnessKind::Hermes => "hermes",
             HarnessKind::Custom => "custom",
         }
     }
@@ -86,6 +89,7 @@ impl HarnessKind {
             "claude" => HarnessKind::Claude,
             "codex" => HarnessKind::Codex,
             "opencode" => HarnessKind::Opencode,
+            "hermes" => HarnessKind::Hermes,
             _ => HarnessKind::Custom,
         }
     }
@@ -97,6 +101,7 @@ impl HarnessKind {
     /// Default executable for a builtin harness.
     pub fn program(self) -> Option<&'static str> {
         match self {
+            HarnessKind::Hermes => Some("hermes"),
             HarnessKind::Custom => None,
             builtin => Some(builtin.as_str()),
         }

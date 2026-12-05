@@ -9,6 +9,7 @@
 
 mod claude;
 mod codex;
+pub mod hermes;
 mod opencode;
 
 use std::{
@@ -18,6 +19,7 @@ use std::{
 
 pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;
+use hermes::HermesDriver;
 pub use opencode::OpenCodeDriver;
 
 use crate::{Error, HarnessKind, Skill};
@@ -42,7 +44,7 @@ pub trait SkillDriver {
         }
     }
 
-    /// Harness name (`claude`, `codex`, `opencode`).
+    /// Harness name (`claude`, `codex`, `opencode`, `hermes`).
     fn name(&self) -> &'static str;
     /// Directory skills are installed into.
     fn skills_dir(&self, project: &Path) -> PathBuf;
@@ -56,6 +58,7 @@ pub fn for_harness(kind: HarnessKind) -> Option<Box<dyn SkillDriver>> {
         HarnessKind::Claude => Some(Box::new(ClaudeDriver)),
         HarnessKind::Codex => Some(Box::new(CodexDriver)),
         HarnessKind::Opencode => Some(Box::new(OpenCodeDriver)),
+        HarnessKind::Hermes => Some(Box::new(HermesDriver)),
         HarnessKind::Custom => None,
     }
 }
@@ -182,12 +185,13 @@ mod tests {
     }
 
     #[test]
-    fn claude_and_codex_install_nested_and_clean_up() {
+    fn nested_drivers_install_and_clean_up() {
         let root = tempfile::tempdir().unwrap();
         let skills_src = root.path().join("skills");
         fs::create_dir_all(&skills_src).unwrap();
         let project = root.path().join("project");
         fs::create_dir_all(&project).unwrap();
+        fs::create_dir(project.join(".git")).unwrap();
         let axel_md = project.join("AXEL.md");
         fs::write(&axel_md, "# ctx\n").unwrap();
         let skills = vec![skill(&skills_src, "alpha"), skill(&skills_src, "beta")];
@@ -201,6 +205,11 @@ mod tests {
             (
                 for_harness(HarnessKind::Codex).unwrap(),
                 ".codex/skills",
+                "AGENTS.md",
+            ),
+            (
+                for_harness(HarnessKind::Hermes).unwrap(),
+                ".hermes/skills",
                 "AGENTS.md",
             ),
         ] {
@@ -304,6 +313,6 @@ mod tests {
     #[test]
     fn custom_has_no_driver() {
         assert!(for_harness(HarnessKind::Custom).is_none());
-        assert_eq!(all().len(), 3);
+        assert_eq!(all().len(), 4);
     }
 }
