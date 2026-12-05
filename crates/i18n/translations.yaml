@@ -356,8 +356,8 @@
   zh-Hans: "错误：{message}"
 "nothing to browse · scroll the message pane or click a tool-call link":
   zh-Hans: "没有可浏览的内容 · 滚动消息窗格或点击工具调用链接"
-"no managed session to switch modes on":
-  zh-Hans: "没有可切换模式的托管会话"
+"the composer target has no managed session to switch modes on":
+  zh-Hans: "当前消息的接收者没有可切换模式的托管会话"
 "sending it now…":
   zh-Hans: "正在立即发送…"
 "editing queued message…":
