@@ -1713,7 +1713,7 @@ fn codex_queue_edits_and_steering_keep_the_selected_skill_path() {
         assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         return;
     }
-    let mut f = fixture(RuntimeMode::Autopilot, Harness::Codex, Some("sleep"));
+    let mut f = fixture(RuntimeMode::Autopilot, Harness::Codex, Some("sleep-ready"));
     let log = f._dir.path().join("codex.jsonl");
     f.cfg.env = vec![
         ("CODEX_EXECUTABLE".into(), env!("CARGO_BIN_EXE_fake_codex").into()),
@@ -1722,6 +1722,11 @@ fn codex_queue_edits_and_steering_keep_the_selected_skill_path() {
     let host = spawn_host(&f);
     let sock = &f.cfg.socket_path;
     running_turn(sock, 1);
+    // The host can report Running before the adapter installs its Codex turn ID.
+    // The adapter relays this delta only after that ID is ready for steering.
+    wait_until("Codex ready to steer", Duration::from_secs(5), || {
+        std::fs::read_to_string(&f.cfg.log_path).is_ok_and(|log| log.contains("Fake Codex is ready to steer."))
+    });
     let project_skill = socket::SkillRef {
         name: "format-notes".into(),
         path: "/project/format-notes/SKILL.md".into(),
