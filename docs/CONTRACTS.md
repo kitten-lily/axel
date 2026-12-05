@@ -633,6 +633,7 @@ pub struct NewItem { pub session_id: String, pub thread_id: String, pub turn: i6
 impl Store {
     pub fn push_item(&self, item: &NewItem) -> Result<ConversationItem, Error>;
     pub fn update_item(&self, id: &str, status: Option<ItemStatus>, content_patch: Option<serde_json::Value>) -> Result<(), Error>;  // patch = shallow JSON merge; status and patch land in one statement
+    pub fn replace_item(&self, old_id: &str, item: &NewItem) -> Result<ConversationItem, Error>;  // delete old_id + push_item in one transaction (a queued prompt admitted as its turn's message)
     // push_item/update_item (and every other read-then-write store method) run in IMMEDIATE transactions:
     // a deferred one fails at once with SQLITE_BUSY when another connection wrote after its read.
     pub fn item_by_ref(&self, session_id: &str, ref_id: &str) -> Result<Option<ConversationItem>, Error>;
@@ -958,7 +959,8 @@ A host built before the database's schema writes nothing (`Store::check_schema`,
 axel-store) and starts no turns. What it shows, and how it is restarted:
 
 ```rust
-// axel-acp host: every turn is admitted before session/prompt by storing its UserMessage item; that
+// axel-acp host: every turn is admitted before session/prompt by storing its UserMessage item (a queued
+// prompt: replace_item of its pending item, so a refusal leaves both the item and the queue entry); that
 // write (checked under the store's lock) refusing with SchemaUpgraded refuses the turn: Prompt and
 // Steer reply Error { message } naming `axel session restart SESSION`, and a queued prompt stays
 // queued and pending. Mid-turn, Prompt and Steer are refused the same way. The first SchemaUpgraded
@@ -966,9 +968,11 @@ axel-store) and starts no turns. What it shows, and how it is restarted:
 // host clears it as it exits. Later store failures are not printed.
 // cli: SessionCommand::Restart { session: String }   // `axel session restart SESSION` (id or unique prefix)
 //   refuses an ended, pane, remote, or not-yet-started (no harness_session_id) session; lists the host's
-//   process tree (host, adapter, harness: process_control::HostTree), stops the host (host::stop_local),
-//   waits ≤ 15 s until none of that tree runs and its socket doesn't listen (else fails, starting
-//   nothing), ends it ("restarted"), then
+//   process tree (host, adapter, harness: process_control::HostTree; the host is the process whose
+//   arguments hold `session host SESSION`, whatever its binary is called) and refuses, starting nothing,
+//   when it finds none; stops the host (host::stop_local), waits ≤ 15 s until none of that tree runs
+//   and the socket refuses (a probe that can't tell doesn't count; else fails, starting nothing),
+//   ends it ("restarted"), then
 //   launches a managed session on the same thread and agent with resume = its harness_session_id and
 //   mode_cap = its runtime_mode, hosted as `thread spawn` would (detached outside Rex). Queued prompts
 //   in the old host are not carried over (phase 2).

@@ -2027,6 +2027,8 @@
   zh-Hans: "{agent} 的主机比数据库旧：axel session restart {session}"
 "{agent}'s host build is unknown":
   zh-Hans: "{agent} 的主机版本未知"
+"can't find the host process of session {id}, so it can't be stopped safely; end it with `axel session stop {id}`, then `axel thread resume {thread}`":
+  zh-Hans: "找不到会话 {id} 的主机进程，无法安全停止它；请先用 `axel session stop {id}` 结束它，再用 `axel thread resume {thread}`"
 "select all":
   zh-Hans: "全选"
 "Ctrl+D again deletes “{title}”":

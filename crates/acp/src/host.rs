@@ -1010,7 +1010,7 @@ impl<W: Write> Host<W> {
         match self.setup(cx).await {
             Ok(Some((text, files))) => {
                 let from = self.cfg.initial_from.clone();
-                if self.admit_turn(&text, &files, from.as_ref()) {
+                if self.admit_turn(&text, &files, from.as_ref(), None) {
                     in_flight = Some(self.start_turn(cx, text, files, from));
                 }
             }
@@ -1551,7 +1551,7 @@ impl<W: Write> Host<W> {
             return (error_reply(t!("this command cannot take attachments")), Action::None);
         }
         if !in_turn {
-            if !self.admit_turn(&text, &attachments, from.as_ref()) {
+            if !self.admit_turn(&text, &attachments, from.as_ref(), None) {
                 return (self.stale_reply(), Action::None);
             }
             return (Reply::Ok, Action::StartPrompt(text, attachments, from));
@@ -1923,18 +1923,16 @@ impl<W: Write> Host<W> {
         let pos = pos.or_else(|| self.queue.iter().position(|q| {
             !self.command_rejects_files(self.command_body(&q.text, q.from.as_ref()), &q.files)
         }))?;
-        // Admitted first: refused, it stays queued (and pending on the thread).
-        let (text, files, from) = {
+        // Its pending item becomes the turn's message in one write; refused,
+        // the prompt stays queued (and pending on the thread).
+        let (text, files, from, item_id) = {
             let q = &self.queue[pos];
-            (q.text.clone(), q.files.clone(), q.from.clone())
+            (q.text.clone(), q.files.clone(), q.from.clone(), q.item_id.clone())
         };
-        if !self.admit_turn(&text, &files, from.as_ref()) {
+        if !self.admit_turn(&text, &files, from.as_ref(), Some(&item_id)) {
             return None;
         }
-        let q = self.queue.remove(pos).expect("position checked");
-        if let Err(e) = self.store.delete_item(&q.item_id) {
-            self.store_failed(&e);
-        }
+        self.queue.remove(pos).expect("position checked");
         Some((text, files, from))
     }
 
@@ -1943,8 +1941,9 @@ impl<W: Write> Host<W> {
     /// write lock, so once a newer axel has migrated the database the turn
     /// is refused here, before anything reaches the agent; any other store
     /// failure is said and the turn goes ahead, as before.  Every turn is
-    /// admitted before [`Host::start_turn`] sends it.
-    fn admit_turn(&mut self, text: &str, files: &[PathBuf], from: Option<&Sender>) -> bool {
+    /// admitted before [`Host::start_turn`] sends it.  A queued prompt's
+    /// pending item (`replacing`) is removed in the same transaction.
+    fn admit_turn(&mut self, text: &str, files: &[PathBuf], from: Option<&Sender>, replacing: Option<&str>) -> bool {
         let paths = attach::attachment_paths(files);
         let mut content = json!({ "text": text, "attachments": paths });
         if let Some(f) = from {
@@ -1959,7 +1958,11 @@ impl<W: Write> Host<W> {
             ref_id: None,
             content,
         };
-        match self.store.push_item(&item) {
+        let stored = match replacing {
+            Some(old) => self.store.replace_item(old, &item),
+            None => self.store.push_item(&item),
+        };
+        match stored {
             Ok(_) => true,
             Err(axel_store::Error::SchemaUpgraded { .. }) => {
                 self.schema_upgraded();

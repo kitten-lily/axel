@@ -956,7 +956,8 @@ thread view (TUI, any pane) ──unix socket──▶ axel session host <id> �
   pane and the web pane compare it with the database: **stale** when older, **unknown**
   for a host from before hosts recorded it. `axel session restart SESSION` stops the host,
   waits until it, its adapter and its harness have all exited (they may still be writing
-  the conversation), ends the session and starts a new one on the running
+  the conversation) and its socket refuses; it refuses to go on when it can't find the
+  host's processes or confirm that. It then ends the session and starts a new one on the running
   `axel` that `session/load`s that session's own conversation, in its mode or narrower.
   Restarting by itself at the end of a turn is a later change.
 - **Thread view**: the timeline at *conversation* altitude (your messages, agent prose,

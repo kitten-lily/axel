@@ -41,6 +41,8 @@ done
 
 struct Home {
     dir: tempfile::TempDir,
+    /// The `axel` the commands run (and their hosts: a host runs its caller's binary).
+    exe: PathBuf,
 }
 
 impl Home {
@@ -50,7 +52,7 @@ impl Home {
         let agent = dir.path().join("bin").join("acp-agent");
         std::fs::write(&agent, ACP_AGENT).unwrap();
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let home = Home { dir };
+        let home = Home { dir, exe: PathBuf::from(env!("CARGO_BIN_EXE_axel")) };
         home.ok(&["agent", "new", "gus", agent.to_str().unwrap()], &[]);
         home
     }
@@ -63,7 +65,7 @@ impl Home {
     /// `env`.  It leads its own process group, so the test can kill whatever
     /// stayed in it, as a tool's timeout does.
     fn command(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_axel"));
+        let mut c = Command::new(&self.exe);
         c.env_clear()
             .env("HOME", self.path())
             .env("AXEL_HOME", self.path().join(".axel"))
@@ -233,7 +235,13 @@ fn a_session_whose_host_died_is_ended_when_sessions_are_listed() {
 
 #[test]
 fn a_stale_host_is_listed_and_restarted_on_this_axel_with_its_conversation() {
-    let home = Home::new();
+    let mut home = Home::new();
+    // An axel by another name: its hosts are found by their arguments.  A
+    // hard link beside the build, not a copy of a binary this size.
+    let renamed_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let renamed = renamed_dir.path().join("axel-next");
+    std::fs::hard_link(&home.exe, &renamed).unwrap();
+    home.exe = renamed;
     home.ok(&["thread", "new", "fix it", "--agent", "gus", "--scratch", "--runtime", "managed"], &[]);
     let first = home.sessions().pop().unwrap();
     wait_until("the host to record its conversation", || {
@@ -285,4 +293,21 @@ fn a_stale_host_is_listed_and_restarted_on_this_axel_with_its_conversation() {
     assert_eq!(starts.lines().collect::<Vec<_>>(), ["fresh", "flushed"], "the new adapter started before the old harness exited");
     let (listed, hint) = ls();
     assert!(!listed.contains("stale host") && !hint.contains("restart"), "{listed}{hint}");
+}
+
+#[test]
+fn a_restart_that_cannot_find_the_host_starts_nothing() {
+    let home = Home::new();
+    home.ok(&["thread", "new", "fix it", "--agent", "gus", "--scratch", "--runtime", "managed"], &[]);
+    let first = home.sessions().pop().unwrap();
+    wait_until("the host to record its conversation", || home.session(&first.id).harness_session_id.is_some());
+    // Gone without ending its row, and not yet reconciled.
+    let killed = Command::new("pkill").args(["-KILL", "-f", &format!("session host {}", first.id)]).status().unwrap();
+    assert!(killed.success(), "the host was running");
+    wait_until("the socket to refuse", || !answers(&home.socket(&first.id)));
+    let out = home.command(&["session", "restart", &first.id], &[]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("can't find the host process"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(home.sessions().len(), 1, "nothing was started");
+    assert_ne!(home.session(&first.id).state, SessionState::Ended, "nor ended");
 }

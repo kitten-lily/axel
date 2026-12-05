@@ -45,46 +45,66 @@ impl Store {
     /// Append an item to a session's conversation.  `seq` is the next number
     /// for that session (from 1), assigned inside a transaction.
     pub fn push_item(&self, item: &NewItem) -> Result<ConversationItem, Error> {
-        let content_json = serde_json::to_string(&item.content)?;
         let tx = self.write_tx()?;
-        let seq: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM conversation_items WHERE session_id = ?1",
-            [&item.session_id],
-            |r| r.get(0),
-        )?;
-        assert!(seq >= 1, "item seq counts from 1");
-        let out = ConversationItem {
-            id: new_id(),
-            session_id: item.session_id.clone(),
-            thread_id: item.thread_id.clone(),
-            seq,
-            turn: item.turn,
-            at: now_ms(),
-            kind: item.kind,
-            status: item.status,
-            ref_id: item.ref_id.clone(),
-            content: item.content.clone(),
-        };
-        tx.execute(
-            "INSERT INTO conversation_items (id, session_id, thread_id, seq, turn, at, kind, status, ref_id, content_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                out.id,
-                out.session_id,
-                out.thread_id,
-                out.seq,
-                out.turn,
-                out.at,
-                out.kind.as_str(),
-                out.status.map(ItemStatus::as_str),
-                out.ref_id,
-                content_json
-            ],
-        )?;
+        let out = insert_item(&tx, item)?;
         tx.commit()?;
         Ok(out)
     }
 
+    /// Delete item `old_id` and append `item` in one transaction: both land
+    /// or neither does.  A host uses it when a queued prompt (a pending item)
+    /// starts its turn, as the message of that turn.
+    pub fn replace_item(&self, old_id: &str, item: &NewItem) -> Result<ConversationItem, Error> {
+        let tx = self.write_tx()?;
+        tx.execute("DELETE FROM conversation_items WHERE id = ?1", [old_id])?;
+        let out = insert_item(&tx, item)?;
+        tx.commit()?;
+        Ok(out)
+    }
+}
+
+/// Append `item` to its session's conversation on `conn` (in a write
+/// transaction): `seq` is the next number for that session, from 1.
+fn insert_item(conn: &rusqlite::Connection, item: &NewItem) -> Result<ConversationItem, Error> {
+    let content_json = serde_json::to_string(&item.content)?;
+    let seq: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM conversation_items WHERE session_id = ?1",
+        [&item.session_id],
+        |r| r.get(0),
+    )?;
+    assert!(seq >= 1, "item seq counts from 1");
+    let out = ConversationItem {
+        id: new_id(),
+        session_id: item.session_id.clone(),
+        thread_id: item.thread_id.clone(),
+        seq,
+        turn: item.turn,
+        at: now_ms(),
+        kind: item.kind,
+        status: item.status,
+        ref_id: item.ref_id.clone(),
+        content: item.content.clone(),
+    };
+    conn.execute(
+        "INSERT INTO conversation_items (id, session_id, thread_id, seq, turn, at, kind, status, ref_id, content_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            out.id,
+            out.session_id,
+            out.thread_id,
+            out.seq,
+            out.turn,
+            out.at,
+            out.kind.as_str(),
+            out.status.map(ItemStatus::as_str),
+            out.ref_id,
+            content_json
+        ],
+    )?;
+    Ok(out)
+}
+
+impl Store {
     /// Change an item's status and/or shallow-merge `content_patch` into its
     /// content (top-level keys replace; a `null` value removes the key; a
     /// non-object patch replaces the content).
@@ -142,8 +162,7 @@ impl Store {
     /// Remove an item (a queued prompt that was withdrawn, or re-pushed when its
     /// turn started).  Missing ids are not an error.
     pub fn delete_item(&self, id: &str) -> Result<(), Error> {
-        self.conn
-            .execute("DELETE FROM conversation_items WHERE id = ?1", [id])?;
+        self.exec("DELETE FROM conversation_items WHERE id = ?1", [id])?;
         Ok(())
     }
 

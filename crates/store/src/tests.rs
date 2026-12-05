@@ -2055,6 +2055,7 @@ fn a_process_older_than_the_database_writes_nothing() {
     let sess = s
         .start_session(&owner, &NewSession { runtime: SessionRuntime::Managed, ..new_session(&t.id, &owner, "mac") })
         .unwrap();
+    let queued = s.push_item(&item(&sess, 1, ItemKind::UserMessage, Some(ItemStatus::Pending), None, serde_json::json!({"text": "later"}))).unwrap();
     s.check_schema().unwrap();
     newer.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
 
@@ -2066,11 +2067,14 @@ fn a_process_older_than_the_database_writes_nothing() {
     assert!(upgraded(s.set_session_socket(&sess.id, Some(Path::new("/run/s.sock"))).unwrap_err()));
     assert!(upgraded(s.push_item(&item(&sess, 1, ItemKind::Error, None, None, serde_json::json!({"text": "x"}))).unwrap_err()));
     assert!(upgraded(s.mark_read(&pk(&owner), 1, "x").unwrap_err()));
+    assert!(upgraded(s.delete_item(&queued.id).unwrap_err()));
+    let admitted = item(&sess, 2, ItemKind::UserMessage, Some(ItemStatus::Completed), None, serde_json::json!({"text": "later"}));
+    assert!(upgraded(s.replace_item(&queued.id, &admitted).unwrap_err()));
     assert_eq!(events(&newer), before, "no envelope landed");
     let row: (Option<String>, i64) = newer
         .query_row("SELECT socket_path, (SELECT COUNT(*) FROM conversation_items) FROM sessions WHERE id = ?1", [&sess.id], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap();
-    assert_eq!(row, (None, 0), "no local write landed");
+    assert_eq!(row, (None, 1), "no local write landed: the queued item alone, still there");
     assert!(newer.query_row("SELECT COUNT(*) FROM read_frontiers", [], |r| r.get::<_, i64>(0)).unwrap() == 0);
     // Reads still work, so the process can say what happened.
     assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION + 1);
@@ -2080,6 +2084,29 @@ fn a_process_older_than_the_database_writes_nothing() {
     newer.pragma_update(None, "user_version", SCHEMA_VERSION).unwrap();
     assert!(upgraded(s.check_schema().unwrap_err()));
     assert!(upgraded(s.set_session_socket(&sess.id, None).unwrap_err()));
+}
+
+#[test]
+fn replacing_an_item_deletes_and_appends_together() {
+    let s = store();
+    let owner = Keypair::generate();
+    let t = s.create_thread(&owner, "t", "i", None).unwrap();
+    let sess = s.start_session(&owner, &new_session(&t.id, &owner, "mac")).unwrap();
+    let queued = s.push_item(&item(&sess, 1, ItemKind::UserMessage, Some(ItemStatus::Pending), None, serde_json::json!({"text": "later", "queued": true}))).unwrap();
+    let admitted = s
+        .replace_item(&queued.id, &item(&sess, 2, ItemKind::UserMessage, Some(ItemStatus::Completed), None, serde_json::json!({"text": "later"})))
+        .unwrap();
+    let items = s.items(&sess.id, 0, 10).unwrap();
+    assert_eq!(items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), [admitted.id.as_str()]);
+    assert_eq!((admitted.turn, admitted.status), (2, Some(ItemStatus::Completed)));
+    // A failed insert takes the delete back with it.
+    let kept = s.push_item(&item(&sess, 2, ItemKind::UserMessage, Some(ItemStatus::Pending), None, serde_json::json!({"text": "again"}))).unwrap();
+    let elsewhere = NewItem { session_id: "no-such-session".into(), ..item(&sess, 3, ItemKind::UserMessage, None, None, serde_json::json!({})) };
+    s.connection()
+        .execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON conversation_items WHEN NEW.session_id = 'no-such-session' BEGIN SELECT RAISE(ABORT, 'refused'); END;")
+        .unwrap();
+    assert!(s.replace_item(&kept.id, &elsewhere).is_err());
+    assert!(s.item(&kept.id).unwrap().is_some(), "the delete was rolled back");
 }
 
 #[test]

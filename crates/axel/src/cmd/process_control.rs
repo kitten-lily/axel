@@ -89,12 +89,11 @@ fn suspend(roots: Vec<Identity>, mut record: impl FnMut(&[Identity]) -> Result<(
     Ok(stopped)
 }
 
-/// Whether `p` is `axel session host SESSION`.
+/// Whether `p` is `… session host SESSION`: by its arguments, whatever the
+/// binary is called (a renamed or reinstalled axel, a path with spaces).  A
+/// session id is a ULID, so nothing else carries those three words.
 fn is_host_of(p: &Process, session_id: &str) -> bool {
-    p.command.first().is_some_and(|s| s.rsplit('/').next() == Some("axel"))
-        && p.command.get(1).map(String::as_str) == Some("session")
-        && p.command.get(2).map(String::as_str) == Some("host")
-        && p.command.get(3).map(String::as_str) == Some(session_id)
+    p.command.windows(3).any(|w| w[0] == "session" && w[1] == "host" && w[2] == session_id)
 }
 
 /// A session host's processes as they were when listed: the host, its
@@ -119,6 +118,11 @@ impl HostTree {
             }
         }
         Ok(HostTree(tree))
+    }
+
+    /// Whether the host was found at all.
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     /// Whether any of them still runs (a reused pid doesn't count).
@@ -217,6 +221,17 @@ fn recorded_host_alive(record: &std::path::Path) -> Option<bool> {
 mod tests {
     use super::*;
     use std::os::unix::process::CommandExt;
+
+    #[test]
+    fn a_host_is_known_by_its_arguments_whatever_its_binary_is_called() {
+        let p = |command: &[&str]| Process { identity: Identity { pid: 1, started: String::new() }, parent: 0, command: command.iter().map(|s| s.to_string()).collect() };
+        let id = "01JABCDEFGHJKMNPQRSTVWXYZ0";
+        assert!(is_host_of(&p(&["/usr/bin/axel", "session", "host", id]), id));
+        assert!(is_host_of(&p(&["/opt/axel-next", "session", "host", id, "--single-turn"]), id));
+        assert!(is_host_of(&p(&["/home/me/My", "Tools/axel", "session", "host", id]), id), "a path with a space splits");
+        assert!(!is_host_of(&p(&["/usr/bin/axel", "session", "host", "01OTHER"]), id));
+        assert!(!is_host_of(&p(&["/usr/bin/axel", "session", "resume", id]), id));
+    }
 
     #[test]
     fn suspends_and_resumes_an_isolated_process_tree() {

@@ -104,11 +104,16 @@ fn restart(id: &str) -> Result<()> {
     // Listed before it is stopped: once the host exits, its adapter and
     // harness are no longer its children, and they may still hold the
     // conversation.  The new session opens it only once all of them are gone.
+    // Without the host's processes, or a socket that says it closed, its
+    // shutdown can't be confirmed: nothing is restarted.
     let tree = super::process_control::HostTree::of(&s.id)?;
+    if tree.is_empty() {
+        bail!("{}", t!("can't find the host process of session {id}, so it can't be stopped safely; end it with `axel session stop {id}`, then `axel thread resume {thread}`", id = s.id, thread = s.thread_id));
+    }
     super::host::stop_local(&ctx, &s);
     let socket = s.socket_path.clone().unwrap_or_else(|| socket_path(&s.id));
     let started = std::time::Instant::now();
-    while tree.running()? || super::reconcile::probe(&socket) == super::reconcile::Probe::Listening {
+    while tree.running()? || super::reconcile::probe(&socket) != super::reconcile::Probe::Refused {
         if started.elapsed() > std::time::Duration::from_secs(RESTART_STOP_SECS_MAX) {
             bail!("{}", t!("the host of session {id} didn't stop; nothing was restarted", id = s.id));
         }
