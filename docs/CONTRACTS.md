@@ -912,12 +912,15 @@ pub fn spawn_detached(ctx: &Ctx, spec: &LaunchSpec, session_id: &str) -> Result<
 pub fn host_log_path(session_id: &str) -> PathBuf;
 ```
 
-`exec_inline` also clears `LAUNCH_INPUTS` before applying the spec, and the
-session host no longer passes them to the adapter and harness.
+`exec_inline` also clears `LAUNCH_INPUTS` before applying the spec, and
+`axel session host` removes them from its own environment once it has read
+them, so the adapter and harness never inherit them.
 
 `reconcile::run` also checks local managed sessions in no Rex block, with or
-without Rex: one whose host socket refuses connections or is gone ends
-(`its host exited`). The socket is per session, so unlike a pid it can't be
+without Rex, paused ones excepted: one whose host socket refuses connections
+or is gone ends (`its host exited`). The probe (`reconcile::probe`, also what
+`spawn_detached` waits on) is one nonblocking connect, so a stopped host with
+a full accept queue never stalls it; a full queue counts as a listener. The socket is per session, so unlike a pid it can't be
 reused by another process. A row younger than `HOST_READY_SECS_MAX` that has
 not yet recorded its socket is left alone. `axel session ls` reconciles first.
 

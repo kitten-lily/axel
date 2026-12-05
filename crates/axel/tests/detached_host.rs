@@ -17,9 +17,11 @@ const RETURN_SECS_MAX: u64 = 15;
 /// Longest the test waits for the host to get somewhere.
 const WAIT_SECS_MAX: u64 = 20;
 
-/// A stand-in ACP agent that stays up: it records every line it gets and
-/// answers each request, a prompt with an ended turn.
+/// A stand-in ACP agent that stays up: it records the launch inputs it
+/// inherited (none, it should be), every line it gets, and answers each
+/// request, a prompt with an ended turn.
 const ACP_AGENT: &str = r#"#!/bin/sh
+{ echo started; env | grep -E '^AXEL_(PROMPT|PROMPT_FROM|ATTACHMENTS|CWD|RESUME)='; } >> "$HOME/agent.env"
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$HOME/agent.received"
   id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\("[^"]*"\).*/\1/p')
@@ -100,6 +102,14 @@ impl Home {
         std::fs::read_to_string(self.path().join("agent.received")).unwrap_or_default()
     }
 
+    /// What every adapter started so far inherited of the launch inputs,
+    /// once each has started.
+    fn adapter_env(&self, adapters: usize) -> String {
+        let read = || std::fs::read_to_string(self.path().join("agent.env")).unwrap_or_default();
+        wait_until("the adapters to start", || read().matches("started").count() >= adapters);
+        read().replace("started\n", "")
+    }
+
     fn socket(&self, session: &str) -> PathBuf {
         self.path().join(".axel").join("run").join(format!("{session}.sock"))
     }
@@ -156,6 +166,9 @@ fn a_thread_started_outside_rex_returns_and_its_host_outlives_the_command() {
     assert_ne!(second.id, first.id);
     assert!(answers(&home.socket(&second.id)), "the spawned host outlived the command");
     wait_until("the spawned prompt", || home.received().contains("and the tests"));
+    // The hosts were started with a prompt and a directory; their adapters
+    // (and the harness's shell under them) see neither.
+    assert_eq!(home.adapter_env(2), "", "launch inputs reached an adapter");
 }
 
 #[test]
@@ -190,6 +203,7 @@ fn a_resume_from_another_sessions_shell_sends_no_prompt() {
     assert!(received.contains("native-1"), "{received}");
     assert!(!received.contains(r#""method":"session/prompt""#), "nothing is said on a silent resume: {received}");
     assert!(!received.contains("caller"), "none of the caller's inputs: {received}");
+    assert_eq!(home.adapter_env(2), "", "launch inputs reached an adapter");
 }
 
 #[test]

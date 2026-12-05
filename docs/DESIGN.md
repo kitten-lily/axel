@@ -933,7 +933,7 @@ thread view (TUI, any pane) ──unix socket──▶ axel session host <id> �
   still run in the foreground. A child never inherits its caller's launch inputs
   (`AXEL_PROMPT`, `AXEL_ATTACHMENTS`, `AXEL_PROMPT_FROM`, `AXEL_CWD`, `AXEL_RESUME`):
   an agent's shell would otherwise hand its own first prompt to every session it starts.
-  The host doesn't pass them to its harness either. It spawns the adapter, does `initialize` → `session/new` (cwd = the
+  The host drops them from its own environment once read, so its harness never sees them. It spawns the adapter, does `initialize` → `session/new` (cwd = the
   thread's workspace), then serves commands on `$AXEL_HOME/run/SESSION.sock` (JSON lines:
   `prompt`, `cancel`, `answer`, `status`, `stop`). It turns `session/update` notifications
   into `conversation_items` rows and answers `session/request_permission` by **policy**:
@@ -999,6 +999,7 @@ thread view (TUI, any pane) ──unix socket──▶ axel session host <id> �
   detached ones included, so a minimized agent pane is never taken for a closed one.
   A managed session in no Rex block is checked through its socket instead (a pid can be
   reused; the socket is the session's own): refused or gone ends it, `its host exited`.
+  The probe never blocks, and a paused session is skipped (its queue may be full).
   It runs when the UI opens and when threads or sessions are listed, Rex or not.
 - **Answers come back**: a turn another agent's message started (`Sender`, not `reply`)
   ends by returning its last assistant message to that agent: the host runs `axel send

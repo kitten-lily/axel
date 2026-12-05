@@ -67,7 +67,9 @@ fn now() -> i64 {
 ///
 /// [`HOST_READY_SECS_MAX`]: super::launch::HOST_READY_SECS_MAX
 fn host_is_gone(s: &Session, now: i64) -> bool {
-    if s.runtime != SessionRuntime::Managed || s.rex_block_id.is_some() {
+    // A paused host is stopped on purpose, and its accept queue may be full:
+    // macOS refuses a connection then, as it does with no listener at all.
+    if s.runtime != SessionRuntime::Managed || s.rex_block_id.is_some() || s.state == SessionState::Paused {
         return false;
     }
     let grace = i64::try_from(super::launch::HOST_READY_SECS_MAX).unwrap_or(i64::MAX);
@@ -76,16 +78,64 @@ fn host_is_gone(s: &Session, now: i64) -> bool {
         None if now.saturating_sub(s.started_at) > grace => super::session::socket_path(&s.id),
         None => return false,
     };
-    refuses(&socket)
+    probe(&socket) == Probe::Refused
 }
 
-/// Whether nothing listens on `socket`.  Any other failure (too many open
-/// files, say) says nothing about the host, so it counts as alive.  A
-/// paused (stopped) host still accepts: the kernel queues the connection.
-fn refuses(socket: &Path) -> bool {
-    match std::os::unix::net::UnixStream::connect(socket) {
-        Ok(_) => false,
-        Err(e) => matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound),
+/// What a connection attempt to a host's socket says about its listener.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Probe {
+    /// It accepted, or its queue is full: a listener is there.
+    Listening,
+    /// Nothing listens there, or the socket is gone.
+    Refused,
+    /// Some other failure (too many open files, a path too long), which says
+    /// nothing about the host.
+    Unknown,
+}
+
+/// Try `socket` once, without blocking: a host that is stopped with a full
+/// accept queue makes a blocking connect wait until it runs again.
+pub(crate) fn probe(socket: &Path) -> Probe {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let path = socket.as_os_str().as_bytes();
+    // SAFETY: an all-zero sockaddr_un is a valid (empty) address.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path.len() >= addr.sun_path.len() {
+        return Probe::Unknown;
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (to, from) in addr.sun_path.iter_mut().zip(path) {
+        *to = *from as libc::c_char;
+    }
+    let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+    {
+        addr.sun_len = len as u8;
+    }
+    // SAFETY: socket has no memory-safety preconditions.
+    let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if raw < 0 {
+        return Probe::Unknown;
+    }
+    // SAFETY: `raw` was just opened and is owned here alone.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: fcntl on an open descriptor; connect with an address and its length.
+    let connected = unsafe {
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Probe::Unknown;
+        }
+        libc::connect(fd.as_raw_fd(), (&raw const addr).cast::<libc::sockaddr>(), len)
+    };
+    if connected == 0 {
+        return Probe::Listening;
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        // Linux: the queue is full (EAGAIN); in progress elsewhere.
+        Some(libc::EAGAIN | libc::EINPROGRESS) => Probe::Listening,
+        Some(libc::ECONNREFUSED | libc::ENOENT) => Probe::Refused,
+        _ => Probe::Unknown,
     }
 }
 
@@ -129,6 +179,33 @@ mod tests {
         assert!(host_is_gone(&session(Some(&sock), 0), 1000), "a socket nobody listens on is refused");
         std::fs::remove_file(&sock).unwrap();
         assert!(host_is_gone(&session(Some(&sock), 0), 1000), "a socket that is gone");
+    }
+
+    /// A host that is stopped (never accepts) fills its queue; probing it
+    /// still returns at once, and still finds it there.  macOS refuses a
+    /// connection to a full queue instead: there, paused sessions are skipped.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_accept_queue_is_a_listener_and_never_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("s1.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let started = std::time::Instant::now();
+        for _ in 0..FULL_QUEUE_PROBES {
+            assert_eq!(probe(&sock), Probe::Listening);
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "no probe waited");
+    }
+
+    /// More connections than any accept queue holds (Linux's default is 4096).
+    #[cfg(target_os = "linux")]
+    const FULL_QUEUE_PROBES: usize = 5000;
+
+    #[test]
+    fn a_paused_session_is_left_alone() {
+        let mut s = session(Some(Path::new("/nonexistent/s1.sock")), 0);
+        s.state = SessionState::Paused;
+        assert!(!host_is_gone(&s, 1000));
     }
 
     #[test]

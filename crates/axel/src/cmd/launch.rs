@@ -173,7 +173,7 @@ pub fn spawn_detached(ctx: &Ctx, spec: &cfg_launch::LaunchSpec, session_id: &str
             ctx.store.end_session(&ctx.owner()?, session_id, Some("its host exited before it was ready")).ok();
             bail!("{}", t!("the session host exited before it was ready ({status}); {path}:\n{tail}", status = status, path = log.display(), tail = tail));
         }
-        if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+        if super::reconcile::probe(&socket) == super::reconcile::Probe::Listening {
             break;
         }
         if started.elapsed() > std::time::Duration::from_secs(HOST_READY_SECS_MAX) {
