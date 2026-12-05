@@ -999,7 +999,8 @@ thread view (TUI, any pane) ──unix socket──▶ axel session host <id> �
   detached ones included, so a minimized agent pane is never taken for a closed one.
   A managed session in no Rex block is checked through its socket instead (a pid can be
   reused; the socket is the session's own): refused or gone ends it, `its host exited`.
-  The probe never blocks, and a paused session is skipped (its queue may be full).
+  The probe never blocks, and a full queue counts as a listener. Where a full queue is
+  refused too (macOS), a paused session ends only once the host its pause recorded is gone.
   It runs when the UI opens and when threads or sessions are listed, Rex or not.
 - **Answers come back**: a turn another agent's message started (`Sender`, not `reply`)
   ends by returning its last assistant message to that agent: the host runs `axel send

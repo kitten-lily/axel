@@ -917,10 +917,13 @@ pub fn host_log_path(session_id: &str) -> PathBuf;
 them, so the adapter and harness never inherit them.
 
 `reconcile::run` also checks local managed sessions in no Rex block, with or
-without Rex, paused ones excepted: one whose host socket refuses connections
-or is gone ends (`its host exited`). The probe (`reconcile::probe`, also what
-`spawn_detached` waits on) is one nonblocking connect, so a stopped host with
-a full accept queue never stalls it; a full queue counts as a listener. The socket is per session, so unlike a pid it can't be
+without Rex: one whose host socket refuses connections or is gone ends (`its
+host exited`). The probe (`reconcile::probe`, also what `spawn_detached` waits
+on) is one nonblocking connect, so a stopped host with a full accept queue
+never stalls it; a full queue (`EAGAIN` on Linux) counts as a listener. Where
+a full queue is refused like a missing listener (macOS, BSDs), a refused
+paused session ends only if the host identity its pause recorded (pid and
+start time, `process_control::paused_host_alive`) no longer runs. The socket is per session, so unlike a pid it can't be
 reused by another process. A row younger than `HOST_READY_SECS_MAX` that has
 not yet recorded its socket is left alone. `axel session ls` reconciles first.
 

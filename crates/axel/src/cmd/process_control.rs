@@ -165,6 +165,20 @@ pub(super) fn resume(ctx: &Ctx, session: &Session) -> Result<()> {
     Ok(())
 }
 
+/// Whether a paused session's host still runs, by the process identity its
+/// pause recorded (pid and start time, so a reused pid doesn't count).
+/// `None` when there is no record to go by or the process table can't be read.
+pub(super) fn paused_host_alive(session: &Session) -> Option<bool> {
+    recorded_host_alive(&path(session))
+}
+
+fn recorded_host_alive(record: &std::path::Path) -> Option<bool> {
+    let snapshot: Suspension = serde_json::from_slice(&std::fs::read(record).ok()?).ok()?;
+    // The host is recorded first, before anything is frozen.
+    let host = snapshot.processes.first()?;
+    Some(processes().ok()?.get(&host.pid).is_some_and(|p| p.identity.started == host.started))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,5 +206,21 @@ mod tests {
         unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
         child.wait().unwrap();
         cleanup.0 = 0;
+    }
+    #[test]
+    fn a_paused_host_is_alive_only_while_its_recorded_identity_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("s1.paused.json");
+        assert_eq!(recorded_host_alive(&record), None, "no record");
+        let me = processes().unwrap().remove(&i32::try_from(std::process::id()).unwrap()).unwrap().identity;
+        let write = |host: &Identity| {
+            let snapshot = Suspension { session_id: "s1".into(), previous: SessionState::Idle, processes: vec![host.clone()] };
+            std::fs::write(&record, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        };
+        write(&me);
+        assert_eq!(recorded_host_alive(&record), Some(true));
+        // The same pid, started at another time: reused, not the host.
+        write(&Identity { pid: me.pid, started: "Thu Jan  1 00:00:00 1970".into() });
+        assert_eq!(recorded_host_alive(&record), Some(false));
     }
 }

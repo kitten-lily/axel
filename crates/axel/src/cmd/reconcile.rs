@@ -67,9 +67,7 @@ fn now() -> i64 {
 ///
 /// [`HOST_READY_SECS_MAX`]: super::launch::HOST_READY_SECS_MAX
 fn host_is_gone(s: &Session, now: i64) -> bool {
-    // A paused host is stopped on purpose, and its accept queue may be full:
-    // macOS refuses a connection then, as it does with no listener at all.
-    if s.runtime != SessionRuntime::Managed || s.rex_block_id.is_some() || s.state == SessionState::Paused {
+    if s.runtime != SessionRuntime::Managed || s.rex_block_id.is_some() {
         return false;
     }
     let grace = i64::try_from(super::launch::HOST_READY_SECS_MAX).unwrap_or(i64::MAX);
@@ -78,7 +76,22 @@ fn host_is_gone(s: &Session, now: i64) -> bool {
         None if now.saturating_sub(s.started_at) > grace => super::session::socket_path(&s.id),
         None => return false,
     };
-    probe(&socket) == Probe::Refused
+    gone(probe(&socket), s.state == SessionState::Paused, REFUSES_FULL_QUEUES, || super::process_control::paused_host_alive(s))
+}
+
+/// Whether this system refuses a connection to a full accept queue, as it
+/// does one with no listener (BSDs and macOS).  Linux says `EAGAIN` instead.
+const REFUSES_FULL_QUEUES: bool = !cfg!(any(target_os = "linux", target_os = "android"));
+
+/// Whether a probe's answer means the host is gone.  A paused host is
+/// stopped, so its queue may be full: where that is refused too, the
+/// identity its pause recorded decides, and without one it is kept.
+fn gone(probe: Probe, paused: bool, refuses_full_queues: bool, paused_host_alive: impl FnOnce() -> Option<bool>) -> bool {
+    match probe {
+        Probe::Refused if paused && refuses_full_queues => paused_host_alive() == Some(false),
+        Probe::Refused => true,
+        Probe::Listening | Probe::Unknown => false,
+    }
 }
 
 /// What a connection attempt to a host's socket says about its listener.
@@ -169,6 +182,16 @@ mod tests {
         }
     }
 
+    /// Wait out a dropped listener: a process another test forks at that
+    /// moment holds a copy of it until it execs.
+    fn until_refused(sock: &Path) {
+        let started = std::time::Instant::now();
+        while probe(sock) != Probe::Refused {
+            assert!(started.elapsed() < std::time::Duration::from_secs(5), "the listener never went away");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn a_host_whose_socket_refuses_or_is_gone_has_exited() {
         let dir = tempfile::tempdir().unwrap();
@@ -176,6 +199,7 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
         assert!(!host_is_gone(&session(Some(&sock), 0), 1000), "a listening host is alive");
         drop(listener);
+        until_refused(&sock);
         assert!(host_is_gone(&session(Some(&sock), 0), 1000), "a socket nobody listens on is refused");
         std::fs::remove_file(&sock).unwrap();
         assert!(host_is_gone(&session(Some(&sock), 0), 1000), "a socket that is gone");
@@ -183,7 +207,7 @@ mod tests {
 
     /// A host that is stopped (never accepts) fills its queue; probing it
     /// still returns at once, and still finds it there.  macOS refuses a
-    /// connection to a full queue instead: there, paused sessions are skipped.
+    /// connection to a full queue instead: see `gone`.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_full_accept_queue_is_a_listener_and_never_blocks() {
@@ -201,11 +225,29 @@ mod tests {
     #[cfg(target_os = "linux")]
     const FULL_QUEUE_PROBES: usize = 5000;
 
+    /// Killed while paused: on Linux the refusal alone says so.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn a_paused_session_is_left_alone() {
-        let mut s = session(Some(Path::new("/nonexistent/s1.sock")), 0);
+    fn a_paused_session_whose_host_died_has_exited() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("s1.sock");
+        drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+        until_refused(&sock);
+        let mut s = session(Some(&sock), 0);
         s.state = SessionState::Paused;
-        assert!(!host_is_gone(&s, 1000));
+        assert!(host_is_gone(&s, 1000));
+    }
+
+    #[test]
+    fn where_a_full_queue_is_refused_a_paused_host_goes_by_its_recorded_identity() {
+        let refused = Probe::Refused;
+        assert!(gone(refused, true, true, || Some(false)), "its process is gone");
+        assert!(!gone(refused, true, true, || Some(true)), "stopped with a full queue");
+        assert!(!gone(refused, true, true, || None), "no record to go by: kept");
+        assert!(gone(refused, true, false, || panic!("not asked")), "Linux: refused is gone");
+        assert!(gone(refused, false, true, || panic!("not asked")), "a running host has no full queue to blame");
+        assert!(!gone(Probe::Listening, true, true, || Some(false)));
+        assert!(!gone(Probe::Unknown, false, false, || Some(false)));
     }
 
     #[test]
