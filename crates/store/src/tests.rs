@@ -1960,8 +1960,10 @@ fn items_seq_per_session_patch_pending_and_thread_view() {
         serde_json::json!({"title": "ls -la", "output": "a b"}),
         "replace, add, null removes"
     );
+    let rev_before = s.change_marker().unwrap().1;
     s.update_item(&a2.id, None, None).unwrap();
     assert_eq!(s.item(&a2.id).unwrap().unwrap(), got, "no-op update");
+    assert_eq!(s.change_marker().unwrap().1, rev_before, "a no-op update leaves the revision alone");
     s.update_item(&a1.id, None, Some(serde_json::json!({"text": "hi!"})))
         .unwrap();
     assert_eq!(

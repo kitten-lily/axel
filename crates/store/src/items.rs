@@ -105,6 +105,10 @@ impl Store {
         let Some(current) = current else {
             return Err(Error::NotFound(format!("conversation item {id}")));
         };
+        if status.is_none() && content_patch.is_none() {
+            // Nothing to write: an UPDATE would still bump the item's rev.
+            return Ok(());
+        }
         let content_json = match content_patch {
             Some(patch) => {
                 let mut content: Value = serde_json::from_str(&current)?;
