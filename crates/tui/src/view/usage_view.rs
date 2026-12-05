@@ -6,14 +6,10 @@
 //! headline (input, cache writes and output); cache reads, which re-read the
 //! whole conversation on every call, stand apart, dimmed, as "cached". The chart takes what's left, up to a bar a minute (two
 //! to a cell, in braille), on one scale for every agent so their bars
-//! compare. Rows join as it grows taller: column labels, a line for
-//! everyone together, each harness's plan limits (how much of its five-hour
-//! and weekly windows the account has used, with a bar and the time to the
-//! reset as width allows), then the threads that spent in 24 hours. Under
-//! [`BOX_MIN_HEIGHT`] rows it's the same table without the box or threads,
-//! the plan limits folded onto one line. One row high, or under
-//! [`BOX_MIN_WIDTH`] columns, it's one line: the last hour's tokens, today's
-//! cost and the fullest plan window.
+//! compare. Plan rows take priority over their heading, gap and the total.
+//! Short panes omit the header and thread section. One row high, or under
+//! [`BOX_MIN_WIDTH`] columns, the pane shows the last hour's tokens, today's
+//! cost and the fullest plan window when it fits.
 
 use axel_i18n::t;
 use ratatui::Frame;
@@ -37,8 +33,6 @@ const SPARK_MIN: usize = 6;
 const SPARK_MINUTES: usize = 60;
 /// Widest an agent's name gets.
 const NAME_MAX: usize = 10;
-/// Widest a plan's name gets in the plan limits section.
-const PLAN_NAME_MAX: usize = 16;
 
 /// A column after the name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,13 +136,10 @@ fn summary(data: &UsageData, width: u16) -> Line<'static> {
             Span::styled(cost(data.last_day.cost_usd), theme::bold()),
             Span::styled(" 24h", theme::dim()),
         ];
-        // The window closest to its limit, when it fits.
-        let fullest = data.limits.iter().flat_map(|p| p.windows.iter().filter_map(|w| Some((w.window, w.used_pct?)))).max_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((window, pct)) = fullest {
-            let more = format!(" · {} {:.0}%", window.short(), pct);
-            if Line::from(spans.clone()).width() + text_width(&more) <= usize::from(width) {
-                spans.push(Span::styled(more, pct_style(pct)));
-            }
+        let remaining = usize::from(width).saturating_sub(Line::from(spans.clone()).width() + 3);
+        if let Some(fullest) = fullest_limit(&data.limits, remaining, data.limits.len() > 1) {
+            spans.push(Span::styled(" · ", theme::dim()));
+            spans.extend(fullest);
         }
         if data.last_hour.cache_read() > 0 {
             let cached = format!(" · {}", t!("{n} cached", n = format_tokens(data.last_hour.cache_read())));
@@ -161,11 +152,11 @@ fn summary(data: &UsageData, width: u16) -> Line<'static> {
 }
 
 /// The pane's lines for an inside of `width` × `rows`. `tight` (beside the
-/// composer): the plan limits on one line (the label row's end, else a row
-/// of their own), no threads.
+/// composer): spare space after the labels can hold the limits when
+/// there are no rows below the agents. No thread section.
 fn lines(data: &UsageData, width: usize, rows: usize, tight: bool) -> Vec<Line<'static>> {
     if data.agents.is_empty() {
-        return no_agents_lines(data, width, rows, tight);
+        return no_agents_lines(data, width, rows);
     }
     // Harnesses name rows only when the plan limits get rows of their own.
     let harnesses = data.limits.iter().filter(|_| !tight).map(|p| text_width(&p.harness));
@@ -177,11 +168,8 @@ fn lines(data: &UsageData, width: usize, rows: usize, tight: bool) -> Vec<Line<'
     let mut out = Vec::new();
     // Labels when there's a row to spare for them.
     let labels = rows > n && !cols.is_empty();
-    let mut folded = false;
     if labels {
-        let (line, limits_folded) = label_line(data, &cols, name_w, spark_w, width, tight);
-        out.push(line);
-        folded = limits_folded;
+        out.push(label_line(data, &cols, name_w, spark_w, width, tight && rows == n + 1));
     }
     // One scale for every agent's chart.
     let spark_max = data.agents.iter().map(|a| super::chart::peak(&hour(&a.spark), spark_w)).max().unwrap_or(0);
@@ -196,22 +184,10 @@ fn lines(data: &UsageData, width: usize, rows: usize, tight: bool) -> Vec<Line<'
         return out;
     }
     let mut left = room - shown;
-    let all_row = (!tight && n > 1).then(|| all_line(data, &cols, name_w));
-    // The plan limits: a section of their own on a tall pane (a gap, a
-    // heading, a row per harness), else one centered strip under the agents.
-    // They come before the "all" row: knowing a window is used up matters
-    // more than the sum.
-    let section_rows = data.limits.len() + 2;
-    let full = !tight && !data.limits.is_empty() && left >= section_rows + usize::from(all_row.is_some());
-    if full {
-        if let Some(all) = all_row {
-            out.push(all);
-            left -= 1;
-        }
-        left -= plans(&mut out, &data.limits, width, left, name_w);
-    } else {
-        let strip = (!folded).then(|| limits_strip(&data.limits, width)).flatten();
-        left -= strip_and_all(&mut out, strip, all_row, left);
+    left -= plans(&mut out, &data.limits, width, left, name_w);
+    if !tight && n > 1 && left > 0 {
+        out.push(all_line(data, &cols, name_w));
+        left -= 1;
     }
     // The threads that spent in 24 hours: a gap, a label, at least one.
     if !tight && !data.threads.is_empty() && left >= 3 {
@@ -221,22 +197,16 @@ fn lines(data: &UsageData, width: usize, rows: usize, tight: bool) -> Vec<Line<'
 }
 
 /// Nobody has spent yet: say so, then the plan limits if there's room.
-fn no_agents_lines(data: &UsageData, width: usize, rows: usize, tight: bool) -> Vec<Line<'static>> {
+fn no_agents_lines(data: &UsageData, width: usize, rows: usize) -> Vec<Line<'static>> {
     let mut out = vec![Line::styled(t!("no tokens spent yet"), theme::dim())];
-    if tight {
-        if let Some(limits) = folded_limits(&data.limits, width).filter(|_| rows > 1) {
-            out.push(Line::from(limits));
-        }
-    } else {
-        let name_w = data.limits.iter().map(|p| text_width(&p.harness)).max().unwrap_or(0).min(NAME_MAX);
-        plans(&mut out, &data.limits, width, rows.saturating_sub(1), name_w);
-    }
+    let name_w = data.limits.iter().map(|p| text_width(&p.harness)).max().unwrap_or(0).min(NAME_MAX);
+    plans(&mut out, &data.limits, width, rows.saturating_sub(1), name_w);
     out
 }
 
 /// The column labels; beside the composer (`tight`) the plan limits ride
-/// on the label row, right of the labels, when they fit. Whether they did.
-fn label_line(data: &UsageData, cols: &[Col], name_w: usize, spark_w: usize, width: usize, tight: bool) -> (Line<'static>, bool) {
+/// on the label row, right of the labels, when they fit.
+fn label_line(data: &UsageData, cols: &[Col], name_w: usize, spark_w: usize, width: usize, fold: bool) -> Line<'static> {
     let mut spans = vec![Span::raw(" ".repeat(name_w))];
     for &c in cols {
         let w = if c == Col::Spark { spark_w } else { c.width() };
@@ -247,17 +217,15 @@ fn label_line(data: &UsageData, cols: &[Col], name_w: usize, spark_w: usize, wid
         };
         spans.push(Span::styled(text, theme::dim()));
     }
-    let mut folded = false;
-    if tight {
+    if fold {
         let used = Line::from(spans.clone()).width();
-        if let Some(limits) = folded_limits(&data.limits, width.saturating_sub(used + 2)) {
+        if let Some(limits) = folded_limits(&data.limits, width.saturating_sub(used + 2), data.limits.len() > 1) {
             let gap = width - used - Line::from(limits.clone()).width();
             spans.push(Span::raw(" ".repeat(gap)));
             spans.extend(limits);
-            folded = true;
         }
     }
-    (Line::from(spans), folded)
+    Line::from(spans)
 }
 
 /// Every agent together, dimmed, without a chart.
@@ -272,33 +240,6 @@ fn all_line(data: &UsageData, cols: &[Col], name_w: usize) -> Line<'static> {
     let mut line = agent_line(&all, cols, name_w, 0, 0);
     line.spans.iter_mut().for_each(|s| s.style = s.style.add_modifier(Modifier::DIM));
     line
-}
-
-/// The plan limits' strip, a blank line before it when there's a row to
-/// spare, and the "all" row, as fit in `left` rows; the rows they took.
-fn strip_and_all(out: &mut Vec<Line<'static>>, strip: Option<Line<'static>>, all_row: Option<Line<'static>>, left: usize) -> usize {
-    match (strip, all_row) {
-        (Some(strip), Some(all)) if left >= 3 => {
-            out.push(all);
-            out.push(Line::raw(""));
-            out.push(strip);
-            3
-        }
-        (Some(strip), _) if left >= 2 => {
-            out.push(Line::raw(""));
-            out.push(strip);
-            2
-        }
-        (Some(strip), _) if left >= 1 => {
-            out.push(strip);
-            1
-        }
-        (None, Some(all)) if left >= 1 => {
-            out.push(all);
-            1
-        }
-        _ => 0,
-    }
 }
 
 /// The threads that spent in 24 hours: a gap, a label, as many as fit in `left` rows.
@@ -328,29 +269,53 @@ fn thread_lines(out: &mut Vec<Line<'static>>, data: &UsageData, width: usize, le
     }
 }
 
-/// The plan limits section (a gap, a label, a row per harness) when it all
-/// fits in `left` rows; the rows it took. The names take `name_w`, the
-/// agents' column, or more for a longer plan name (`agy claude/gpt`), up to
-/// [`PLAN_NAME_MAX`].
+/// Give each plan a row before adding the heading or the gap above it.
 fn plans(out: &mut Vec<Line<'static>>, plans: &[PlanRow], width: usize, left: usize, name_w: usize) -> usize {
-    const HEADING: usize = 2;
-    if plans.is_empty() || left < plans.len() + HEADING {
+    if plans.is_empty() || left == 0 {
         return 0;
     }
-    let longest = plans.iter().map(|p| text_width(&p.harness)).max().unwrap_or(0);
-    // Room for one window's share (`  5h 100%`) after the name.
-    let name_w = longest.min(PLAN_NAME_MAX).min(width.saturating_sub(9)).max(name_w);
-    out.push(Line::raw(""));
-    out.push(Line::styled(t!("plan limits"), theme::dim()));
-    for p in plans {
-        out.push(plan_line(p, width, name_w));
+    let start = out.len();
+    if left >= plans.len() {
+        let spare = left - plans.len();
+        if spare >= 2 {
+            out.push(Line::raw(""));
+        }
+        if spare >= 1 {
+            out.push(Line::styled(t!("plan limits"), theme::dim()));
+        }
+        let longest = plans.iter().map(|p| text_width(&p.harness)).max().unwrap_or(0);
+        let name_w = longest.max(name_w).min(width.saturating_sub(9));
+        out.extend(plans.iter().map(|p| plan_line(p, width, name_w)));
+    } else if left == 1 {
+        out.extend(limits_strip(plans, width));
+    } else {
+        let mut remaining = plans;
+        for row in 0..left {
+            if remaining.is_empty() {
+                break;
+            }
+            if row == left - 1 {
+                out.extend(limits_strip(remaining, width));
+                break;
+            }
+            let mut shown = 0;
+            let mut line = None;
+            for count in 1..=remaining.len() {
+                let Some(spans) = fitting_fold(&remaining[..count], width, true) else {
+                    break;
+                };
+                shown = count;
+                line = Some(Line::from(spans));
+            }
+            out.push(line.unwrap_or_else(|| plan_line(&remaining[0], width, name_w)));
+            remaining = &remaining[shown.max(1)..];
+        }
     }
-    plans.len() + HEADING
+    out.len() - start
 }
 
 /// Every plan window on one centered line: each with as much detail as the
-/// width allows (`5h ▰▰▰▰▱ 84% ↻2h   wk ▱▱▱▱▱ 9% ↻5d`), the harness named
-/// when there's more than one; else the fullest window alone.
+/// width allows, with each plan named. Fall back to the fullest window.
 fn limits_strip(plans: &[PlanRow], width: usize) -> Option<Line<'static>> {
     if plans.is_empty() {
         return None;
@@ -375,9 +340,7 @@ fn limits_strip(plans: &[PlanRow], width: usize) -> Option<Line<'static>> {
             if i > 0 {
                 spans.push(Span::styled("  ·", theme::dim()));
             }
-            if plans.len() > 1 {
-                spans.push(Span::styled(format!("  {}", p.harness), theme::dim()));
-            }
+            spans.push(Span::styled(format!("  {}", p.harness), theme::dim()));
             for w in &p.windows {
                 spans.extend(window_spans(w, detail));
             }
@@ -386,46 +349,59 @@ fn limits_strip(plans: &[PlanRow], width: usize) -> Option<Line<'static>> {
             return Some(line);
         }
     }
-    // Shares alone, packed tight; else the fullest window with its reset.
-    if let Some(folded) = folded_limits(plans, width) {
-        let w = Line::from(folded.clone()).width();
-        let mut spans = vec![Span::raw(" ".repeat((width - w) / 2))];
-        spans.extend(folded);
-        return Some(Line::from(spans));
-    }
-    None
+    centered(folded_limits(plans, width, true)?)
 }
 
-/// Every plan window on one line in `width` (`5h 31%  wk 12%`, each
-/// harness named when there's more than one), else the fullest alone.
-fn folded_limits(plans: &[PlanRow], width: usize) -> Option<Vec<Span<'static>>> {
-    let window = |w: &LimitRow| -> Vec<Span<'static>> {
-        match w.used_pct {
-            Some(pct) => vec![Span::styled(format!("{} ", w.window.short()), theme::dim()), Span::styled(format!("{pct:.0}%"), pct_style(pct))],
-            None => vec![Span::styled(format!("{} {}", w.window.short(), t!("new")), theme::dim())],
-        }
-    };
+fn folded_limits(plans: &[PlanRow], width: usize, named: bool) -> Option<Vec<Span<'static>>> {
+    fitting_fold(plans, width, named).or_else(|| fullest_limit(plans, width, named))
+}
+
+/// Fit every window in the group. The packer uses this without a fallback.
+fn fitting_fold(plans: &[PlanRow], width: usize, named: bool) -> Option<Vec<Span<'static>>> {
     let mut all = Vec::new();
     for p in plans {
         if !all.is_empty() {
             all.push(Span::styled(" · ", theme::dim()));
         }
-        if plans.len() > 1 {
+        if named {
             all.push(Span::styled(format!("{} ", p.harness), theme::dim()));
         }
         for (i, w) in p.windows.iter().enumerate() {
             if i > 0 {
                 all.push(Span::raw("  "));
             }
-            all.extend(window(w));
+            all.extend(compact_window(w, w.used_pct.is_some_and(|pct| pct >= 100.0)));
         }
     }
-    if !all.is_empty() && Line::from(all.clone()).width() <= width {
-        return Some(all);
+    (!all.is_empty() && Line::from(all.clone()).width() <= width).then_some(all)
+}
+
+fn fullest_limit(plans: &[PlanRow], width: usize, named: bool) -> Option<Vec<Span<'static>>> {
+    let (plan, window, _) = plans.iter()
+        .flat_map(|p| p.windows.iter().filter_map(move |w| Some((p, w, w.used_pct?))))
+        .max_by(|a, b| a.2.total_cmp(&b.2))?;
+    for reset in [true, false] {
+        let mut spans = Vec::new();
+        if named {
+            spans.push(Span::styled(format!("{} ", plan.harness), theme::dim()));
+        }
+        spans.extend(compact_window(window, reset));
+        if Line::from(spans.clone()).width() <= width {
+            return Some(spans);
+        }
     }
-    let fullest = plans.iter().flat_map(|p| &p.windows).filter(|w| w.used_pct.is_some()).max_by(|a, b| a.used_pct.unwrap_or(0.0).total_cmp(&b.used_pct.unwrap_or(0.0)))?;
-    let one = window(fullest);
-    (Line::from(one.clone()).width() <= width).then_some(one)
+    None
+}
+
+fn compact_window(w: &LimitRow, reset: bool) -> Vec<Span<'static>> {
+    let Some(pct) = w.used_pct else {
+        return vec![Span::styled(format!("{} {}", w.window.short(), t!("new")), theme::dim())];
+    };
+    let mut spans = vec![Span::styled(format!("{} ", w.window.short()), theme::dim()), Span::styled(format!("{pct:.0}%"), pct_style(pct))];
+    if reset && let Some(s) = w.resets_in {
+        spans.push(Span::styled(format!(" ↻{}", until(s)), theme::dim()));
+    }
+    spans
 }
 
 /// One harness's windows, as much of each as fits: a bar, the share used
@@ -438,11 +414,18 @@ fn plan_line(p: &PlanRow, width: usize, name_w: usize) -> Line<'static> {
             spans.extend(window_spans(w, detail));
         }
         let line = Line::from(spans);
-        if line.width() <= width || detail == Detail::Share {
+        if line.width() <= width && text_width(&p.harness) <= name_w {
             return line;
         }
     }
-    unreachable!("the last detail always returns")
+    if let Some(spans) = folded_limits(std::slice::from_ref(p), width, true) {
+        return Line::from(spans);
+    }
+    let mut spans = vec![name];
+    for w in &p.windows {
+        spans.extend(window_spans(w, Detail::Share));
+    }
+    Line::from(spans)
 }
 
 /// How much of a plan window to show.
@@ -635,25 +618,17 @@ mod tests {
     }
 
     #[test]
-    fn a_short_pane_puts_the_limits_on_one_centered_strip_after_a_gap() {
+    fn plan_rows_take_priority_over_heading_gap_and_total() {
         let d = with_limits(data());
-        // Header, labels, two agents, a blank line, the strip: no room for the
-        // "all" row or the section heading.
-        let s = screen(60, 6, &d);
-        assert_eq!(s[4], "", "a gap after the last agent: {s:?}");
-        assert!(s[5].contains("5h  84% ↻2h") && s[5].contains("wk   9% ↻5d") && s[5].contains("codex"), "every window with its reset: {s:?}");
-        let lead = s[5].chars().take_while(|c| *c == ' ').count();
-        assert!(lead >= 2, "centered: {:?}", s[5]);
-        // Wider: the bars come too.
-        assert!(screen(80, 6, &d)[5].contains("5h ▰▰▰▰▱  84% ↻2h"), "{:?}", screen(80, 6, &d)[5]);
-        // One row more: the "all" row comes back above the gap.
+        let s = screen(45, 6, &d);
+        assert!(s[4].contains("claude") && s[4].contains("5h  84% ↻2h") && s[4].contains("wk   9% ↻5d"), "{s:?}");
+        assert!(s[5].contains("codex"), "{s:?}");
         let s = screen(60, 7, &d);
-        assert!(s[4].trim_start().starts_with("ALL") && s[5].is_empty() && s[6].contains("84%"), "{s:?}");
-        // One row less: the strip alone, no gap.
-        let s = screen(60, 5, &d);
-        assert!(s[4].contains("84%") && !s.iter().any(|l| l.trim_start().starts_with("ALL")), "{s:?}");
-        // Tall: the section with its heading, as before.
-        assert!(screen(60, 12, &d).iter().any(|l| l.contains("plan limits")));
+        assert!(s[4].contains("plan limits") && s[5].contains("claude") && s[6].contains("codex"), "{s:?}");
+        let s = screen(60, 8, &d);
+        assert!(s[4].is_empty() && s[5].contains("plan limits") && s[7].contains("codex"), "{s:?}");
+        let s = screen(60, 9, &d);
+        assert!(s[7].contains("codex") && s[8].trim_start().starts_with("ALL"), "{s:?}");
     }
 
     #[test]
@@ -668,7 +643,7 @@ mod tests {
         assert_eq!(s[0], "         24h  ~$ 24h  ctx last hour", "every number has a label");
         assert_eq!(s[1], "TERRA   310k  ~$4.20  75%      ⣄   ⣸");
         assert!(s[2].starts_with("OPUS"), "{s:?}");
-        assert_eq!(s[3], "claude 5h 84%  wk 9% · codex 5h new", "the plan limits on one line: {s:?}");
+        assert_eq!(s[3].trim_start(), "claude 5h 84%  wk 9% · codex 5h new", "the plan limits on one line: {s:?}");
         let s = screen(150, 3, &with_limits(data()));
         assert!(s[0].ends_with("claude 5h 84%  wk 9% · codex 5h new"), "on the label row when it fits: {s:?}");
     }
@@ -698,14 +673,83 @@ mod tests {
         let narrow = screen(26, 12, &d);
         let at = narrow.iter().position(|l| l.contains("plan limits")).unwrap();
         assert!(narrow[at + 1].contains("5h  84%") && !narrow[at + 1].contains('↻'), "{narrow:?}");
-        // Too short for the section: left out whole.
-        assert!(!screen(60, 7, &d).iter().any(|l| l.contains("plan limits")));
         // Used up: the reset time stays however narrow the pane.
         let mut gone = d.clone();
         gone.limits[0].windows[0].used_pct = Some(100.0);
         let narrow = screen(26, 12, &gone);
         let at = narrow.iter().position(|l| l.contains("plan limits")).unwrap();
         assert!(narrow[at + 1].contains("5h 100% ↻2h"), "{narrow:?}");
+    }
+
+    fn with_accounts(d: UsageData) -> UsageData {
+        let mut d = with_limits(d);
+        d.limits[0].harness = "claude · adora".into();
+        let mut catra = d.limits[0].clone();
+        catra.harness = "claude · catra".into();
+        catra.windows[1].used_pct = Some(100.0);
+        d.limits.push(catra);
+        d.limits[1].windows.push(LimitRow {
+            window: axel_store::LimitWindow::Week,
+            used_pct: Some(6.0),
+            resets_in: None,
+        });
+        d
+    }
+
+    #[test]
+    fn three_plans_get_three_rows_without_a_heading() {
+        let mut d = with_accounts(data());
+        let rows = lines(&d, 80, 6, false);
+        assert_eq!(rows.len(), 6);
+        for (row, label) in rows[3..].iter().zip(["claude · adora", "codex", "claude · catra"]) {
+            let row = row.to_string();
+            assert!(row.contains(label) && row.contains("5h") && row.contains("wk"), "{row}");
+        }
+        d.agents.clear();
+        let s = screen(38, 4, &d);
+        assert!(s[0].contains("no tokens spent yet") && s[1].contains("claude · adora"), "{s:?}");
+        assert!(s[2].contains("codex") && s[3].contains("claude · catra"), "{s:?}");
+        assert!(s[3].contains("100% ↻5d"), "{s:?}");
+    }
+
+    #[test]
+    fn long_account_labels_keep_bars_and_align_with_other_plans() {
+        let mut d = with_accounts(data());
+        d.limits[2].harness = "claude · entrapta".into();
+        let s = screen(100, 12, &d);
+        let at = s.iter().position(|row| row.contains("plan limits")).unwrap();
+        let plans = &s[at + 1..at + 4];
+        assert!(plans[2].contains("claude · entrapta  5h ▰▰▰▰▱  84% ↻2h"), "{plans:?}");
+        let window_column = |row: &str| text_width(row.split_once("5h").unwrap().0);
+        assert!(plans.iter().all(|row| window_column(row) == window_column(&plans[2])), "{plans:?}");
+    }
+
+    #[test]
+    fn compact_limits_keep_the_fullest_accounts_name_and_reset() {
+        let d = with_accounts(data());
+        let single = screen(31, 4, &d);
+        assert!(single[3].contains("claude · catra wk 100% ↻5d"), "{single:?}");
+        let packed = screen(42, 6, &d);
+        assert!(packed[4].contains("claude · adora") && packed[5].contains("claude · catra"), "{packed:?}");
+        assert!(packed[5].contains("100% ↻5d"), "{packed:?}");
+        let packed = screen(65, 6, &d);
+        assert!(packed[4].contains("claude · adora") && packed[4].contains("codex"), "{packed:?}");
+        assert!(packed[5].contains("claude · catra"), "{packed:?}");
+        let summary = screen(48, 1, &d);
+        assert!(summary[0].contains("claude · catra wk 100% ↻5d"), "{summary:?}");
+        let summary = screen(44, 1, &d);
+        assert!(summary[0].ends_with("claude · catra wk 100%"), "{summary:?}");
+        let s = screen(87, 3, &d);
+        assert!(s[0].ends_with("claude · catra wk 100% ↻5d"), "{s:?}");
+    }
+
+    #[test]
+    fn a_single_plan_keeps_its_windows_and_summary() {
+        let mut d = with_limits(data());
+        d.limits.truncate(1);
+        let s = screen(45, 6, &d);
+        assert!(s[5].contains("claude") && s[5].contains("84%") && s[5].contains("9%"), "{s:?}");
+        assert_eq!(screen(29, 1, &d), vec!["12k 1h · ~$5.30 24h · 5h 84%"]);
     }
 
     #[test]
@@ -728,7 +772,7 @@ mod tests {
         assert!(s.iter().any(|l| row(l).starts_with("TERRA        310k")), "the agents' names keep their own width: {s:?}");
         // Folded onto one line, each is named too.
         let s = screen(150, 3, &d);
-        assert!(s[0].contains("agy claude/gpt 5h 1%  wk 1% · agy gemini wk 100% · claude 5h 84%"), "{s:?}");
+        assert!(s[0].contains("agy claude/gpt 5h 1%  wk 1% · agy gemini wk 100% ↻1d · claude 5h 84%"), "{s:?}");
     }
 
     #[test]
@@ -752,7 +796,7 @@ mod tests {
 
     #[test]
     fn one_line_names_the_fullest_window() {
-        assert_eq!(screen(40, 1, &with_limits(data())), vec!["12k 1h · ~$5.30 24h · 5h 84%"]);
+        assert_eq!(screen(40, 1, &with_limits(data())), vec!["12k 1h · ~$5.30 24h · claude 5h 84% ↻2h"]);
         assert_eq!(screen(22, 1, &with_limits(data())), vec!["12k 1h · ~$5.30 24h"], "when it fits");
     }
 
