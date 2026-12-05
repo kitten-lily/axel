@@ -8,8 +8,13 @@ pub const JS: &str = include_str!("assets/app.js");
 /// JetBrains Mono 2.304 (SIL OFL 1.1, `assets/fonts/OFL.txt`), the font
 /// Rex's terminal draws with by default (Ghostty's built-in one), which
 /// Ladybird can only use from here: it isn't installed as a system font.
-pub const FONTS: [(&str, &[u8]); 3] = [
+///
+/// Axel Symbols is a six-glyph subset of Adwaita Fonts 51.0's Adwaita Mono
+/// Regular (Iosevka 34.8.0, SIL OFL 1.1). See `assets/fonts/AxelSymbols.md`
+/// for the pinned source, subsetting and family rename commands.
+pub const FONTS: [(&str, &[u8]); 4] = [
     ("/fonts/JetBrainsMono-Regular.woff2", include_bytes!("assets/fonts/JetBrainsMono-Regular.woff2")),
     ("/fonts/JetBrainsMono-Bold.woff2", include_bytes!("assets/fonts/JetBrainsMono-Bold.woff2")),
     ("/fonts/JetBrainsMono-Italic.woff2", include_bytes!("assets/fonts/JetBrainsMono-Italic.woff2")),
+    ("/fonts/AxelSymbols-Regular.woff2", include_bytes!("assets/fonts/AxelSymbols-Regular.woff2")),
 ];
