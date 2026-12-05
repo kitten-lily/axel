@@ -594,12 +594,14 @@ pub async fn run_host(cfg: HostConfig, store: axel_store::Store, signer: axel_id
 //   - exits when socket `stop`, adapter exits, or stdin closes; then store.end_session(reason)
 
 pub mod socket {  // JSON lines over a unix socket
-    pub enum Command { Prompt { text: String, attachments, steer: bool, from: Option<Sender>, skills: Vec<SkillRef> }, Note { .. }, Steer { item_id }, Dequeue { item_id }, Edit { item_id, text, skills: Vec<SkillRef> }, SetMode { mode }, Cancel, Answer { item_id: String, option_id: String }, Status, Commands, Stop }
-    pub enum Reply { Ok, Queued { item_id }, Steering { item_id }, Status { state: axel_store::SessionState, turn: i64, pending: usize, queued: usize }, Commands { commands: Vec<SlashCommand> }, Error { message: String } }
+    pub enum Command { Prompt { text: String, attachments, steer: bool, from: Option<Sender>, skills: Vec<SkillRef> }, Note { .. }, Steer { item_id }, Dequeue { item_id }, Edit { item_id, text, skills: Vec<SkillRef> }, SetMode { mode }, Cancel, Answer { item_id: String, option_id: String }, Status, Commands, Workspace, Stop }
+    pub enum Reply { Ok, Queued { item_id }, Steering { item_id }, Status { state: axel_store::SessionState, turn: i64, pending: usize, queued: usize }, Commands { commands: Vec<SlashCommand> }, Workspace { cwd: PathBuf }, Error { message: String } }
     pub struct SlashCommand { pub name: String, pub description: String, pub hint: Option<String>, pub skill_path: Option<PathBuf> }
     pub struct SkillRef { pub name: String, pub path: PathBuf }
     impl SkillRef { pub fn is_named_in(&self, text: &str) -> bool; }
     // Commands reads the command catalog advertised by this running session.
+    // Workspace reads the directory the session was launched in (HostConfig::cwd); hosts
+    // built before it reply Error, and the composer's file search stays off for them.
     // Codex lists enabled skills for the session cwd (skills/list), refreshing on skills/changed.
     // Codex session responses carry the initial catalog in _meta.axel.availableCommands.
     // ACP commands mark a skill with _meta.axel { kind: "skill", path }; socket entries carry skill_path.
