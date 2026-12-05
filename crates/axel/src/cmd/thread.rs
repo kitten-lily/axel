@@ -436,7 +436,7 @@ fn target(here: bool) -> launch::Target {
 /// Say what started, and run a managed session's host if it is ours to run:
 /// here when asked (`--here`), otherwise detached, so the command returns
 /// and the session outlives it (an agent's tool call, a `timeout`).
-fn report(ctx: &Ctx, l: launch::Launched, here: bool) -> Result<()> {
+pub(super) fn report(ctx: &Ctx, l: launch::Launched, here: bool) -> Result<()> {
     match l {
         launch::Launched::Managed { thread_id, session_id, host_window, host_spec } => {
             println!("{}", t!("thread {thread}\nsession {session}", thread = thread_id, session = session_id));

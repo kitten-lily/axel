@@ -89,6 +89,49 @@ fn suspend(roots: Vec<Identity>, mut record: impl FnMut(&[Identity]) -> Result<(
     Ok(stopped)
 }
 
+/// Whether `p` is `… session host SESSION`: by its arguments, whatever the
+/// binary is called (a renamed or reinstalled axel, a path with spaces).  A
+/// session id is a ULID, so nothing else carries those three words.
+fn is_host_of(p: &Process, session_id: &str) -> bool {
+    p.command.windows(3).any(|w| w[0] == "session" && w[1] == "host" && w[2] == session_id)
+}
+
+/// A session host's processes as they were when listed: the host, its
+/// adapter, the harness under it and what those run.  The adapter has its
+/// own process group and outlives the host by a moment (its harness may
+/// still be writing the conversation), so a host is gone only once all of
+/// these are.
+pub(super) struct HostTree(Vec<Identity>);
+
+impl HostTree {
+    /// `axel session host SESSION` and its descendants, now.
+    pub(super) fn of(session_id: &str) -> Result<HostTree> {
+        let all = processes()?;
+        let mut tree: Vec<Identity> = all.values().filter(|p| is_host_of(p, session_id)).map(|p| p.identity.clone()).collect();
+        let mut known: HashSet<i32> = tree.iter().map(|i| i.pid).collect();
+        for _ in 0..SUSPEND_ROUNDS_MAX {
+            let children: Vec<&Process> = all.values().filter(|p| known.contains(&p.parent) && !known.contains(&p.identity.pid)).collect();
+            if children.is_empty() { break }
+            for child in children {
+                known.insert(child.identity.pid);
+                tree.push(child.identity.clone());
+            }
+        }
+        Ok(HostTree(tree))
+    }
+
+    /// Whether the host was found at all.
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether any of them still runs (a reused pid doesn't count).
+    pub(super) fn running(&self) -> Result<bool> {
+        let now = processes()?;
+        Ok(self.0.iter().any(|i| now.get(&i.pid).is_some_and(|p| p.identity.started == i.started)))
+    }
+}
+
 fn path(session: &Session) -> PathBuf {
     crate::paths::home().join("run").join(format!("{}.paused.json", session.id))
 }
@@ -96,12 +139,7 @@ fn path(session: &Session) -> PathBuf {
 pub(super) fn pause(ctx: &Ctx, session: &Session) -> Result<()> {
     if session.state == SessionState::Paused { return Ok(()) }
     if session.ended_at.is_some() { bail!("{}", t!("this session has ended")) }
-    let mut roots: Vec<_> = processes()?.into_values().filter(|p| {
-        p.command.first().is_some_and(|s| s.rsplit('/').next() == Some("axel"))
-            && p.command.get(1).map(String::as_str) == Some("session")
-            && p.command.get(2).map(String::as_str) == Some("host")
-            && p.command.get(3) == Some(&session.id)
-    }).map(|p| p.identity).collect();
+    let mut roots: Vec<_> = processes()?.into_values().filter(|p| is_host_of(p, &session.id)).map(|p| p.identity).collect();
     if roots.is_empty() && session.runtime == axel_store::SessionRuntime::Pane
         && let (Some(rex), Some(block)) = (&ctx.rex, &session.rex_block_id)
     {
@@ -183,6 +221,17 @@ fn recorded_host_alive(record: &std::path::Path) -> Option<bool> {
 mod tests {
     use super::*;
     use std::os::unix::process::CommandExt;
+
+    #[test]
+    fn a_host_is_known_by_its_arguments_whatever_its_binary_is_called() {
+        let p = |command: &[&str]| Process { identity: Identity { pid: 1, started: String::new() }, parent: 0, command: command.iter().map(|s| s.to_string()).collect() };
+        let id = "01JABCDEFGHJKMNPQRSTVWXYZ0";
+        assert!(is_host_of(&p(&["/usr/bin/axel", "session", "host", id]), id));
+        assert!(is_host_of(&p(&["/opt/axel-next", "session", "host", id, "--single-turn"]), id));
+        assert!(is_host_of(&p(&["/home/me/My", "Tools/axel", "session", "host", id]), id), "a path with a space splits");
+        assert!(!is_host_of(&p(&["/usr/bin/axel", "session", "host", "01OTHER"]), id));
+        assert!(!is_host_of(&p(&["/usr/bin/axel", "session", "resume", id]), id));
+    }
 
     #[test]
     fn suspends_and_resumes_an_isolated_process_tree() {

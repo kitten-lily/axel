@@ -205,6 +205,10 @@ pub struct SessionRow {
     pub live: bool,
     /// Where it runs when not here.
     pub host: Option<String>,
+    /// How its host's build compares with the database (live managed
+    /// sessions on this machine): `stale` in the state column, `?` after
+    /// the state when unknown.
+    pub host_schema: Option<axel_store::HostSchema>,
     pub turns: i64,
     pub tool_calls: i64,
     pub tokens: i64,
@@ -729,7 +733,11 @@ impl SessionColumn {
                     (Some(h), true) => format!("{}@{h}", s.state.as_str()),
                     _ => s.state.as_str().to_string(),
                 };
-                (st, if s.live { theme::accent() } else { theme::dim() })
+                match s.host_schema {
+                    Some(axel_store::HostSchema::Stale { .. }) => (t!("stale").to_string(), theme::danger()),
+                    Some(axel_store::HostSchema::Unknown) => (format!("{st}?"), theme::dim()),
+                    _ => (st, if s.live { theme::accent() } else { theme::dim() }),
+                }
             }
             Self::Turns => (s.turns.to_string(), Style::default()),
             Self::Tools => (s.tool_calls.to_string(), Style::default()),
@@ -1006,6 +1014,16 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn a_stale_or_unknown_host_shows_in_the_state_cell() {
+        let row = |host_schema| SessionRow { state: SessionStatus::Idle, live: true, host_schema, ..Default::default() };
+        let state = |r: &SessionRow| SessionColumn::State.cell(r).0;
+        assert_eq!(state(&row(None)), "idle");
+        assert_eq!(state(&row(Some(axel_store::HostSchema::Current))), "idle");
+        assert_eq!(state(&row(Some(axel_store::HostSchema::Stale { host: 18, database: 19 }))), "stale");
+        assert_eq!(state(&row(Some(axel_store::HostSchema::Unknown))), "idle?");
     }
 
     fn data() -> ManageData {

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use axel_i18n::t;
 use axel_acp::HostConfig;
-use axel_store::{SessionFilter, SessionRuntime, SessionState};
+use axel_store::{HostSchema, SessionFilter, SessionRuntime, SessionState};
 
 use super::{Ctx, claude_profile::ClaudeProfile};
 use crate::cli::SessionCommand;
@@ -19,6 +19,7 @@ pub fn run(cmd: SessionCommand) -> Result<()> {
             Ok(())
         },
         SessionCommand::Resume { session } => resume(&session),
+        SessionCommand::Restart { session } => restart(&session),
         SessionCommand::Stop { session } => {
             let ctx = Ctx::open()?;
             let s = ctx.store.get_session(&session)?.with_context(|| t!("no session {id}", id = session))?;
@@ -47,14 +48,95 @@ pub fn run(cmd: SessionCommand) -> Result<()> {
             super::reconcile::run(&ctx).ok();
             let states = if all { None } else { Some(vec![SessionState::Starting, SessionState::Running, SessionState::Blocked, SessionState::Idle, SessionState::Paused]) };
             let agents = ctx.store.list_agents()?;
+            let local = ctx.store.local_environment()?.id;
+            let database = ctx.store.schema_version()?;
+            let mut stale = 0;
             for s in ctx.store.list_sessions(SessionFilter { states, limit: Some(LIST_SESSIONS_MAX), ..Default::default() })? {
                 let agent = agents.iter().find(|a| a.pubkey == s.agent_pubkey).map(|a| a.name.as_str()).unwrap_or("?");
                 let thread = ctx.store.get_thread(&s.thread_id)?.map(|t| t.title).unwrap_or_default();
-                println!("{}  {:<8} {:<7} {} {} {}", s.id, s.state, s.runtime, super::text::pad(agent, 12), super::text::pad(&s.environment_label, 10), thread);
+                // The host's build is recorded on this machine only.
+                let host = if s.environment_id == local { s.host_schema_state(database) } else { None };
+                stale += usize::from(matches!(host, Some(HostSchema::Stale { .. })));
+                let host = host_schema_label(host).map(|l| format!("  {l}")).unwrap_or_default();
+                println!("{}  {:<8} {:<7} {} {} {}{}", s.id, s.state, s.runtime, super::text::pad(agent, 12), super::text::pad(&s.environment_label, 10), thread, host);
+            }
+            if stale > 0 {
+                eprintln!("{}", t!("{n} session hosts are older than the database and write nothing: restart each with `axel session restart SESSION`", n = stale));
             }
             Ok(())
         }
     }
+}
+
+/// What `axel session ls` says about a session's host build, if anything.
+/// `Unknown` is said too: a host from before hosts reported their build may
+/// be just as stale.
+pub(crate) fn host_schema_label(host: Option<HostSchema>) -> Option<String> {
+    match host? {
+        HostSchema::Current => None,
+        HostSchema::Stale { host, database } => Some(t!("stale host (schema {host} < {database})", host = host, database = database).to_string()),
+        HostSchema::Unknown => Some(t!("host schema unknown").to_string()),
+    }
+}
+
+/// How long `axel session restart` waits for the old host, its adapter and
+/// its harness to exit (letting go of the conversation) before it gives up.
+const RESTART_STOP_SECS_MAX: u64 = 15;
+
+/// `axel session restart SESSION`: stop a managed session's host and start a
+/// new session on this axel's build that continues that session's own
+/// conversation (its native id, not just the agent's newest on the thread),
+/// in the same mode or a narrower one.  Prompts still queued in the old host
+/// are not carried over.
+fn restart(id: &str) -> Result<()> {
+    let ctx = Ctx::open()?;
+    let s = ctx.store.get_session(&resolve_session(&ctx, id)?)?.with_context(|| t!("no session {id}", id = id))?;
+    if s.state == SessionState::Ended {
+        bail!("{}", t!("session {id} has ended; `axel thread resume {thread}` starts a new one", id = s.id, thread = s.thread_id));
+    }
+    if s.runtime != SessionRuntime::Managed {
+        bail!("{}", t!("session {id} is a pane session: it has no host to restart", id = s.id));
+    }
+    if s.environment_id != ctx.store.local_environment()?.id {
+        bail!("{}", t!("session {id} runs on {host}; restart it there", id = s.id, host = s.environment_label));
+    }
+    let native = s.harness_session_id.clone().with_context(|| t!("session {id} has no conversation to continue yet", id = s.id))?;
+    // Listed before it is stopped: once the host exits, its adapter and
+    // harness are no longer its children, and they may still hold the
+    // conversation.  The new session opens it only once all of them are gone.
+    // Without the host's processes, or a socket that says it closed, its
+    // shutdown can't be confirmed: nothing is restarted.
+    let tree = super::process_control::HostTree::of(&s.id)?;
+    if tree.is_empty() {
+        bail!("{}", t!("can't find the host process of session {id}, so it can't be stopped safely; end it with `axel session stop {id}`, then `axel thread resume {thread}`", id = s.id, thread = s.thread_id));
+    }
+    super::host::stop_local(&ctx, &s);
+    let socket = s.socket_path.clone().unwrap_or_else(|| socket_path(&s.id));
+    let started = std::time::Instant::now();
+    while tree.running()? || super::reconcile::probe(&socket) != super::reconcile::Probe::Refused {
+        if started.elapsed() > std::time::Duration::from_secs(RESTART_STOP_SECS_MAX) {
+            bail!("{}", t!("the host of session {id} didn't stop; nothing was restarted", id = s.id));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    ctx.store.end_session(&ctx.owner()?, &s.id, Some("restarted"))?;
+    let thread = ctx.store.get_thread(&s.thread_id)?.context(t!("the thread vanished"))?;
+    let req = axel_tui::LaunchRequest {
+        title: thread.title.clone(),
+        projects: vec![],
+        agent_pubkey: s.agent_pubkey.clone(),
+        workspace: axel_store::WorkspaceKind::InPlace,
+        branch: None,
+        thread_id: Some(thread.id.clone()),
+        attachments: vec![],
+    };
+    let opts = super::launch::LaunchOptions {
+        mode_cap: Some(s.runtime_mode),
+        runtime: Some(SessionRuntime::Managed),
+        resume: Some(native),
+        ..Default::default()
+    };
+    super::thread::report(&ctx, super::launch::launch(&ctx, req, opts)?, false)
 }
 
 /// Publish only after run_host has confirmed adapter cleanup. Rename hides partial writes.
@@ -375,6 +457,14 @@ mod tests {
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
         symlink(&real, &link).unwrap();
         (dir, link, real)
+    }
+
+    #[test]
+    fn session_ls_names_stale_and_unknown_hosts_only() {
+        assert_eq!(host_schema_label(None), None);
+        assert_eq!(host_schema_label(Some(HostSchema::Current)), None);
+        assert_eq!(host_schema_label(Some(HostSchema::Stale { host: 18, database: 19 })).as_deref(), Some("stale host (schema 18 < 19)"));
+        assert_eq!(host_schema_label(Some(HostSchema::Unknown)).as_deref(), Some("host schema unknown"));
     }
 
     #[test]

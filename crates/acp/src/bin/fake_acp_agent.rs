@@ -263,6 +263,22 @@ fn prompt(
         respond(id, reply);
         return;
     }
+    // Wait for session/cancel, then report spend and limits as the turn
+    // ends: work a turn does after something else changed meanwhile.
+    if text == "sleep-then-spend" {
+        for l in lines.by_ref() {
+            let Ok(l) = l else { break };
+            if let Ok(v) = serde_json::from_str::<Value>(&l)
+                && v.get("method").and_then(Value::as_str) == Some("session/cancel")
+            {
+                break;
+            }
+        }
+        send(json!({ "jsonrpc": "2.0", "method": "_axel/limits", "params": { "windows": [{ "window": "five_hour", "usedPercent": 30.0, "resetsAt": 1000 }] } }));
+        send(json!({ "jsonrpc": "2.0", "method": "_axel/usage", "params": { "usage": { "inputTokens": 10, "outputTokens": 50 }, "_meta": { "axel": { "costUsd": 0.5 } } } }));
+        respond(id, json!({ "stopReason": "cancelled" }));
+        return;
+    }
     if text == "sleep" {
         // Wait for session/cancel.
         for l in lines.by_ref() {

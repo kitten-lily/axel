@@ -725,6 +725,10 @@ pub enum SessionCommand {
     Resume { session: String },
     /// End a session (and close its pane).
     Stop { session: String },
+    /// Stop a managed session's host and start one on this axel that
+    /// continues the same conversation: for a host older than the database
+    /// (`axel session ls` flags it).
+    Restart { session: String },
     /// Move a running Claude session to a host, or back (`--to local`): it
     /// stops, and a new session on the same thread resumes its conversation
     /// there, with its code (uncommitted changes too).

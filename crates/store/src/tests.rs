@@ -2034,6 +2034,166 @@ fn items_seq_per_session_patch_pending_and_thread_view() {
     );
 }
 
+// --- a database migrated under a running process (issue #26) -----------------
+
+/// Two handles on one database file, as a long-running host and a newer
+/// `axel` have: the second bumps the schema the first was built for.
+fn two_handles() -> (tempfile::TempDir, Store, Connection) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("axel.db");
+    let host = Store::open(&path).unwrap();
+    let newer = Connection::open(&path).unwrap();
+    newer.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    (dir, host, newer)
+}
+
+#[test]
+fn a_process_older_than_the_database_writes_nothing() {
+    let (_dir, s, newer) = two_handles();
+    let owner = Keypair::generate();
+    let t = s.create_thread(&owner, "t", "i", None).unwrap();
+    let sess = s
+        .start_session(&owner, &NewSession { runtime: SessionRuntime::Managed, ..new_session(&t.id, &owner, "mac") })
+        .unwrap();
+    let queued = s.push_item(&item(&sess, 1, ItemKind::UserMessage, Some(ItemStatus::Pending), None, serde_json::json!({"text": "later"}))).unwrap();
+    s.check_schema().unwrap();
+    newer.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+
+    let upgraded = |e: Error| matches!(e, Error::SchemaUpgraded { found, supported } if found == SCHEMA_VERSION + 1 && supported == SCHEMA_VERSION);
+    let events = |c: &Connection| c.query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0)).unwrap();
+    let before = events(&newer);
+    // An envelope (the log), a local column, a conversation item, a local table.
+    assert!(upgraded(s.update_thread(&owner, &t.id, Some("renamed"), None).unwrap_err()));
+    assert!(upgraded(s.set_session_socket(&sess.id, Some(Path::new("/run/s.sock"))).unwrap_err()));
+    assert!(upgraded(s.push_item(&item(&sess, 1, ItemKind::Error, None, None, serde_json::json!({"text": "x"}))).unwrap_err()));
+    assert!(upgraded(s.mark_read(&pk(&owner), 1, "x").unwrap_err()));
+    assert!(upgraded(s.delete_item(&queued.id).unwrap_err()));
+    let admitted = item(&sess, 2, ItemKind::UserMessage, Some(ItemStatus::Completed), None, serde_json::json!({"text": "later"}));
+    assert!(upgraded(s.replace_item(&queued.id, &admitted).unwrap_err()));
+    assert_eq!(events(&newer), before, "no envelope landed");
+    let row: (Option<String>, i64) = newer
+        .query_row("SELECT socket_path, (SELECT COUNT(*) FROM conversation_items) FROM sessions WHERE id = ?1", [&sess.id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!(row, (None, 1), "no local write landed: the queued item alone, still there");
+    assert!(newer.query_row("SELECT COUNT(*) FROM read_frontiers", [], |r| r.get::<_, i64>(0)).unwrap() == 0);
+    // Reads still work, so the process can say what happened.
+    assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION + 1);
+    assert!(s.get_session(&sess.id).unwrap().is_some());
+
+    // Latched: the database never goes back, so it doesn't look again.
+    newer.pragma_update(None, "user_version", SCHEMA_VERSION).unwrap();
+    assert!(upgraded(s.check_schema().unwrap_err()));
+    assert!(upgraded(s.set_session_socket(&sess.id, None).unwrap_err()));
+}
+
+#[test]
+fn replacing_an_item_deletes_and_appends_together() {
+    let s = store();
+    let owner = Keypair::generate();
+    let t = s.create_thread(&owner, "t", "i", None).unwrap();
+    let sess = s.start_session(&owner, &new_session(&t.id, &owner, "mac")).unwrap();
+    let queued = s.push_item(&item(&sess, 1, ItemKind::UserMessage, Some(ItemStatus::Pending), None, serde_json::json!({"text": "later", "queued": true}))).unwrap();
+    let admitted = s
+        .replace_item(&queued.id, &item(&sess, 2, ItemKind::UserMessage, Some(ItemStatus::Completed), None, serde_json::json!({"text": "later"})))
+        .unwrap();
+    let items = s.items(&sess.id, 0, 10).unwrap();
+    assert_eq!(items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), [admitted.id.as_str()]);
+    assert_eq!((admitted.turn, admitted.status), (2, Some(ItemStatus::Completed)));
+    // A failed insert takes the delete back with it.
+    let kept = s.push_item(&item(&sess, 2, ItemKind::UserMessage, Some(ItemStatus::Pending), None, serde_json::json!({"text": "again"}))).unwrap();
+    let elsewhere = NewItem { session_id: "no-such-session".into(), ..item(&sess, 3, ItemKind::UserMessage, None, None, serde_json::json!({})) };
+    s.connection()
+        .execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON conversation_items WHEN NEW.session_id = 'no-such-session' BEGIN SELECT RAISE(ABORT, 'refused'); END;")
+        .unwrap();
+    assert!(s.replace_item(&kept.id, &elsewhere).is_err());
+    assert!(s.item(&kept.id).unwrap().is_some(), "the delete was rolled back");
+}
+
+#[test]
+fn the_schema_is_checked_under_the_write_lock() {
+    let (_dir, s, newer) = two_handles();
+    let owner = Keypair::generate();
+    let t = s.create_thread(&owner, "t", "i", None).unwrap();
+    // A migration holds the write lock while it changes the schema: a write
+    // that was checked before it began must not land after it.
+    s.check_schema().unwrap();
+    let (locked, wait_locked) = std::sync::mpsc::channel();
+    let committer = std::thread::spawn(move || {
+        let mut newer = newer;
+        let migration = newer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        locked.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        migration.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+        migration.commit().unwrap();
+        newer
+    });
+    wait_locked.recv().unwrap();
+    // Waits on the lock, then finds the newer schema.
+    let err = s.update_thread(&owner, &t.id, Some("renamed"), None).unwrap_err();
+    assert!(matches!(err, Error::SchemaUpgraded { .. }), "{err}");
+    let newer = committer.join().unwrap();
+    let title: String = newer.query_row("SELECT title FROM threads WHERE id = ?1", [&t.id], |r| r.get(0)).unwrap();
+    assert_eq!(title, "t");
+}
+
+#[test]
+fn a_host_records_its_schema_with_its_socket() {
+    let s = store();
+    let owner = Keypair::generate();
+    let t = s.create_thread(&owner, "t", "i", None).unwrap();
+    let sess = s
+        .start_session(&owner, &NewSession { runtime: SessionRuntime::Managed, ..new_session(&t.id, &owner, "mac") })
+        .unwrap();
+    let get = || s.get_session(&sess.id).unwrap().unwrap();
+    assert_eq!(get().host_schema, None);
+    assert_eq!(get().host_schema_state(SCHEMA_VERSION), None, "no host yet");
+
+    // A host from before hosts reported their schema: socket, no version.
+    s.connection().execute("UPDATE sessions SET socket_path = '/run/old.sock' WHERE id = ?1", [&sess.id]).unwrap();
+    assert_eq!(get().host_schema_state(SCHEMA_VERSION), Some(HostSchema::Unknown));
+
+    s.set_session_socket(&sess.id, Some(Path::new("/run/s.sock"))).unwrap();
+    assert_eq!(get().host_schema, Some(SCHEMA_VERSION));
+    assert_eq!(get().host_schema_state(SCHEMA_VERSION), Some(HostSchema::Current));
+    assert_eq!(
+        get().host_schema_state(SCHEMA_VERSION + 2),
+        Some(HostSchema::Stale { host: SCHEMA_VERSION, database: SCHEMA_VERSION + 2 })
+    );
+    // Replays and rebuilds keep it; clearing the socket as the host exits keeps it too.
+    s.update_thread(&owner, &t.id, Some("renamed"), None).unwrap();
+    s.rebuild_projections().unwrap();
+    assert_eq!(get().host_schema, Some(SCHEMA_VERSION));
+    s.set_session_socket(&sess.id, None).unwrap();
+    assert_eq!(get().host_schema, Some(SCHEMA_VERSION));
+    // Only live managed sessions have a host to compare.
+    s.end_session(&owner, &sess.id, None).unwrap();
+    assert_eq!(get().host_schema_state(SCHEMA_VERSION + 2), None);
+    let pane = s.start_session(&owner, &new_session(&t.id, &owner, "mac")).unwrap();
+    assert_eq!(pane.host_schema_state(SCHEMA_VERSION), None);
+}
+
+#[test]
+fn sessions_from_before_host_schemas_read_as_unknown_after_the_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("axel.db");
+    let owner = Keypair::generate();
+    let id = {
+        let mut conn = Connection::open(&path).unwrap();
+        schema::migrate_to(&mut conn, SCHEMA_VERSION - 1).unwrap();
+        let old = Store::from_connection(conn);
+        let t = old.create_thread(&owner, "t", "i", None).unwrap();
+        let sess = old
+            .start_session(&owner, &NewSession { runtime: SessionRuntime::Managed, ..new_session(&t.id, &owner, "mac") })
+            .unwrap();
+        old.connection().execute("UPDATE sessions SET socket_path = '/run/old.sock' WHERE id = ?1", [&sess.id]).unwrap();
+        sess.id
+    };
+    let s = Store::open(&path).unwrap();
+    let sess = s.get_session(&id).unwrap().unwrap();
+    assert_eq!(sess.host_schema, None);
+    assert_eq!(sess.host_schema_state(s.schema_version().unwrap()), Some(HostSchema::Unknown));
+}
+
 // --- managed runtime: sessions, sockets, turns --------------------------------
 
 #[test]

@@ -69,7 +69,7 @@ pub use policy::{
 pub use guard::{SCHEMA_BACKUPS_KEPT_MAX, schema_backup_path};
 pub use schema::SCHEMA_VERSION;
 pub use types::{
-    Agent, AgentColor, AgentProfile, Appended, Declutter, NewTeam, Team, TeamEdit, TeamMember, TeamReach, Device, DeviceOp, PairingRoute, BlockedKind, ConversationItem, Effort, Environment, Harness, ItemKind, parse_harness_model,
+    Agent, AgentColor, AgentProfile, Appended, Declutter, NewTeam, Team, TeamEdit, TeamMember, TeamReach, Device, DeviceOp, PairingRoute, BlockedKind, ConversationItem, Effort, Environment, Harness, HostSchema, ItemKind, parse_harness_model,
     ItemStatus, NewAgent, NewItem, NewSession, Participant, ParticipantRole, Project, Relationship,
     RuntimeMode, Session, SessionFilter, SessionRuntime, SessionState, SessionUpdate, Status,
     StatusReport, StatusState, Thread, ThreadFilter, ThreadProject, ThreadState, ThreadSummary,
@@ -138,6 +138,9 @@ pub fn new_id() -> String {
 /// Handle to one open database.  Not `Sync`: open one per thread.
 pub struct Store {
     conn: Connection,
+    /// The newer schema version [`Store::check_schema`] found, once it has:
+    /// from then on every write fails without looking again.
+    upgraded: std::cell::Cell<Option<i64>>,
 }
 
 impl std::fmt::Debug for Store {
@@ -207,8 +210,47 @@ impl Store {
     /// A deferred one that reads first and then writes can get `SQLITE_BUSY`
     /// at once, without waiting out the busy timeout, when another
     /// connection wrote in between: its read snapshot can't be upgraded.
-    pub(crate) fn write_tx(&self) -> rusqlite::Result<rusqlite::Transaction<'_>> {
-        rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
+    ///
+    /// The schema is checked once the lock is held ([`Store::check_schema`]),
+    /// so a migration can't commit between the check and the writes: a
+    /// process older than the database never writes with stale SQL.
+    pub(crate) fn write_tx(&self) -> Result<rusqlite::Transaction<'_>, Error> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        self.check_schema()?;
+        Ok(tx)
+    }
+
+    /// Run `f`'s writes in one [`Store::write_tx`], or in the transaction
+    /// already open on this connection (which checked the schema as it began).
+    pub(crate) fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T, Error>) -> Result<T, Error> {
+        if !self.conn.is_autocommit() {
+            self.check_schema()?;
+            return f(&self.conn);
+        }
+        let tx = self.write_tx()?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// One write statement, through [`Store::write`].
+    pub(crate) fn exec(&self, sql: &str, params: impl rusqlite::Params) -> Result<usize, Error> {
+        self.write(|conn| Ok(conn.execute(sql, params)?))
+    }
+
+    /// Fail with [`Error::SchemaUpgraded`] once another process has migrated
+    /// the database past [`SCHEMA_VERSION`].  Latched: the database never
+    /// goes back, so after the first hit it fails without reading.
+    pub fn check_schema(&self) -> Result<(), Error> {
+        if let Some(found) = self.upgraded.get() {
+            return Err(Error::SchemaUpgraded { found, supported: SCHEMA_VERSION });
+        }
+        let found = schema::current_version(&self.conn)?;
+        if found > SCHEMA_VERSION {
+            self.upgraded.set(Some(found));
+            return Err(Error::SchemaUpgraded { found, supported: SCHEMA_VERSION });
+        }
+        Ok(())
     }
 
     /// `disk` is the file `conn` was opened from, or `None` in memory.
@@ -228,16 +270,17 @@ impl Store {
             guard::backup_before_upgrade(&conn, path)?;
         }
         schema::migrate(&mut conn)?;
-        Ok(Store { conn })
+        Ok(Store { conn, upgraded: std::cell::Cell::new(None) })
     }
 
     /// Wrap an already-migrated connection (tests stage older schemas this way).
     #[cfg(test)]
     pub(crate) fn from_connection(conn: Connection) -> Store {
-        Store { conn }
+        Store { conn, upgraded: std::cell::Cell::new(None) }
     }
 
-    /// The schema version of the open database (equals [`SCHEMA_VERSION`] after open).
+    /// The schema version of the database now: [`SCHEMA_VERSION`] after open,
+    /// higher once a newer axel has migrated it since.
     pub fn schema_version(&self) -> Result<i64, Error> {
         schema::current_version(&self.conn)
     }

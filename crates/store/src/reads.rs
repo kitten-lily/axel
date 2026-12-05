@@ -290,7 +290,7 @@ impl Store {
 // sessions
 // ---------------------------------------------------------------------------
 
-const SESSION_COLS: &str = "s.id, s.thread_id, s.agent_pubkey, s.environment_id, s.environment_label, s.project_repo_key, s.harness, s.runtime_mode, s.harness_session_id, s.transcript_path, s.transcript_offset, s.resumed_from, s.runtime, s.socket_path, s.rex_session_id, s.rex_window_id, s.rex_block_id, s.state, s.started_at, s.ended_at, s.ended_reason";
+const SESSION_COLS: &str = "s.id, s.thread_id, s.agent_pubkey, s.environment_id, s.environment_label, s.project_repo_key, s.harness, s.runtime_mode, s.harness_session_id, s.transcript_path, s.transcript_offset, s.resumed_from, s.runtime, s.socket_path, s.rex_session_id, s.rex_window_id, s.rex_block_id, s.state, s.started_at, s.ended_at, s.ended_reason, s.host_schema";
 
 fn row_session(r: &Row<'_>) -> rusqlite::Result<Session> {
     Ok(Session {
@@ -322,6 +322,7 @@ fn row_session(r: &Row<'_>) -> rusqlite::Result<Session> {
         started_at: r.get("started_at")?,
         ended_at: r.get("ended_at")?,
         ended_reason: r.get("ended_reason")?,
+        host_schema: r.get("host_schema")?,
     })
 }
 
@@ -799,7 +800,7 @@ impl Store {
         through_created_at: u64,
         through_id: &str,
     ) -> Result<(), Error> {
-        self.conn.execute(
+        self.exec(
             "INSERT INTO read_frontiers (pubkey, scope, through_created_at, through_id) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (pubkey, scope) DO UPDATE SET
                 through_created_at = excluded.through_created_at, through_id = excluded.through_id

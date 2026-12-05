@@ -369,7 +369,7 @@ mod tests {
     }
 
     fn live(id: &str, agent: &str) -> LiveSession {
-        LiveSession { id: id.into(), agent_name: agent.into(), managed: true, started_at: 0, mode: RuntimeMode::Autopilot, host: None, last_reply_at: None }
+        LiveSession { id: id.into(), agent_name: agent.into(), managed: true, started_at: 0, mode: RuntimeMode::Autopilot, host: None, last_reply_at: None, host_schema: None }
     }
 
     /// The owner asks atlas (turn 1), atlas asks nova, nova answers, and the

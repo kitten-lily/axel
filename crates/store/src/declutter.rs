@@ -23,7 +23,7 @@ impl Store {
 
     /// Switch declutter on or off for `thread_id`.
     pub fn set_thread_declutter(&self, thread_id: &str, on: bool) -> Result<(), Error> {
-        self.conn.execute(
+        self.exec(
             "INSERT INTO thread_views (thread_id, declutter) VALUES (?1, ?2)
              ON CONFLICT(thread_id) DO UPDATE SET declutter = ?2",
             params![thread_id, on],
@@ -45,12 +45,12 @@ impl Store {
     /// the default.
     pub fn set_agent_declutter(&self, agent: &str, level: Option<Declutter>) -> Result<(), Error> {
         match level {
-            Some(l) => self.conn.execute(
+            Some(l) => self.exec(
                 "INSERT INTO agent_declutter (agent_pubkey, level) VALUES (?1, ?2)
                  ON CONFLICT(agent_pubkey) DO UPDATE SET level = ?2",
                 params![agent, l.as_str()],
             )?,
-            None => self.conn.execute("DELETE FROM agent_declutter WHERE agent_pubkey = ?1", params![agent])?,
+            None => self.exec("DELETE FROM agent_declutter WHERE agent_pubkey = ?1", params![agent])?,
         };
         Ok(())
     }
@@ -73,7 +73,7 @@ impl Store {
     /// agent's own level.
     pub fn set_thread_agent_declutter(&self, thread_id: &str, agent: &str, level: Option<Declutter>) -> Result<(), Error> {
         match level {
-            Some(l) => self.conn.execute(
+            Some(l) => self.exec(
                 "INSERT INTO thread_agent_declutter (thread_id, agent_pubkey, level) VALUES (?1, ?2, ?3)
                  ON CONFLICT(thread_id, agent_pubkey) DO UPDATE SET level = ?3",
                 params![thread_id, agent, l.as_str()],
@@ -87,7 +87,7 @@ impl Store {
 
     /// Every agent back to its own level on `thread_id`.
     pub fn clear_thread_declutter(&self, thread_id: &str) -> Result<(), Error> {
-        self.conn.execute("DELETE FROM thread_agent_declutter WHERE thread_id = ?1", params![thread_id])?;
+        self.exec("DELETE FROM thread_agent_declutter WHERE thread_id = ?1", params![thread_id])?;
         Ok(())
     }
 

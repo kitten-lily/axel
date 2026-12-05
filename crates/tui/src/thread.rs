@@ -1793,7 +1793,7 @@ pub mod fixtures {
             tokens: 12_400,
             cost_usd: 0.42,
             items: items(),
-            live_sessions: vec![LiveSession { id: "S1".into(), agent_name: "Atlas".into(), managed: true, started_at: 1, mode: RuntimeMode::Autopilot, host: None, last_reply_at: None }],
+            live_sessions: vec![LiveSession { id: "S1".into(), agent_name: "Atlas".into(), managed: true, started_at: 1, mode: RuntimeMode::Autopilot, host: None, last_reply_at: None, host_schema: None }],
             last_agent_name: Some("Atlas".into()),
             declutter: false,
             declutter_levels: Vec::new(),
@@ -2111,6 +2111,7 @@ mod tests {
             mode: RuntimeMode::Autopilot,
             host: None,
             last_reply_at: reply,
+            host_schema: None,
         };
         let mut d = data();
         // Newest first: nova joined after atlas, but atlas spoke last.
