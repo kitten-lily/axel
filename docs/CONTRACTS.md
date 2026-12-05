@@ -888,6 +888,45 @@ Its CLI is `agy`, its managed command is `agy acp`, and its ACP override is
 `agy --print /usage` with the `agy` bucket prefix. Custom absolute paths
 to `agy` retain that quota behavior.
 
+## axel (bin) additions: session hosts outside Rex
+
+`axel thread new`, `thread spawn` and `thread resume` gain `--here`. Outside
+Rex, a managed session's host runs detached unless `--here` asks for this
+process to become the host (`exec_inline`, as before). In Rex, `--here` hosts
+it in the calling pane (`Target::ThisPane`); without it the host goes to a
+detached Rex terminal, as before. Pane runtimes and `axel session resume`
+keep their foreground behaviour. `Launched` is unchanged.
+
+```rust
+// cmd/launch.rs
+/// Launch inputs a child never inherits from its caller; a spec that wants
+/// one sets it again.
+pub const LAUNCH_INPUTS: &[&str];  // AXEL_PROMPT, AXEL_PROMPT_FROM, AXEL_ATTACHMENTS, AXEL_CWD, AXEL_RESUME
+/// Start `spec` (an `axel session host`) in its own process session (setsid),
+/// stdin from /dev/null, stdout and stderr to `$AXEL_HOME/logs/SESSION.host.log`,
+/// without the caller's `LAUNCH_INPUTS` or OSC 7577 token. Returns once its
+/// socket accepts a connection, or with a warning once `HOST_READY_SECS_MAX`
+/// passes and it still runs. A host that exits first ends the session and
+/// fails with its exit status and the log's tail.
+pub fn spawn_detached(ctx: &Ctx, spec: &LaunchSpec, session_id: &str) -> Result<()>;
+pub fn host_log_path(session_id: &str) -> PathBuf;
+```
+
+`exec_inline` also clears `LAUNCH_INPUTS` before applying the spec, and
+`axel session host` removes them from its own environment once it has read
+them, so the adapter and harness never inherit them.
+
+`reconcile::run` also checks local managed sessions in no Rex block, with or
+without Rex: one whose host socket refuses connections or is gone ends (`its
+host exited`). The probe (`reconcile::probe`, also what `spawn_detached` waits
+on) is one nonblocking connect, so a stopped host with a full accept queue
+never stalls it; a full queue (`EAGAIN` on Linux) counts as a listener. Where
+a full queue is refused like a missing listener (macOS, BSDs), a refused
+paused session ends only if the host identity its pause recorded (pid and
+start time, `process_control::paused_host_alive`) no longer runs. The socket is per session, so unlike a pid it can't be
+reused by another process. A row younger than `HOST_READY_SECS_MAX` that has
+not yet recorded its socket is left alone. `axel session ls` reconciles first.
+
 ## axel-core
 
 `run(config, on_update, work)` owns a headless ACP process for the lifetime

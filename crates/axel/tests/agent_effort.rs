@@ -57,11 +57,12 @@ impl Fixture {
     /// (the agent's harness), which advertises an effort selector and leaves
     /// at the first prompt, ending the session.
     #[cfg(unix)]
+    /// Run a managed session in the foreground (`--here`) until its host ends.
     fn managed_requests(&self, agent: &str) -> Vec<serde_json::Value> {
         let received = self.dir.path().join(format!("{agent}.received"));
         let mut c = Command::new(env!("CARGO_BIN_EXE_axel"));
         c.env_clear().env("HOME", self.dir.path()).env("AXEL_HOME", self.dir.path()).env("AXEL_KEYSTORE", "file").env("PATH", "/usr/bin:/bin");
-        c.env("ACP_RECEIVED", &received).args(["thread", "new", "fix it", "--agent", agent, "--scratch", "--runtime", "managed"]);
+        c.env("ACP_RECEIVED", &received).args(["thread", "new", "fix it", "--agent", agent, "--scratch", "--runtime", "managed", "--here"]);
         let mut host = c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
         let started = std::time::Instant::now();
         while host.try_wait().unwrap().is_none() {

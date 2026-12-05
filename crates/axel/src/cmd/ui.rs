@@ -1620,7 +1620,7 @@ fn revive(ctx: &Ctx, session: &axel_store::Session, text: &str, attachments: &[s
         resume: session.harness_session_id.clone(),
     };
     match launch::launch(ctx, req, opts) {
-        Ok(launch::Launched::Managed { host_spec: Some(spec), session_id, .. }) => launch::spawn_detached(&spec, &session_id)?,
+        Ok(launch::Launched::Managed { host_spec: Some(spec), session_id, .. }) => launch::spawn_detached(ctx, &spec, &session_id)?,
         Ok(_) => {}
         Err(e) => return Ok(SendReply::Error { message: t!("its session had stopped, and resuming it failed: {error}", error = format!("{e:#}")) }),
     }
@@ -1662,7 +1662,7 @@ pub(crate) fn summon_with(ctx: &Ctx, thread_id: &str, agent_name: &str, text: &s
     match launch::launch(ctx, req, opts)? {
         // No Rex to host it in (e.g. summoned from an agent's process): run detached.
         launch::Launched::Managed { session_id, host_spec: Some(spec), .. } => {
-            launch::spawn_detached(&spec, &session_id)?;
+            launch::spawn_detached(ctx, &spec, &session_id)?;
             Ok(session_id)
         }
         launch::Launched::Managed { session_id, .. } => Ok(session_id),

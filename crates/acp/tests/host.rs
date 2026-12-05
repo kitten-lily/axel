@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use axel_acp::socket::{self, Command, Reply};
 use axel_acp::{HostConfig, run_host};
 use axel_store::{
-    Harness, ItemKind, ItemStatus, Keypair, NewSession, RuntimeMode, SessionRuntime, SessionState,
-    Store,
+    Harness, ItemKind, ItemStatus, Keypair, NewAgent, NewSession, RuntimeMode, SessionRuntime,
+    SessionState, Store,
 };
 
 /// A `Write` that appends into a shared buffer (what the host pane would show).
@@ -971,6 +971,11 @@ fn each_turn_starts_with_what_the_agent_missed_and_notes_wait_for_it() {
 fn the_host_reports_program_status_to_its_pane_as_osc_7501() {
     use base64::Engine;
     let f = fixture(RuntimeMode::Autopilot, fake_harness(), None);
+    // The title is the stored agent's name, whatever `$AXEL_AGENT_NAME` the
+    // test process inherited (it is the caller's name inside an Axel session).
+    f.store
+        .insert_agent(&NewAgent { pubkey: f.cfg.agent_pubkey.clone(), name: "scout".into(), ..Default::default() })
+        .unwrap();
     let host = spawn_host(&f);
     let sock = f.cfg.socket_path.clone();
     wait_until("idle after setup", Duration::from_secs(10), || {
@@ -999,7 +1004,7 @@ fn the_host_reports_program_status_to_its_pane_as_osc_7501() {
     assert!(working < done && states.last() == Some(&"state=clear"), "{states:?}");
     // Every report is whole: app and the agent's name as title, every time.
     for r in &reports {
-        assert!(r.contains(":app=axel") && r.contains(&format!(":title={}", b64("agent"))), "{r}");
+        assert!(r.contains(":app=axel") && r.contains(&format!(":title={}", b64("scout"))), "{r}");
     }
     assert!(reports[working].contains(&format!(":msg={}", b64("fix the login bug"))), "{}", reports[working]);
 }

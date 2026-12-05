@@ -43,6 +43,8 @@ pub fn run(cmd: SessionCommand) -> Result<()> {
         }
         SessionCommand::Ls { all } => {
             let ctx = Ctx::open()?;
+            // A session whose host is gone lists as ended, not running.
+            super::reconcile::run(&ctx).ok();
             let states = if all { None } else { Some(vec![SessionState::Starting, SessionState::Running, SessionState::Blocked, SessionState::Idle, SessionState::Paused]) };
             let agents = ctx.store.list_agents()?;
             for s in ctx.store.list_sessions(SessionFilter { states, limit: Some(LIST_SESSIONS_MAX), ..Default::default() })? {
@@ -266,6 +268,14 @@ fn host(session_id: &str, single_turn: bool, timeout_seconds: Option<u64>) -> Re
         .ok()
         .map(|v| v.lines().filter(|l| !l.trim().is_empty()).map(PathBuf::from).collect())
         .unwrap_or_default();
+    let initial_from = prompt_sender(&ctx);
+    // Consumed: the adapter and harness inherit this process's environment,
+    // and an agent's shell that kept these would hand them to every host it
+    // starts (the caller's intent sent as another session's first prompt).
+    for k in super::launch::LAUNCH_INPUTS {
+        // SAFETY: single-threaded here, before the tokio runtime starts.
+        unsafe { std::env::remove_var(k) };
+    }
     let disallowed: Vec<String> = Vec::new();
 
     let profile = ClaudeProfile::load(&agent.pubkey)?;
@@ -295,7 +305,7 @@ fn host(session_id: &str, single_turn: bool, timeout_seconds: Option<u64>) -> Re
         env,
         initial_prompt,
         initial_attachments,
-        initial_from: prompt_sender(&ctx),
+        initial_from,
         reply_with: axel_acp::self_exe().ok(),
         resume_native_id: session.harness_session_id.clone(),
         session_meta: meta,
@@ -328,6 +338,7 @@ fn harness_env(thread_id: &str, session_id: &str, agent: &axel_store::Agent) -> 
         // SAFETY: single-threaded here, before the tokio runtime starts.
         unsafe { std::env::remove_var(k) };
     }
+    // `host` has already taken the launch inputs out of the environment.
     let mut env: Vec<(String, String)> = std::env::vars().filter(|(k, _)| k == "PATH" || k == "HOME" || k.starts_with("ANTHROPIC_") || k.starts_with("OPENAI_") || k.starts_with("CODEX_") || k.starts_with("AXEL_")).collect();
     env.push(("AXEL_THREAD".into(), thread_id.to_string()));
     env.push(("AXEL_SESSION".into(), session_id.to_string()));
