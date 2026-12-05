@@ -1791,6 +1791,7 @@ pub mod fixtures {
             environments: vec!["macbook".into()],
             known_agents: Vec::new(),
             tokens: 12_400,
+            cache_read: 0,
             cost_usd: 0.42,
             items: items(),
             live_sessions: vec![LiveSession { id: "S1".into(), agent_name: "Atlas".into(), managed: true, started_at: 1, mode: RuntimeMode::Autopilot, host: None, last_reply_at: None, host_schema: None }],

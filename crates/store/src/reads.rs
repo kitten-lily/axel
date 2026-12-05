@@ -640,23 +640,40 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Tokens spent in each of `buckets` slices of `bucket_secs` ending at
+    /// Headline tokens (cache reads left out) spent in each of `buckets` slices of `bucket_secs` ending at
     /// `now`, oldest first: a sparkline's worth.  `agent` `None` is everyone;
     /// `thread` `None` is every thread.
     pub fn usage_series(&self, agent: Option<&str>, thread: Option<&str>, now: i64, bucket_secs: i64, buckets: usize) -> Result<Vec<i64>, Error> {
+        self.series(agent, thread, None, now, bucket_secs, buckets)
+    }
+
+    /// [`Store::usage_series`] for one session: the thread controls' and
+    /// the dashboard's per-session charts.
+    pub fn session_usage_series(&self, session_id: &str, now: i64, bucket_secs: i64, buckets: usize) -> Result<Vec<i64>, Error> {
+        self.series(None, None, Some(session_id), now, bucket_secs, buckets)
+    }
+
+    /// How far past `now` a series still counts a record, in its last
+    /// bucket: a thread's events written in one burst get `created_at`s a
+    /// few seconds ahead of the clock. Anything later is left out.
+    pub const SERIES_SKEW_SECS: i64 = 60;
+
+    fn series(&self, agent: Option<&str>, thread: Option<&str>, session: Option<&str>, now: i64, bucket_secs: i64, buckets: usize) -> Result<Vec<i64>, Error> {
         let bucket_secs = bucket_secs.max(1);
         let since = now.saturating_sub(bucket_secs.saturating_mul(sql_limit(buckets)));
         let mut out = vec![0i64; buckets];
         let mut statement = self.conn.prepare(
-            "SELECT (at - ?1) / ?2, SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens)
-             FROM effective_usage_log WHERE at >= ?1 AND at < ?3 AND (?4 IS NULL OR agent_pubkey = ?4)
-               AND (?5 IS NULL OR thread_id = ?5) GROUP BY 1",
+            "SELECT (at - ?1) / ?2, SUM(input_tokens + cache_write_tokens + output_tokens)
+             FROM effective_usage_log WHERE at >= ?1 AND at <= ?3 AND (?4 IS NULL OR agent_pubkey = ?4)
+               AND (?5 IS NULL OR thread_id = ?5) AND (?6 IS NULL OR session_id = ?6) GROUP BY 1",
         )?;
-        let rows = statement.query_map(params![since, bucket_secs, now.saturating_add(1), agent, thread], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+        let until = now.saturating_add(Self::SERIES_SKEW_SECS);
+        let rows = statement.query_map(params![since, bucket_secs, until, agent, thread, session], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
         for row in rows {
             let (bucket, tokens) = row?;
-            // `at >= since` makes every bucket index non-negative; the last
-            // bucket also takes the second at `now` itself.
+            // `at >= since` makes every bucket index non-negative. The last
+            // bucket also takes the second at `now` itself and up to
+            // `SERIES_SKEW_SECS` after it.
             let Ok(bucket) = usize::try_from(bucket) else { continue };
             if let Some(slot) = out.get_mut(bucket.min(buckets.saturating_sub(1))) {
                 *slot = slot.saturating_add(tokens);

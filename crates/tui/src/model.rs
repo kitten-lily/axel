@@ -128,8 +128,10 @@ pub struct ThreadRow {
     pub environments: Vec<String>,
     pub sessions_total: i64,
     pub sessions_live: usize,
-    /// input + output tokens across all sessions.
+    /// The headline (input, cache writes and output) across all sessions.
     pub tokens: i64,
+    /// Tokens read back from the prompt cache, shown beside `tokens`.
+    pub cache_read: i64,
     pub spark: Vec<u64>,
     pub updated_at: i64,
     /// Most urgent live session (blocked first, else most recent); what Enter focuses.
@@ -153,8 +155,10 @@ pub struct DashAgentRow {
     /// Title of that thread.
     pub thread_title: Option<String>,
     pub environment: String,
-    /// input + output tokens across the agent's sessions.
+    /// The headline (input, cache writes and output) across the agent's sessions.
     pub tokens: i64,
+    /// Tokens read back from the prompt cache, shown beside `tokens`.
+    pub cache_read: i64,
     pub spark: Vec<u64>,
     pub last_event_at: Option<i64>,
     /// Latest session that has not ended (what Enter focuses).
@@ -170,6 +174,13 @@ pub struct TokensPanel {
     pub cache_read: i64,
     pub cache_write: i64,
     pub cost_usd: f64,
+}
+
+impl TokensPanel {
+    /// The headline: input, cache writes and output.
+    pub fn tokens(&self) -> i64 {
+        self.input + self.cache_write + self.output
+    }
 }
 
 /// Everything the dashboard shows, refreshed periodically by the glue.
@@ -329,7 +340,10 @@ pub struct ThreadData {
     /// (name, colour, live state) per agent on the thread.
     pub agents: Vec<(String, Option<AgentColor>, StatusState)>,
     pub environments: Vec<String>,
+    /// The headline: input, cache writes and output, every session together.
     pub tokens: i64,
+    /// Tokens read back from the prompt cache, shown beside `tokens`.
+    pub cache_read: i64,
     pub cost_usd: f64,
     pub items: Vec<ThreadItem>,
     /// Newest first.

@@ -891,6 +891,30 @@ one-hour cache writes. `estimate` remains the standard-rate aggregate fallback.
 `ClaudeMeter::resumed()` seeds the first cumulative cost baseline without
 charging historical spend; only calls observed in this process are estimated.
 
+Cache reads apart (#25): every "tokens" figure Axel shows is the headline,
+input + cache writes + output. Cache reads are shown beside it, dimmed, as
+"cached", never added to it. Signed usage deltas, the ACP `totalTokens` wire
+field and cost estimates are unchanged: cache reads are still recorded and
+priced.
+
+```rust
+// axel-store
+impl Usage       { pub fn tokens(&self) -> i64 /* input + cache_write + output */; pub fn cache_read(&self) -> i64; }
+impl UsageTotals { pub fn tokens(&self) -> i64 /* input + cache_write + output */; pub fn cache_read(&self) -> i64; }
+impl Store {
+    pub fn usage_series(..) -> Result<Vec<i64>, Error>;   // buckets sum the headline, cache reads left out
+    pub fn session_usage_series(&self, session_id: &str, now: i64, bucket_secs: i64, buckets: usize) -> Result<Vec<i64>, Error>;   // the same, one session
+    pub const SERIES_SKEW_SECS: i64 = 60;   // both series count records up to this far past `now` in their last bucket (burst-stamped
+                                            // events run ahead of the clock); anything later is left out
+}
+// Every token chart (usage pane, thread controls, dashboard rows and tokens panel) reads these series.
+// axel-tui: ThreadRow and DashAgentRow tokens are the headline too, and gain pub cache_read: i64.
+// axel-tui: ThreadData, ManageData and manage::SessionRow gain pub cache_read: i64 beside tokens (the headline).
+//   Usage rows (agents, threads) are listed while tokens() + cache_read() > 0; their chart is drawn while tokens() > 0.
+// web pane: thread.cache_read, usage totals {tokens, cache_read, cost_usd, turns},
+//   controls cache_read and sessions[].cache_read.
+```
+
 ```rust
 mod undo {   // reverse a turn in the working tree; the index and HEAD are untouched
     pub fn files_of(c: &TurnChanges) -> Vec<&FileChange>;   // authored files, or all when none is marked

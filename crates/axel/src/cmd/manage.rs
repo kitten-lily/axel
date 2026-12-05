@@ -269,7 +269,7 @@ pub(super) fn load(store: &axel_store::Store, thread_id: &str, note: Option<Stri
     sessions.sort_by_key(|s| std::cmp::Reverse(s.started_at));
     let mut rows = Vec::new();
     let mut agent_names: Vec<String> = Vec::new();
-    let (mut tokens, mut cost, mut tool_calls, mut files) = (0i64, 0f64, 0i64, 0i64);
+    let (mut tokens, mut cache_read, mut cost, mut tool_calls, mut files) = (0i64, 0i64, 0f64, 0i64, 0i64);
     let mut spark = vec![0i64; SPARK_MINUTES];
     for s in &sessions {
         let agent = known.agents.get(&s.agent_pubkey);
@@ -280,7 +280,7 @@ pub(super) fn load(store: &axel_store::Store, thread_id: &str, note: Option<Stri
         for (total, sample) in spark.iter_mut().zip(&row.spark) {
             *total = total.saturating_add(*sample);
         }
-        (tokens, cost, tool_calls, files) = (tokens + row.tokens, cost + row.cost_usd, tool_calls + row.tool_calls, files + files_changed);
+        (tokens, cache_read, cost, tool_calls, files) = (tokens + row.tokens, cache_read + row.cache_read, cost + row.cost_usd, tool_calls + row.tool_calls, files + files_changed);
         // Every session counts toward the totals; only the roster's are listed.
         if roster.contains(&s.agent_pubkey) {
             if !agent_names.contains(&row.agent) && !agent.is_some_and(|a| a.archived_at.is_some()) {
@@ -304,6 +304,7 @@ pub(super) fn load(store: &axel_store::Store, thread_id: &str, note: Option<Stri
         sessions: rows,
         spark,
         tokens,
+        cache_read,
         cost_usd: cost,
         turns: count(turns.len()),
         tool_calls,
@@ -344,7 +345,7 @@ fn session_row(store: &axel_store::Store, known: &Known, turns: &[axel_store::Tu
     let agent = known.agents.get(&s.agent_pubkey);
     let name = agent.map(|a| a.name.clone()).unwrap_or_else(|| s.agent_pubkey.chars().take(8).collect());
     let usage = store.usage(&s.id)?;
-    let (tokens, cost_usd) = usage.map(|u| (u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens, u.cost_usd_est)).unwrap_or((0, 0.0));
+    let (tokens, cache_read, cost_usd) = usage.map(|u| (u.tokens(), u.cache_read(), u.cost_usd_est)).unwrap_or((0, 0, 0.0));
     let mine: Vec<_> = turns.iter().filter(|x| x.session_id == s.id).collect();
     let files = mine.iter().filter_map(|x| x.summary.changes.as_ref()).map(|c| count(c.files.len())).sum::<i64>();
     let host = (s.environment_id != known.local_env)
@@ -365,6 +366,7 @@ fn session_row(store: &axel_store::Store, known: &Known, turns: &[axel_store::Tu
         turns: count(mine.len()),
         tool_calls: mine.iter().map(|x| x.summary.tool_calls).sum(),
         tokens,
+        cache_read,
         cost_usd,
         context: known.contexts.get(&s.id).copied(),
         duration_secs: s.ended_at.unwrap_or(known.now) - s.started_at,
@@ -381,10 +383,9 @@ fn count(n: usize) -> i64 {
 /// Add the session's tokens of the last hour to `spark`, a bar a minute.
 fn add_to_spark(store: &axel_store::Store, session_id: &str, now: i64, spark: &mut [i64]) -> Result<()> {
     assert_eq!(spark.len(), SPARK_MINUTES);
-    let since = now - 60 * i64::try_from(SPARK_MINUTES).expect("a small constant");
-    for sample in store.usage_samples(Some(session_id), since)? {
-        let minute = usize::try_from((sample.at - since) / 60).unwrap_or(0).min(SPARK_MINUTES - 1);
-        spark[minute] = spark[minute].saturating_add(sample.input_tokens.saturating_add(sample.output_tokens));
+    // The headline's own series, cache writes included, so the chart adds up to the tokens.
+    for (slot, tokens) in spark.iter_mut().zip(store.session_usage_series(session_id, now, 60, SPARK_MINUTES)?) {
+        *slot = slot.saturating_add(tokens);
     }
     Ok(())
 }
@@ -449,6 +450,43 @@ mod tests {
         sums.sort();
         assert_eq!(sums, [17, 43]);
         assert_eq!(data.spark.iter().sum::<i64>(), 60);
+    }
+
+    #[test]
+    fn cache_reads_ride_beside_the_tokens_to_the_totals() {
+        let store = Store::open_memory().unwrap();
+        let owner = Keypair::generate();
+        let agent = Keypair::generate();
+        store.insert_agent(&NewAgent {
+            pubkey: agent.public().to_base58(), name: "atlas".into(), harness: Harness::Claude,
+            model: None, effort: None, skills: vec![], prompt: None, color: None, runtime_mode: RuntimeMode::default(),
+            auth_tag: Some(attest(&owner, &agent.public(), "").unwrap().to_tag()),
+            profile_id: None, device: None,
+        }).unwrap();
+        let thread = store.create_thread(&owner, "usage", "usage", None).unwrap();
+        let environment = store.local_environment().unwrap();
+        let deltas = [
+            axel_store::UsageDelta { input_tokens: 5, cache_write_tokens: 150_000, output_tokens: 30_000, cache_read_tokens: 4_000_000, ..Default::default() },
+            // Only read from the cache.
+            axel_store::UsageDelta { cache_read_tokens: 900_000, ..Default::default() },
+            // Only wrote to it: a headline, and a chart to match.
+            axel_store::UsageDelta { cache_write_tokens: 2_000, ..Default::default() },
+        ];
+        for delta in &deltas {
+            let session = store.start_session(&agent, &NewSession {
+                thread_id: thread.id.clone(), agent_pubkey: agent.public().to_base58(),
+                environment_id: environment.id.clone(), environment_label: environment.label.clone(),
+                project_repo_key: None, harness: Harness::Claude, runtime_mode: RuntimeMode::default(),
+                resumed_from: None, runtime: SessionRuntime::Managed,
+            }).unwrap();
+            store.add_usage(&agent, &session.id, delta, None).unwrap();
+        }
+        let data = load(&store, &thread.id, None).unwrap();
+        let mut rows: Vec<(i64, i64, i64)> = data.sessions.iter().map(|s| (s.tokens, s.cache_read, s.spark.iter().sum())).collect();
+        rows.sort();
+        assert_eq!(rows, [(0, 900_000, 0), (2_000, 0, 2_000), (180_005, 4_000_000, 180_005)], "each chart adds up to its headline");
+        assert_eq!((data.tokens, data.cache_read), (182_005, 4_900_000));
+        assert_eq!(data.spark.iter().sum::<i64>(), 182_005);
     }
 
     #[test]

@@ -174,6 +174,7 @@ mod tests {
                     sessions_total: 2,
                     sessions_live: 2,
                     tokens: 12_400,
+                    cache_read: 4_000_000,
                     spark: vec![1, 2, 5, 3, 8, 2, 1, 0, 4, 6],
                     updated_at: 4_000,
                     focus_session: Some("S1".into()),
@@ -193,6 +194,7 @@ mod tests {
                     thread_title: Some("Fix login".into()),
                     environment: "macbook".into(),
                     tokens: 12_400,
+                    cache_read: 4_000_000,
                     spark: vec![1, 2, 5, 3, 8, 2, 1, 0, 4, 6],
                     last_event_at: Some(4_000),
                     active_session_id: Some("S1".into()),
@@ -588,6 +590,21 @@ mod tests {
         assert!(t.contains("? Atlas: pick ORM"), "{t}");
         assert!(t.contains("scratch"), "{t}");
         assert!(t.contains("12k"), "{t}");
+        assert!(t.contains("in 310k  out 42k  write 0  cached 1.2M"), "{t}");
+    }
+
+    #[test]
+    fn a_wide_dashboard_shows_each_rows_cache_reads_apart() {
+        let mut term = Terminal::new(TestBackend::new(220, 40)).unwrap();
+        let d = dashboard();
+        term.draw(|f| super::dashboard_view::render(f, &d, 5_000)).unwrap();
+        let t = text(&term);
+        let fix_login = t.lines().find(|l| l.contains("Fix login") && l.contains("Atlas Nova")).unwrap();
+        assert!(fix_login.contains("12k") && fix_login.contains("4.0M cached"), "{t}");
+        let atlas = t.lines().find(|l| l.contains("Atlas") && l.contains("claude")).unwrap();
+        assert!(atlas.contains("4.0M cached"), "{t}");
+        let scratch = t.lines().find(|l| l.contains("Scratch ideas")).unwrap();
+        assert!(!scratch.contains("cached"), "none read, none shown: {t}");
     }
 
     #[test]

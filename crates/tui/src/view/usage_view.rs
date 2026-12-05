@@ -1,8 +1,10 @@
 //! The usage pane: what each agent spent, laid out for the room it has.
 //!
 //! One row per agent. Columns join as the pane widens, most needed first:
-//! the last 24 hours, a chart of the last hour, 24-hour estimated cost, then how full
-//! its context is. The chart takes what's left, up to a bar a minute (two
+//! the last 24 hours, a chart of the last hour, 24-hour estimated cost, how full
+//! its context is, then the 24 hours' cache reads. Token figures are the
+//! headline (input, cache writes and output); cache reads, which re-read the
+//! whole conversation on every call, stand apart, dimmed, as "cached". The chart takes what's left, up to a bar a minute (two
 //! to a cell, in braille), on one scale for every agent so their bars
 //! compare. Rows join as it grows taller: column labels, a line for
 //! everyone together, each harness's plan limits (how much of its five-hour
@@ -42,20 +44,23 @@ const PLAN_NAME_MAX: usize = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Col {
     Day,
+    /// The 24 hours' cache reads.
+    Cached,
     DayCost,
     Context,
     Spark,
 }
 
 /// The order columns join in as the pane widens.
-const BY_NEED: [Col; 4] = [Col::Day, Col::Spark, Col::DayCost, Col::Context];
+const BY_NEED: [Col; 5] = [Col::Day, Col::Spark, Col::DayCost, Col::Context, Col::Cached];
 /// The order they're shown in.
-const SHOWN: [Col; 4] = [Col::Day, Col::DayCost, Col::Context, Col::Spark];
+const SHOWN: [Col; 5] = [Col::Day, Col::Cached, Col::DayCost, Col::Context, Col::Spark];
 
 impl Col {
     fn label(self) -> &'static str {
         match self {
             Col::Day => "24h",
+            Col::Cached => t!("cached"),
             Col::DayCost => "~$ 24h",
             Col::Context => "ctx",
             Col::Spark => t!("last hour"),
@@ -66,6 +71,7 @@ impl Col {
     fn width(self) -> usize {
         match self {
             Col::Day => 6,
+            Col::Cached => 6,
             Col::DayCost => 7,
             Col::Context => 4,
             Col::Spark => SPARK_MIN,
@@ -75,11 +81,18 @@ impl Col {
 
 /// The columns that fit in `width` after a name of `name` columns, in the
 /// order shown, and the chart's width (0 when there's none): what's left,
-/// up to a bar a minute.
-fn columns(width: usize, name: usize) -> (Vec<Col>, usize) {
+/// up to a bar a minute. The cache reads (`cached`: someone read from the
+/// cache) take only room the chart, at its widest, leaves over.
+fn columns(width: usize, name: usize, cached: bool) -> (Vec<Col>, usize) {
     let mut used = name;
     let mut chosen = Vec::new();
     for c in BY_NEED {
+        if c == Col::Cached {
+            let chart_room = if chosen.contains(&Col::Spark) { SPARK_MINUTES / 2 - SPARK_MIN } else { 0 };
+            if !cached || used + chart_room + 1 + c.width() > width {
+                continue;
+            }
+        }
         if used + 1 + c.width() <= width {
             used += 1 + c.width();
             chosen.push(c);
@@ -137,6 +150,12 @@ fn summary(data: &UsageData, width: u16) -> Line<'static> {
                 spans.push(Span::styled(more, pct_style(pct)));
             }
         }
+        if data.last_hour.cache_read() > 0 {
+            let cached = format!(" · {}", t!("{n} cached", n = format_tokens(data.last_hour.cache_read())));
+            if Line::from(spans.clone()).width() + text_width(&cached) <= usize::from(width) {
+                spans.push(Span::styled(cached, theme::dim()));
+            }
+        }
         Line::from(spans)
     }
 }
@@ -152,7 +171,8 @@ fn lines(data: &UsageData, width: usize, rows: usize, tight: bool) -> Vec<Line<'
     let harnesses = data.limits.iter().filter(|_| !tight).map(|p| text_width(&p.harness));
     let longest = data.agents.iter().map(|a| text_width(&a.name)).chain(harnesses).max().unwrap_or(0);
     let name_w = longest.clamp(3, NAME_MAX).min(width.saturating_sub(7).max(3));
-    let (cols, spark_w) = columns(width, name_w);
+    let cached = data.agents.iter().any(|a| a.last_day.cache_read() > 0);
+    let (cols, spark_w) = columns(width, name_w, cached);
     let n = data.agents.len();
     let mut out = Vec::new();
     // Labels when there's a row to spare for them.
@@ -285,16 +305,22 @@ fn strip_and_all(out: &mut Vec<Line<'static>>, strip: Option<Line<'static>>, all
 fn thread_lines(out: &mut Vec<Line<'static>>, data: &UsageData, width: usize, left: usize) {
     assert!(left >= 3, "the caller leaves room for a gap, a label and a thread");
     out.push(Line::raw(""));
-    out.push(Line::styled(t!("threads · 24h"), theme::dim()));
     let left = left - 2;
     let money = width >= 24;
-    let title_w = width.saturating_sub(7 + if money { 8 } else { 0 }).max(4);
+    let cached = width >= 32 && data.threads.iter().any(|t| t.last_day.cache_read() > 0);
+    let title_w = width.saturating_sub(7 + if money { 8 } else { 0 } + if cached { 7 } else { 0 }).max(4);
+    // With the cache reads beside the tokens, the label names their column.
+    let label = if cached { format!("{} {}", pad_end(t!("threads · 24h"), title_w + 7), pad_start(t!("cached"), 6)) } else { t!("threads · 24h").to_string() };
+    out.push(Line::styled(label, theme::dim()));
     let fits = data.threads.len().min(left);
     for t in &data.threads[..fits] {
         let mut spans = vec![
             Span::raw(pad_end(&ellipsize(&t.title, title_w), title_w)),
             Span::styled(format!(" {:>6}", format_tokens(t.last_day.tokens())), theme::bold()),
         ];
+        if cached {
+            spans.push(Span::styled(format!(" {:>6}", format_tokens(t.last_day.cache_read())), theme::dim()));
+        }
         if money {
             spans.push(Span::styled(format!(" {:>7}", cost(t.last_day.cost_usd)), theme::dim()));
         }
@@ -481,6 +507,7 @@ fn agent_line(a: &AgentSpend, cols: &[Col], name_w: usize, spark_w: usize, spark
         }
         spans.push(match c {
             Col::Day => tokens(a.last_day.tokens(), true),
+            Col::Cached => Span::styled(format!(" {:>6}", if a.last_day.cache_read() == 0 { "·".to_string() } else { format_tokens(a.last_day.cache_read()) }), theme::dim()),
             Col::DayCost => Span::styled(format!(" {:>7}", cost(a.last_day.cost_usd)), theme::dim()),
             Col::Context => match a.context {
                 Some((used, size)) if size > 0 => {
@@ -705,6 +732,25 @@ mod tests {
     }
 
     #[test]
+    fn cache_reads_stand_apart_from_the_tokens() {
+        let mut d = data();
+        let reads = |t: &mut UsageTotals, n: i64| t.cache_read_tokens = n;
+        reads(&mut d.last_hour, 4_000_000);
+        reads(&mut d.agents[0].last_day, 4_000_000);
+        reads(&mut d.threads[0].last_day, 3_000_000);
+        // Only read from the cache: no headline, but still a row.
+        d.agents.push(AgentSpend { name: "fable".into(), last_day: UsageTotals { cache_read_tokens: 900_000, turns: 1, ..Default::default() }, spark: vec![0; 60], ..Default::default() });
+        assert_eq!(screen(40, 1, &d), vec!["12k 1h · ~$5.30 24h · 4.0M cached"], "the headline leaves them out");
+        let s = screen(90, 16, &d);
+        let row = |l: &str| l.trim_start_matches(['│', ' ']).to_string();
+        assert!(s.iter().any(|l| l.contains("24h cached")), "{s:?}");
+        assert!(s.iter().any(|l| row(l).starts_with("TERRA   310k   4.0M")), "{s:?}");
+        assert!(s.iter().any(|l| row(l).starts_with("FABLE      ·   900k")), "{s:?}");
+        assert!(s.iter().any(|l| l.contains("threads · 24h") && l.contains("cached")), "{s:?}");
+        assert!(s.iter().any(|l| l.contains("webhook retries") && l.contains("300k") && l.contains("3.0M")), "{s:?}");
+    }
+
+    #[test]
     fn one_line_names_the_fullest_window() {
         assert_eq!(screen(40, 1, &with_limits(data())), vec!["12k 1h · ~$5.30 24h · 5h 84%"]);
         assert_eq!(screen(22, 1, &with_limits(data())), vec!["12k 1h · ~$5.30 24h"], "when it fits");
@@ -718,8 +764,10 @@ mod tests {
 
     #[test]
     fn the_chart_takes_whats_left_up_to_a_bar_a_minute() {
-        assert_eq!(columns(200, 6).1, 30, "a bar a minute, two to a cell, no wider");
-        assert_eq!(columns(48, 5).1, 22, "otherwise all that's left");
+        assert_eq!(columns(200, 6, false).1, 30, "a bar a minute, two to a cell, no wider");
+        assert_eq!(columns(48, 5, false).1, 22, "otherwise all that's left");
+        assert_eq!(columns(48, 5, true), columns(48, 5, false), "the cache reads never squeeze the chart");
+        assert!(columns(200, 6, true).0.contains(&Col::Cached) && !columns(200, 6, false).0.contains(&Col::Cached), "and show only when there are some");
     }
 
     #[test]

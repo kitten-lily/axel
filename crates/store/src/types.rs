@@ -1092,6 +1092,19 @@ pub struct Usage {
     pub updated_at: i64,
 }
 
+impl Usage {
+    /// The headline: input, cache writes and output. Cache reads, which
+    /// re-read the whole conversation on every call, are [`Usage::cache_read`].
+    pub fn tokens(&self) -> i64 {
+        self.input_tokens + self.cache_write_tokens + self.output_tokens
+    }
+
+    /// Tokens read back from the prompt cache, shown beside the headline.
+    pub fn cache_read(&self) -> i64 {
+        self.cache_read_tokens
+    }
+}
+
 /// What one [`crate::Store::add_usage`] call adds.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UsageDelta {
@@ -1132,9 +1145,16 @@ pub struct UsageTotals {
 }
 
 impl UsageTotals {
-    /// Every token the model processed: input (cached or not) and output.
+    /// The headline: input, cache writes and output. Cache reads, which
+    /// re-read the whole conversation on every call, are
+    /// [`UsageTotals::cache_read`].
     pub fn tokens(&self) -> i64 {
-        self.input_tokens + self.output_tokens + self.cache_read_tokens + self.cache_write_tokens
+        self.input_tokens + self.cache_write_tokens + self.output_tokens
+    }
+
+    /// Tokens read back from the prompt cache, shown beside the headline.
+    pub fn cache_read(&self) -> i64 {
+        self.cache_read_tokens
     }
 }
 

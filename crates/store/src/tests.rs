@@ -2951,11 +2951,8 @@ fn usage_is_kept_per_agent_over_the_last_hour_day_and_ever() {
     assert_eq!(terra_u.total.turns, 3);
     assert_eq!(terra_u.total.reasoning_tokens, 3);
     assert!((terra_u.total.cost_usd - 7.0).abs() < 1e-9);
-    assert_eq!(
-        terra_u.last_hour.tokens(),
-        100 + 1 + 10,
-        "input, output and cache reads"
-    );
+    assert_eq!(terra_u.last_hour.tokens(), 100 + 1, "input and output; cache reads stand apart");
+    assert_eq!(terra_u.last_hour.cache_read(), 10);
 
     let by_thread = s.usage_by_thread(now, 10).unwrap();
     let t_u = by_thread.iter().find(|u| u.key == t.id).unwrap();
@@ -2968,11 +2965,11 @@ fn usage_is_kept_per_agent_over_the_last_hour_day_and_ever() {
     // An hour in four 15-minute slices: terra's 30-minute-old turn and opus's.
     assert_eq!(
         s.usage_series(Some(&pk(&terra)), None, now, 900, 4).unwrap(),
-        vec![0, 0, 111, 0]
+        vec![0, 0, 101, 0]
     );
     assert_eq!(
         s.usage_series(None, None, now, 900, 4).unwrap(),
-        vec![0, 0, 111, 18]
+        vec![0, 0, 101, 8]
     );
 
     // One thread alone: terra's spend on the other thread stays out.
@@ -2983,7 +2980,7 @@ fn usage_is_kept_per_agent_over_the_last_hour_day_and_ever() {
     let on_other = s.usage_by_agent(now, Some(&other.id)).unwrap();
     assert_eq!(on_other.len(), 1, "opus never spent on the other thread");
     assert_eq!(on_other[0].total.input_tokens, 400);
-    assert_eq!(s.usage_series(None, Some(&t.id), now, 900, 4).unwrap(), vec![0, 0, 111, 18]);
+    assert_eq!(s.usage_series(None, Some(&t.id), now, 900, 4).unwrap(), vec![0, 0, 101, 8]);
     assert_eq!(s.usage_series(None, Some(&other.id), now, 900, 4).unwrap(), vec![0; 4]);
 
     // The log is a projection: rebuilt, it holds the same.
@@ -3130,7 +3127,7 @@ fn native_usage_replaces_estimates_without_mutating_history_or_double_counting()
     assert_eq!(s.agent_spend_since(&pk(&owner),now-50).unwrap(),0.0,"budget window uses call timestamps, not lifetime session cost");
     assert_eq!(s.agent_spend_since(&pk(&owner),now-200).unwrap(),0.25);
     assert_eq!(s.usage_by_agent(now, None).unwrap()[0].last_day.cost_usd,0.25);
-    assert_eq!(s.usage_series(None,None,now,60,60).unwrap().iter().sum::<i64>(),210);
+    assert_eq!(s.usage_series(None,None,now,60,60).unwrap().iter().sum::<i64>(),10,"cache reads stay out of the chart");
     assert_eq!(s.conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_,i64>(0)).unwrap(),raw+1);
     s.rebuild_projections().unwrap();
     assert_eq!(s.usage(&session.id).unwrap().unwrap().cost_usd_est,0.25,"native cache survives projection replay");
@@ -3596,4 +3593,64 @@ fn item_writes_wait_for_another_connections_write_instead_of_failing() {
     let stored = items.iter().find(|i| i.id == reply.id).unwrap();
     assert_eq!((stored.status, stored.content["text"].as_str()), (Some(ItemStatus::Completed), Some("Hello, world.")));
     assert_eq!(items.len(), 3);
+}
+
+#[test]
+fn cache_reads_stand_beside_the_headline_and_cache_writes_count_in_it() {
+    let s = store();
+    let owner = Keypair::generate();
+    let t = s.create_thread(&owner, "t", "i", None).unwrap();
+    let session = s.start_session(&owner, &new_session(&t.id, &owner, "mac")).unwrap();
+    let delta = UsageDelta { input_tokens: 5, cache_write_tokens: 150_000, output_tokens: 30_000, cache_read_tokens: 4_000_000, turns: 1, ..Default::default() };
+    s.add_usage(&owner, &session.id, &delta, None).unwrap();
+    let now = crate::now();
+
+    let usage = s.usage(&session.id).unwrap().unwrap();
+    assert_eq!((usage.tokens(), usage.cache_read()), (180_005, 4_000_000));
+    let by_agent = s.usage_by_agent(now, None).unwrap();
+    assert_eq!((by_agent[0].last_hour.tokens(), by_agent[0].last_hour.cache_read()), (180_005, 4_000_000));
+    // The bucket holds the cache writes, so the chart adds up to the headline.
+    // Events written in one burst may be stamped a little after `now`: still the last bucket.
+    assert_eq!(s.usage_series(None, None, now, 60, 2).unwrap(), vec![0, 180_005]);
+    assert_eq!(s.session_usage_series(&session.id, now, 60, 2).unwrap(), vec![0, 180_005]);
+    assert_eq!(s.session_usage_series("another", now, 60, 2).unwrap(), vec![0, 0]);
+}
+
+#[test]
+fn spend_that_only_read_the_cache_has_no_headline_but_keeps_its_reads() {
+    let s = store();
+    let owner = Keypair::generate();
+    let t = s.create_thread(&owner, "t", "i", None).unwrap();
+    let session = s.start_session(&owner, &new_session(&t.id, &owner, "mac")).unwrap();
+    s.add_usage(&owner, &session.id, &UsageDelta { cache_read_tokens: 900_000, turns: 1, ..Default::default() }, None).unwrap();
+    let now = crate::now();
+
+    let by_agent = s.usage_by_agent(now, None).unwrap();
+    assert_eq!(by_agent.len(), 1, "the agent is still listed");
+    assert_eq!((by_agent[0].last_day.tokens(), by_agent[0].last_day.cache_read()), (0, 900_000));
+    assert_eq!(s.usage_series(None, None, now, 60, 2).unwrap(), vec![0, 0]);
+    assert_eq!(s.thread_usage(&t.id).unwrap().cache_read(), 900_000);
+}
+
+#[test]
+fn series_allow_a_little_clock_skew_and_no_more() {
+    let s = store();
+    let owner = Keypair::generate();
+    let t = s.create_thread(&owner, "t", "i", None).unwrap();
+    let session = s.start_session(&owner, &new_session(&t.id, &owner, "mac")).unwrap();
+    let now = 1_900_000_000;
+    let spend = |at: i64, input: i64| {
+        let env = EnvelopeBuilder::new(kind::USAGE, format!(r#"{{"input": {input}, "turns": 1}}"#))
+            .thread(&t.id)
+            .tag(vec!["s".into(), session.id.clone()])
+            .created_at(at as u64)
+            .sign(&owner)
+            .unwrap();
+        assert!(s.append(&env).unwrap().projected);
+    };
+    spend(now + 30, 7);
+    spend(now + Store::SERIES_SKEW_SECS, 11);
+    spend(now + 3 * 86_400, 1_000);
+    assert_eq!(s.usage_series(None, None, now, 60, 3).unwrap(), vec![0, 0, 18], "just ahead of now: the last bucket");
+    assert_eq!(s.session_usage_series(&session.id, now, 60, 3).unwrap(), vec![0, 0, 18], "days ahead: left out");
 }
