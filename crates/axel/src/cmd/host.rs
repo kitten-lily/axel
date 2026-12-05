@@ -1245,7 +1245,15 @@ struct Carry {
 fn start_remote(ctx: &Ctx, host: &Environment, thread_id: &str, agent_name: &str, prompt: &str, files: &[PathBuf], carry: Option<Carry>) -> Result<String> {
     let thread = ctx.store.get_thread(thread_id)?.with_context(|| t!("no thread {id}", id = thread_id))?;
     let agent = ctx.store.agent_by_name(agent_name)?.with_context(|| t!("no agent named {name}", name = format!("{agent_name:?}")))?;
-    super::policy::check_summon(ctx, &agent.pubkey).with_context(|| t!("refusing to launch {name}", name = agent.name))?;
+    let (parent, _) = super::policy::check_summon(ctx, &agent.pubkey, axel_store::SummonDestination::Existing(thread_id))
+        .with_context(|| t!("refusing to launch {name}", name = agent.name))?;
+    // Remote jobs don't carry session links. Keep the existing re-entry
+    // restriction for these jobs so relaunching on a host can't reset depth.
+    if let Some(parent) = parent
+        && ctx.store.summon_chain(&parent)?.contains(&agent.pubkey)
+    {
+        bail!("{}", t!("{name} already appears in the summon chain; launch locally to keep its ancestry", name = agent.name));
+    }
     if super::claude_profile::ClaudeProfile::load(&agent.pubkey)?.is_some() {
         bail!("{}", t!("{name} has a machine-local Claude config directory and must run locally", name = agent.name));
     }
@@ -1337,7 +1345,13 @@ const DELEGATION_CLOCK_SKEW_SECS: u64 = 300;
 /// else the thread's project.  None for a thread without a project.
 fn send_workspace(ctx: &Ctx, host: &Environment, thread: &axel_store::Thread, agent_name: &str, carry: Option<&Carry>) -> Result<Option<JobWorkspace>> {
     let moved_from = carry.and_then(|c| c.work_dir.clone()).filter(|d| d.join(".git").exists() || git(d, &["rev-parse", "--git-dir"]).is_ok());
-    let Some(dir) = moved_from.or(local_project_dir(ctx, &thread.id)?) else { return Ok(None) };
+    let dir = if let Some(dir) = moved_from {
+        dir
+    } else if let Some((dir, _)) = launch::existing_project_dir(ctx, &thread.id, true)? {
+        dir
+    } else {
+        return Ok(None);
+    };
     if git(&dir, &["rev-parse", "--git-dir"]).is_err() {
         bail!("{}", t!("{path} isn't a git repository; remote agents need git to carry the code", path = dir.display()));
     }
@@ -2031,6 +2045,39 @@ pub fn snapshot_commit(dir: &Path, message: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_remote_job_refuses_self_reentry_on_an_empty_thread() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = Ctx {
+            store: axel_store::Store::open_memory().unwrap(),
+            keystore: axel_identity::Keystore::open_at(temp.path().join("keys.json"), false).unwrap(),
+            rex: None,
+        };
+        let owner = ctx.owner().unwrap();
+        let key = axel_identity::Keypair::generate();
+        let pubkey = key.public().to_base58();
+        let agent = ctx.store.insert_agent(&axel_store::NewAgent {
+            pubkey: pubkey.clone(), name: "atlas".into(), ..Default::default()
+        }).unwrap();
+        let origin = ctx.store.create_thread(&owner, "origin", "origin", None).unwrap();
+        let destination = ctx.store.create_thread(&owner, "destination", "destination", None).unwrap();
+        let environment = ctx.store.local_environment().unwrap();
+        let parent = ctx.store.start_session(&key, &axel_store::NewSession {
+            thread_id: origin.id,
+            agent_pubkey: pubkey.clone(),
+            environment_id: environment.id.clone(),
+            environment_label: environment.label.clone(),
+            project_repo_key: None,
+            harness: agent.harness,
+            runtime_mode: agent.runtime_mode,
+            runtime: axel_store::SessionRuntime::Managed,
+            resumed_from: None,
+        }).unwrap();
+        let _caller = super::super::policy::act_as(&pubkey, Some(&parent.id));
+        let error = start_remote(&ctx, &environment, &destination.id, &agent.name, "new task", &[], None).unwrap_err();
+        assert!(error.to_string().contains("launch locally to keep its ancestry"), "{error:#}");
+    }
 
     #[test]
     fn skills_linked_in_from_a_home_repo_copy_as_their_files() {

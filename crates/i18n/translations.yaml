@@ -921,8 +921,8 @@
   zh-Hans: "此话题没有可恢复的会话"
 "the last session has no harness session id yet; starting fresh on the same thread":
   zh-Hans: "上一个会话还没有 harness 会话 ID；将在同一话题上重新开始"
-"not a git repository":
-  zh-Hans: "不是 git 仓库"
+"choose an agent to start with --agent":
+  zh-Hans: "请用 --agent 选择要启动的智能体"
 "attached {path} to {title}":
   zh-Hans: "已将 {path} 关联到「{title}」"
 "the thread vanished":
@@ -1238,12 +1238,16 @@
   zh-Hans: "启动会话宿主"
 "workspace directory does not exist: {path}":
   zh-Hans: "工作区目录不存在：{path}"
+"the recorded worktree for {thread} is missing: {path}":
+  zh-Hans: "话题 {thread} 记录的 worktree 不存在：{path}"
 "agent {key} not found":
   zh-Hans: "找不到智能体 {key}"
 "refusing to launch {name}: its key is missing from the keystore":
   zh-Hans: "拒绝启动 {name}：密钥库中没有它的密钥"
 "refusing to launch {name}":
   zh-Hans: "拒绝启动 {name}"
+"{name} already appears in the summon chain; launch locally to keep its ancestry":
+  zh-Hans: "{name} 已在召唤链中；请在本机启动以保留其会话关系"
 "preparing Claude Code config at {path}":
   zh-Hans: "在 {path} 准备 Claude Code 配置"
 "could not prepare Claude Code config for {path}: {error}":

@@ -549,9 +549,9 @@ pub enum ThreadCommand {
     New {
         /// What we're building (the intent; also the first prompt).
         title: Vec<String>,
-        /// Agent name.
-        #[arg(long)]
-        agent: String,
+        /// Agent to start. Ignored with --no-launch.
+        #[arg(long, required_unless_present = "no_launch")]
+        agent: Option<String>,
         /// Project directories (repeatable). None = scratch thread. Default: current directory.
         #[arg(long = "project", value_name = "DIR")]
         projects: Vec<std::path::PathBuf>,
@@ -561,7 +561,7 @@ pub enum ThreadCommand {
         /// Work in a new git worktree on this branch (default: axel/<slug>).
         #[arg(long, value_name = "BRANCH", num_args = 0..=1, default_missing_value = "")]
         worktree: Option<String>,
-        /// Record the thread without starting the harness.
+        /// Prepare and record the workspace without starting a session.
         #[arg(long)]
         no_launch: bool,
         /// managed (default when the ACP adapter is installed) or pane.

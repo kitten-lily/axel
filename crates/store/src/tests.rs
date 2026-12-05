@@ -2482,10 +2482,10 @@ fn summons_check_reach_cycles_depth_mode_and_budget() {
     let sa = s.start_session(&alice, &alice_s).unwrap();
 
     // The owner may always summon (within budget).
-    assert_eq!(s.check_summon(None, &pk(&bob), 0).unwrap(), SummonCheck::Allowed { parent: None, mode_cap: None });
+    assert_eq!(s.check_summon(None, &pk(&bob), 0, SummonDestination::Fresh).unwrap(), SummonCheck::Allowed { parent: None, mode_cap: None });
     // alice reaches nobody by default.
     assert_eq!(
-        s.check_summon(Some(&sa.id), &pk(&bob), 0).unwrap(),
+        s.check_summon(Some(&sa.id), &pk(&bob), 0, SummonDestination::Existing(&t.id)).unwrap(),
         SummonCheck::Refused(Refusal::NotReachable { from: pk(&alice), to: pk(&bob) })
     );
     let mut ap = s.agent_policy(&pk(&alice)).unwrap();
@@ -2493,7 +2493,7 @@ fn summons_check_reach_cycles_depth_mode_and_budget() {
     s.set_agent_policy(&pk(&alice), &ap).unwrap();
     // Now allowed, capped at alice's session mode.
     assert_eq!(
-        s.check_summon(Some(&sa.id), &pk(&bob), 0).unwrap(),
+        s.check_summon(Some(&sa.id), &pk(&bob), 0, SummonDestination::Existing(&t.id)).unwrap(),
         SummonCheck::Allowed { parent: Some(sa.id.clone()), mode_cap: Some(RuntimeMode::Edits) }
     );
     let sb = s.start_session(&bob, &new_session(&t.id, &bob, "local")).unwrap();
@@ -2502,11 +2502,11 @@ fn summons_check_reach_cycles_depth_mode_and_budget() {
 
     // bob → alice is a loop even when bob may reach alice; so is bob → bob.
     s.set_agent_policy(&pk(&bob), &AgentPolicy { reach: Reach::Anyone, budget: Budget { max_depth: 1, ..Default::default() } }).unwrap();
-    assert!(matches!(s.check_summon(Some(&sb.id), &pk(&alice), 0).unwrap(), SummonCheck::Refused(Refusal::Cycle { .. })));
-    assert!(matches!(s.check_summon(Some(&sb.id), &pk(&bob), 0).unwrap(), SummonCheck::Refused(Refusal::Cycle { .. })));
+    assert!(matches!(s.check_summon(Some(&sb.id), &pk(&alice), 0, SummonDestination::Existing(&t.id)).unwrap(), SummonCheck::Refused(Refusal::Cycle { .. })));
+    assert!(matches!(s.check_summon(Some(&sb.id), &pk(&bob), 0, SummonDestination::Existing(&t.id)).unwrap(), SummonCheck::Refused(Refusal::Cycle { .. })));
     // bob (depth 1, max 1) can't go deeper.
     assert_eq!(
-        s.check_summon(Some(&sb.id), &pk(&carol), 0).unwrap(),
+        s.check_summon(Some(&sb.id), &pk(&carol), 0, SummonDestination::Existing(&t.id)).unwrap(),
         SummonCheck::Refused(Refusal::TooDeep { agent: pk(&bob), depth: 2, max: 1 })
     );
 
@@ -2515,10 +2515,71 @@ fn summons_check_reach_cycles_depth_mode_and_budget() {
     s.add_usage(&carol, &sc.id, &UsageDelta { input_tokens: 10, cost_usd_est: 1.2, ..Default::default() }, None).unwrap();
     s.set_agent_policy(&pk(&carol), &AgentPolicy { budget: Budget { spend: SpendLimit::DailyUsd(1.0), ..Default::default() }, ..Default::default() }).unwrap();
     assert!((s.agent_spend_since(&pk(&carol), 0).unwrap() - 1.2).abs() < 1e-9);
-    assert!(matches!(s.check_summon(None, &pk(&carol), 0).unwrap(), SummonCheck::Refused(Refusal::OverBudget { .. })));
+    assert!(matches!(s.check_summon(None, &pk(&carol), 0, SummonDestination::Fresh).unwrap(), SummonCheck::Refused(Refusal::OverBudget { .. })));
     // Usage from before the day started doesn't count.
     assert_eq!(s.agent_spend_since(&pk(&carol), i64::MAX).unwrap(), 0.0);
-    assert!(matches!(s.check_summon(None, &pk(&carol), i64::MAX).unwrap(), SummonCheck::Allowed { .. }));
+    assert!(matches!(s.check_summon(None, &pk(&carol), i64::MAX, SummonDestination::Fresh).unwrap(), SummonCheck::Allowed { .. }));
+}
+
+#[test]
+fn summons_across_threads_keep_policy_and_check_destination_ancestors() {
+    let s = store();
+    let owner = Keypair::generate();
+    let (alice, bob) = (Keypair::generate(), Keypair::generate());
+    s.insert_agent(&agent_spec("alice", &alice, Some(&owner))).unwrap();
+    s.insert_agent(&agent_spec("bob", &bob, Some(&owner))).unwrap();
+    let first = s.create_thread(&owner, "First", "first", None).unwrap();
+    let second = s.create_thread(&owner, "Second", "second", None).unwrap();
+    let mut origin = new_session(&first.id, &alice, "local");
+    origin.runtime_mode = RuntimeMode::Edits;
+    let a = s.start_session(&alice, &origin).unwrap();
+
+    let mut policy = s.agent_policy(&pk(&alice)).unwrap();
+    policy.budget.max_depth = 1;
+    s.set_agent_policy(&pk(&alice), &policy).unwrap();
+    for destination in [SummonDestination::Fresh, SummonDestination::Existing(&second.id)] {
+        assert_eq!(
+            s.check_summon(Some(&a.id), &pk(&alice), 0, destination).unwrap(),
+            SummonCheck::Allowed { parent: Some(a.id.clone()), mode_cap: Some(RuntimeMode::Edits) }
+        );
+    }
+    let child = s.start_session(&alice, &new_session(&second.id, &alice, "local")).unwrap();
+    assert_eq!(s.link_session(&child.id, &a.id).unwrap(), 1);
+    assert!(matches!(
+        s.check_summon(Some(&child.id), &pk(&alice), 0, SummonDestination::Fresh).unwrap(),
+        SummonCheck::Refused(Refusal::TooDeep { depth: 2, max: 1, .. })
+    ));
+
+    let occupied = s.create_thread(&owner, "Occupied", "occupied", None).unwrap();
+    s.start_session(&bob, &new_session(&occupied.id, &bob, "local")).unwrap();
+    assert_eq!(
+        s.check_summon(Some(&a.id), &pk(&alice), 0, SummonDestination::Existing(&occupied.id)).unwrap(),
+        SummonCheck::Refused(Refusal::NotReachable { from: pk(&alice), to: pk(&alice) })
+    );
+    assert!(matches!(
+        s.check_summon(Some(&a.id), &pk(&alice), 0, SummonDestination::Existing(&second.id)).unwrap(),
+        SummonCheck::Allowed { .. }
+    ));
+
+    let b = s.start_session(&bob, &new_session(&second.id, &bob, "local")).unwrap();
+    s.link_session(&b.id, &a.id).unwrap();
+    s.set_agent_policy(&pk(&bob), &AgentPolicy { reach: Reach::Anyone, ..Default::default() }).unwrap();
+    assert_eq!(
+        s.check_summon(Some(&b.id), &pk(&alice), 0, SummonDestination::Existing(&first.id)).unwrap(),
+        SummonCheck::Refused(Refusal::Cycle { chain: vec![pk(&alice)], to: pk(&alice) })
+    );
+    assert!(matches!(
+        s.check_summon(Some(&b.id), &pk(&alice), 0, SummonDestination::Existing(&second.id)).unwrap(),
+        SummonCheck::Allowed { .. }
+    ));
+
+    policy.budget.spend = SpendLimit::DailyUsd(1.0);
+    s.set_agent_policy(&pk(&alice), &policy).unwrap();
+    s.add_usage(&alice, &a.id, &UsageDelta { cost_usd_est: 1.2, ..Default::default() }, None).unwrap();
+    assert!(matches!(
+        s.check_summon(Some(&a.id), &pk(&alice), 0, SummonDestination::Fresh).unwrap(),
+        SummonCheck::Refused(Refusal::OverBudget { .. })
+    ));
 }
 
 // ---------------------------------------------------------------- remote hosts

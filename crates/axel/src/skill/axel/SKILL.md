@@ -169,7 +169,7 @@ starts a session. A refusal names the exact command that would allow it:
 |---|---|---|
 | `nova may not message atlas; allow it with axel agent edit …` | You have no reach to that agent, and the owner couldn't be asked. | Tell the owner what you wanted and quote the command. Don't look for another way in. |
 | `The owner didn't allow nova to message atlas.` | `send` asked the owner, who said no. | Carry on without it, or tell the owner why you needed it. Don't try another way. |
-| `… is already in this summon chain …` | Summoning it would form a loop. | Do the work yourself, or ask the owner. |
+| `… is already in this summon chain …` | The agent already appears in the summon chain on this thread. | Do the work yourself, or ask the owner. |
 | `the summon chain would reach depth N …` | Too many agents summoned in a row. | Do the work yourself, or ask the owner. |
 | `… reached its $X daily budget …` | That agent has spent its budget for today. | Tell the owner. |
 | Your harness waits, or says a usage limit is hit | The owner's plan window is used up (`axel usage` shows the windows and when each resets). | Stop and say so; don't retry in a loop. |

@@ -381,7 +381,8 @@ fn resolve_agents(ctx: &Ctx, names: &[String]) -> Result<Vec<Worker>> {
                 agent.device.is_none(),
                 "{name} is remote; this pilot needs local agents"
             );
-            super::policy::check_summon(ctx, &agent.pubkey)?;
+            // Each run creates a fresh thread for its workers.
+            super::policy::check_summon(ctx, &agent.pubkey, axel_store::SummonDestination::Fresh)?;
             ctx.agent_signer(&agent.pubkey, None)?;
             let adapter = axel_acp::adapter_command(&agent.harness);
             ensure!(

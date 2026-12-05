@@ -127,8 +127,8 @@ fn reach_granted(pubkey: &str) -> bool {
 }
 
 /// Check that a new session of `target` may start, from whoever is asking.
-pub fn check_summon(ctx: &Ctx, target: &str) -> Result<(Option<String>, Option<axel_store::RuntimeMode>)> {
-    match ctx.store.check_summon_with(caller_session().as_deref(), target, local_day_start(), reach_granted(target))? {
+pub fn check_summon(ctx: &Ctx, target: &str, destination: axel_store::SummonDestination<'_>) -> Result<(Option<String>, Option<axel_store::RuntimeMode>)> {
+    match ctx.store.check_summon_with(caller_session().as_deref(), target, local_day_start(), reach_granted(target), destination)? {
         SummonCheck::Allowed { parent, mode_cap } => Ok((parent, mode_cap)),
         SummonCheck::Refused(r) => bail!("{}", describe(ctx, &r)),
     }

@@ -63,7 +63,7 @@ pub use team::{
     is_valid_team_name,
 };
 pub use policy::{
-    AgentPolicy, Budget, DEFAULT_MAX_DEPTH, EffectiveReach, Reach, Refusal, SpendLimit, SummonCheck, TeamReachPart,
+    AgentPolicy, Budget, DEFAULT_MAX_DEPTH, EffectiveReach, Reach, Refusal, SpendLimit, SummonCheck, SummonDestination, TeamReachPart,
     local_day_start, narrower,
 };
 pub use guard::{SCHEMA_BACKUPS_KEPT_MAX, schema_backup_path};

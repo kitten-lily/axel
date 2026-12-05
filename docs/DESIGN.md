@@ -279,6 +279,11 @@ $ axel                               # in any Rex terminal
    blocked or unread, otherwise on the launcher. A Rex `init.lua` action
    (`rex do axel`) can bind this to a key.
 
+`thread new --no-launch` prepares and records the workspace without starting a
+session. A later `thread spawn` or `thread resume` uses that recorded worktree
+regardless of the current directory. If the recorded worktree is missing, the
+launch fails and names its path.
+
 ## Web panes (RFD 0007)
 
 Experimental, and off until `axel panes web` turns it on: a thread view's
@@ -1008,6 +1013,13 @@ thread view (TUI, any pane) ──unix socket──▶ axel session host <id> �
   delivered as any message; tagged `reply`; never summons). The asker reads it framed as
   an answer the owner has already seen. A turn a reply started returns nothing, so
   agents can't ping-pong.
+- **Summon loops**: a target is a loop if it already appears in the caller's
+  ancestry on the destination thread. An agent can start a fresh thread for
+  itself, start a session on an empty thread, or join a thread it has already
+  worked on, subject to the loop check. Parent links cross threads, so the caller
+  still supplies the depth and runtime-mode limits and
+  the target still needs budget. Remote jobs do not carry session links and
+  continue to refuse re-entry by an agent already in the chain.
 - **Asking for reach**: when `send` is refused only because the sender may not reach a
   recipient, Axel's MCP server asks the owner by MCP elicitation (one choice: allow this
   message, always allow, don't allow). The Claude adapter answers Claude's `elicitation`

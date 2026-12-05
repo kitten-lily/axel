@@ -415,7 +415,14 @@ impl Store {
     pub fn unsigned_teams(&self, owner: &str) -> Result<Vec<Team>, Error>; // what the next publish signs
     pub fn effective_reach(&self, pubkey: &str) -> Result<EffectiveReach, Error>;
     pub fn may_reach(&self, from: &str, to: &str) -> Result<bool, Error>;  // check_summon uses it
+    // Only ancestors on the destination thread count as loops. Self-launch bypasses
+    // reach on fresh or empty threads, or when the agent has a session there.
+    // Parent, depth, spend and mode cap still apply.
+    pub fn check_summon(&self, caller: Option<&str>, target: &str, day_start: i64, destination: SummonDestination<'_>) -> Result<SummonCheck, Error>;
+    pub fn check_summon_with(&self, caller: Option<&str>, target: &str, day_start: i64, reach_granted: bool, destination: SummonDestination<'_>) -> Result<SummonCheck, Error>;
 }
+
+pub enum SummonDestination<'a> { Fresh, Existing(&'a str) }
 
 // Reach gains two values; the list is agents allowed on top. Serialized {"kind":"team","agents":[…]}.
 pub enum Reach { Nobody, Anyone, Only(Vec<String>), Team(Vec<String>), Lead(Vec<String>) }
