@@ -76,6 +76,7 @@ pub fn run_compose(deps: Deps, thread_id: &str, fit: &dyn Fn(u16, u16), on_quest
             let size = terminal.size()?;
             v.set_composer_width(size.width);
             v.refresh_menus(deps.store);
+            v.before_draw();
             let want = desired_height(&v, size.width);
             if let Some(ask) = pane.next(want, size.height, Instant::now()) {
                 fit(ask, size.height);

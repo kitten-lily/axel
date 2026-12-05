@@ -751,8 +751,9 @@ pub fn dispatch_pinned(text: &str, data: &ThreadData, pin: Option<&ComposerTarge
 // deleted tracked paths and paths that resolve outside the root are dropped; at most
 // `files::CAP` paths are read. Off for remote recipients and when no live local
 // managed session receives the draft, or its host replies Error to `Workspace`. A
-// recipient change drops the menu and any listing in flight; a listing that arrives
-// while the menu is open is held until it closes. Ctrl+G searches file names; Tab on a path-shaped word (`./`,
+// recipient change drops the menu and any listing in flight. A listing that arrives
+// is taken in by `ThreadView::before_draw` (called right before drawing, never before
+// a key), so keys act on the rows on screen. Ctrl+G searches file names; Tab on a path-shaped word (`./`,
 // `../`, `~/`, or a `/` after its first character) completes it. A pick removes the
 // word and adds the canonical absolute path to `ThreadView::attachments`.
 // `completion::{nav, Nav}` is the shared ↑↓/Tab/Enter/Esc handling of the slash,

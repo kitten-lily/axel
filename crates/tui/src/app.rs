@@ -671,6 +671,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, deps: &Deps, owner_pk: &s
         if let Some(thread) = app.thread.as_mut() {
             thread.set_composer_width(size.width);
             thread.refresh_menus(app.deps.store);
+            thread.before_draw();
         }
         app.dashboard.compact =
             view::dashboard_view::mode_for(ratatui::layout::Rect::new(0, 0, size.width, size.height))

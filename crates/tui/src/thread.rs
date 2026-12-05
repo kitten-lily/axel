@@ -1144,6 +1144,12 @@ impl ThreadView {
         self.files.refresh(store, local, &self.composer);
     }
 
+    /// Take in what the menus received since the last draw; call right
+    /// before drawing, so keys act on what is on screen.
+    pub(crate) fn before_draw(&mut self) {
+        self.files.show_incoming(&self.composer);
+    }
+
     /// Who the composer's text would reach (see [`target_label`]).
     pub fn target(&self) -> Option<String> {
         if self.editing.is_some() {

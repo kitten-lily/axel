@@ -73,8 +73,9 @@ pub(crate) struct FileMenu {
     /// The recipient session whose launch directory is listed.
     session: Option<String>,
     listing: Option<Arc<Listing>>,
-    /// A listing that arrived while the list was open: it waits until the
-    /// list closes, so the rows on screen are the ones a key picks from.
+    /// A listing that has arrived but is not on screen yet: it is taken in
+    /// just before a draw ([`Self::show_incoming`]), never just before a key,
+    /// so a key always acts on the rows the owner saw.
     incoming: Option<Arc<Listing>>,
     /// The recipient's host cannot report its launch directory.
     unsupported: bool,
@@ -135,11 +136,7 @@ impl FileMenu {
             return;
         }
         let Some(id) = &self.session else { return };
-        // An open list keeps the files it shows; it only waits for its first.
-        let wanted = match self.opened {
-            Some(_) => self.listing.is_none(),
-            None => path_shaped(&input.word_at_cursor().2),
-        };
+        let wanted = self.opened.is_some() || path_shaped(&input.word_at_cursor().2);
         let now = Instant::now();
         if !wanted || self.pending.is_some() || self.refresh_after.is_some_and(|at| now < at) {
             return;
@@ -174,10 +171,19 @@ impl FileMenu {
     }
 
     fn take_listing(&mut self, listing: Arc<Listing>) {
-        if self.opened.is_some() && self.listing.is_some() {
-            self.incoming = Some(listing);
-        } else {
-            self.listing = Some(listing);
+        self.incoming = Some(listing);
+    }
+
+    /// Put a listing that has arrived on screen; call right before drawing.
+    /// The picked file stays picked when it is still among the matches.
+    pub(crate) fn show_incoming(&mut self, input: &TextInput) {
+        let Some(listing) = self.incoming.take() else { return };
+        let picked = self.listing.as_ref().zip(self.shown.get(self.selected)).map(|(old, &i)| old.files[i].clone());
+        self.listing = Some(listing);
+        self.shown_for = None;
+        self.update(input);
+        if let (Some(picked), Some(listing)) = (picked, &self.listing) {
+            self.selected = self.shown.iter().position(|&i| listing.files[i] == picked).unwrap_or(0);
         }
     }
 
@@ -189,9 +195,6 @@ impl FileMenu {
             self.opened = None;
         }
         if self.opened.is_none() {
-            if let Some(listing) = self.incoming.take() {
-                self.listing = Some(listing);
-            }
             self.shown.clear();
             self.shown_for = None;
             return;
@@ -672,8 +675,11 @@ mod tests {
         tx.send(Found::Listed(Listing { root: tmp.path().into(), files: vec!["main.rs".into()], lower: vec!["main.rs".into()] })).unwrap();
         let store = Store::open_memory().unwrap();
         menu.refresh(&store, Some("S1".into()), &input);
-        assert_eq!(shown(&menu), ["main.rs"]);
+        assert_eq!(menu.handle_key(key(KeyCode::Enter), &mut input), FileKey::Pass, "arrived before a key, not yet drawn: Enter still sends");
+        assert_eq!(input.text(), "ma");
         assert!(menu.pending.is_none());
+        menu.show_incoming(&input);
+        assert_eq!(shown(&menu), ["main.rs"]);
     }
 
     #[test]
@@ -708,26 +714,45 @@ mod tests {
     }
 
     #[test]
-    fn a_listing_arriving_while_the_list_is_open_waits_until_it_closes() {
+    fn a_new_listing_shows_at_the_next_draw_and_keeps_the_pick() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        write(&root, "main.rs");
-        write(&root, "mail.rs");
-        let mut menu = loaded(&root, &["main.rs"]);
+        for f in ["main.rs", "mail.rs", "map.rs"] {
+            write(&root, f);
+        }
+        let listing = |files: &[&str]| Found::Listed(Listing {
+            root: root.clone(),
+            files: files.iter().map(|f| f.to_string()).collect(),
+            lower: files.iter().map(|f| f.to_string()).collect(),
+        });
+        let mut menu = loaded(&root, &["main.rs", "map.rs"]);
         let store = Store::open_memory().unwrap();
         let mut input = TextInput::with_text("ma");
         menu.handle_key(ctrl_g(), &mut input);
-        assert_eq!(shown(&menu), ["main.rs"]);
+        menu.handle_key(key(KeyCode::Down), &mut input);
         let (tx, rx) = mpsc::channel();
         menu.pending = Some(rx);
-        tx.send(Found::Listed(Listing { root: root.clone(), files: vec!["mail.rs".into(), "main.rs".into()], lower: vec!["mail.rs".into(), "main.rs".into()] })).unwrap();
+        tx.send(listing(&["mail.rs", "main.rs", "map.rs"])).unwrap();
         menu.refresh(&store, Some("S1".into()), &input);
-        assert_eq!(shown(&menu), ["main.rs"], "the rows on screen stay");
-        assert_eq!(menu.handle_key(key(KeyCode::Enter), &mut input), FileKey::Picked(root.join("main.rs")), "and Enter takes the one shown");
-        menu.update(&input);
+        assert_eq!(shown(&menu), ["map.rs", "main.rs"], "a refresh just before a key changes nothing");
+        menu.show_incoming(&input);
+        assert_eq!(shown(&menu), ["map.rs", "mail.rs", "main.rs"]);
+        assert_eq!(menu.handle_key(key(KeyCode::Enter), &mut input), FileKey::Picked(root.join("main.rs")), "the pick followed its file");
+    }
+
+    #[test]
+    fn a_new_search_rereads_an_old_listing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut menu = loaded(tmp.path(), &["main.rs"]);
+        menu.refresh_after = Some(Instant::now());
+        let store = Store::open_memory().unwrap();
         let mut input = TextInput::with_text("ma");
+        menu.refresh(&store, Some("S1".into()), &input);
+        assert!(menu.incoming.is_none() && menu.pending.is_none(), "a closed list after a name reads nothing");
         menu.handle_key(ctrl_g(), &mut input);
-        assert_eq!(shown(&menu), ["mail.rs", "main.rs"], "the next list has the new files");
+        menu.refresh(&store, Some("S1".into()), &input);
+        assert!(menu.incoming.is_some() || menu.pending.is_some(), "an open search rereads an expired listing");
+        assert_eq!(shown(&menu), ["main.rs"], "while showing the old rows");
     }
 
     #[test]
