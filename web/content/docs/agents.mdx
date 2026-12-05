@@ -110,6 +110,9 @@ turn and sends your new prompt. Harnesses can also opt into live steering with
 in the [design document](https://github.com/lgalabru/axel/blob/main/docs/DESIGN.md#managed-runtime-acp-and-the-thread-view).
 This is capability-based and works for custom harnesses as well as the built-ins.
 
+Managed Hermes uses `dont_ask` for Autopilot and `accept_edits` for Edits. Plan uses
+Hermes’s `default` mode with Axel policy, and shell approval requests still reach that policy.
+
 ## Reasoning effort
 
 ```bash
@@ -128,11 +131,12 @@ at that level:
 | --- | --- |
 | Managed Claude | Claude Code starts with `--effort LEVEL` |
 | Managed Codex | `model_reasoning_effort` in the thread's config overrides, as `-c model_reasoning_effort=LEVEL` would; Codex stops at `xhigh` |
-| Other managed harnesses (OpenCode, Goose, Grok, custom ACP commands…) | The effort option the harness advertises in its ACP `configOptions` (category `thought_level`, or one named for effort, reasoning or thinking), set with `session/set_config_option` when it offers that level |
+| Other managed harnesses (OpenCode, Goose, Grok, Hermes, custom ACP commands…) | The effort option the harness advertises in its ACP `configOptions` (category `thought_level`, or one named for effort, reasoning or thinking), set with `session/set_config_option` when it offers that level |
 | Claude pane | `--effort LEVEL` |
 | Codex pane | `-c model_reasoning_effort=LEVEL` (not `max`) |
 | Pi pane | `--thinking LEVEL` |
 | Grok pane | `--reasoning-effort LEVEL` (not `max`) |
+| Hermes pane | `--reasoning LEVEL` |
 | Other panes | No flag to pass |
 
 When a runtime cannot apply the level (a pane with no flag, Codex and `max`, a managed harness
@@ -142,6 +146,9 @@ advance. The session still starts. A pane, or managed Claude or Codex on Axel's 
 adapter, is sent nothing and runs at the harness's default. Any other managed harness keeps the
 level it already has, which need not be its default; the warning names that level when the
 harness reports it.
+
+Clearing the override keeps Hermes’s effective reasoning setting, which can come from its
+configuration, a per-model override, or a resumed session.
 
 The effort is part of the agent's profile, kept on its record beside the model; the agent's
 key and attestation don't change, and a rename keeps it. `axel agent ls` lists it next to the

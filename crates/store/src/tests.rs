@@ -3197,6 +3197,9 @@ fn each_harness_says_how_its_pane_takes_a_reasoning_effort() {
     assert_eq!(args(Harness::Codex, Effort::Max), None, "codex stops at xhigh");
     assert_eq!(args(Harness::Antigravity, Effort::Xhigh).as_deref(), Some("--effort xhigh"));
     assert_eq!(args(Harness::Antigravity, Effort::Max), None);
+    for &level in Effort::ALL {
+        assert_eq!(args(Harness::Hermes, level), Some(format!("--reasoning {level}")));
+    }
     assert_eq!(args(Harness::Pi, Effort::Medium).as_deref(), Some("--thinking medium"));
     assert_eq!(args(Harness::Grok, Effort::High).as_deref(), Some("--reasoning-effort high"));
     assert_eq!(args(Harness::Grok, Effort::Xhigh).as_deref(), Some("--reasoning-effort xhigh"));

@@ -450,12 +450,15 @@ Agent SDK with `permissionMode: bypassPermissions` (its `full-access` runtime mo
 surfacing `AskUserQuestion` as a user-input request. Axel does the same with the CLI.
 Each agent (overridable per thread) has a **runtime mode**:
 
-| Mode | Claude Code flags | Codex | Meaning |
-|---|---|---|---|
-| `autopilot` (default) | `--permission-mode bypassPermissions` | `--full-auto` / `-a never -s workspace-write` | Never asks for tool permission. A `PreToolUse` guard hook still denies a short list of irreversible actions. |
-| `edits` | `--permission-mode acceptEdits` | `-a on-request` | File edits auto-approved; shell commands prompt. |
-| `supervised` | default | default | Every prompt is forwarded to the inbox. |
-| `plan` | `--permission-mode plan` | read-only sandbox | Reads only; produces a plan. |
+| Mode | Claude Code flags | Codex | Managed Hermes | Meaning |
+|---|---|---|---|---|
+| `autopilot` (default) | `--permission-mode bypassPermissions` | `--full-auto` / `-a never -s workspace-write` | `dont_ask` | Never asks for tool permission. A `PreToolUse` guard hook still denies a short list of irreversible actions. |
+| `edits` | `--permission-mode acceptEdits` | `-a on-request` | `accept_edits` | File edits auto-approved; shell commands prompt. |
+| `supervised` | default | default | `default` | Every prompt is forwarded to the inbox. |
+| `plan` | `--permission-mode plan` | read-only sandbox | `default` with Axel Plan policy | Reads only; produces a plan. |
+
+Managed Hermes can auto-approve file edits outside sensitive paths. Shell approval requests
+still reach Axel’s policy.
 
 The **guard** (`axel hook claude` on `PreToolUse`) returns
 `permissionDecision: "deny"` with a reason for: `git push --force`, `git reset --hard`,
@@ -871,7 +874,7 @@ applied by capability, never by harness name:
 
 - a **pane** gets the harness's own flag ahead of its other arguments
   (`Harness::pane_effort_args`: Claude Code `--effort`, Codex `-c model_reasoning_effort=`,
-  Pi `--thinking`, Grok `--reasoning-effort`);
+  Pi `--thinking`, Grok `--reasoning-effort`, Hermes `--reasoning`);
 - a managed session under one of **Axel's own adapters** gets it in `_meta.axel.effort` of
   `session/new` / `session/load`, and the adapter starts the harness at it (Claude Code
   `--effort`, Codex `model_reasoning_effort` in the thread's config overrides);

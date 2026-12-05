@@ -208,8 +208,8 @@ pub enum Effort { Low, Medium, High, Xhigh, Max }                               
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)] pub enum Harness { #[default] Claude, Codex, Opencode, Goose, Cursor, Pi, Omp, Devin, Grok, Kimi, Amp, Hermes, Openclaw, Antigravity, Custom(String) }
 impl Harness { pub const BUILTIN: [Harness; 14]; pub fn as_str(&self) -> &str; pub fn parse(s: &str) -> Harness; pub fn is_builtin(&self) -> bool; pub fn install(&self) -> &str; pub fn login(&self) -> String /* one-line hint shown when it isn't logged in */; }   // FromStr<Err = Infallible>, Display, Serialize/Deserialize as a string
 impl Harness {   // capabilities (ADR 0007)
-    pub fn native_effort(&self, effort: Effort) -> Option<&'static str>;                    // the harness CLI's own word for the level: claude and pi all five; codex, grok and antigravity all but max; others None
-    pub fn pane_effort_args(&self, effort: Effort) -> Option<Vec<String>>;                  // claude --effort L; codex -c model_reasoning_effort=L; pi --thinking L; grok --reasoning-effort L; antigravity --effort L; None = this pane cannot apply it
+    pub fn native_effort(&self, effort: Effort) -> Option<&'static str>;                    // the harness CLI's own word for the level: claude, pi and hermes all five; codex, grok and antigravity all but max; others None
+    pub fn pane_effort_args(&self, effort: Effort) -> Option<Vec<String>>;                  // claude --effort L; codex -c model_reasoning_effort=L; pi --thinking L; grok --reasoning-effort L; hermes --reasoning L; antigravity --effort L; None = this pane cannot apply it
     pub fn has_builtin_adapter(&self) -> bool;                                              // claude and codex: their ACP adapter is inside `axel` and takes the effort in `_meta.axel.effort`
     pub fn plan_limits_command(&self) -> Option<(&'static [&'static str], &'static str)>;   // (args, plan prefix) when the harness CLI can be asked for plan limits (`agy` → `(["--print", "/usage"], "agy")`); others None
 }
