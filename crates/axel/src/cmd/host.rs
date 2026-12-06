@@ -1214,7 +1214,7 @@ pub fn is_here(ctx: &Ctx, label: &str) -> Result<bool> {
 /// host.
 pub fn launch_remote(ctx: &Ctx, host_label: &str, thread_id: &str, agent_name: &str, prompt: &str, files: &[PathBuf], skills: Vec<socket::SkillRef>) -> Result<String> {
     let host = ctx.store.host(host_label)?.with_context(|| t!("no host named {quoted}; add it with `axel host add {label}`", quoted = format!("{host_label:?}"), label = host_label))?;
-    start_remote(ctx, &host, thread_id, agent_name, prompt, (files, skills), None)
+    start_remote(ctx, &host, thread_id, agent_name, prompt, (files, skills), Start::Spawn)
 }
 
 /// The agents a job's agent may reach, and the reach to record on the host.
@@ -1245,7 +1245,20 @@ struct Carry {
     work_dir: Option<PathBuf>,
 }
 
-fn start_remote(ctx: &Ctx, host: &Environment, thread_id: &str, agent_name: &str, prompt: &str, (files, skills): (&[PathBuf], Vec<socket::SkillRef>), carry: Option<Carry>) -> Result<String> {
+/// How a remote job starts.
+enum Start {
+    /// Another agent on the thread, or the same one again: its branch on
+    /// the host keeps any work already there.
+    Spawn,
+    /// The first job of a new thread on a branch the owner named
+    /// (`--worktree BRANCH`): the branch starts at this machine's working
+    /// state even if the host has an older branch of that name.
+    NamedBranch,
+    /// A moved session.
+    Moved(Carry),
+}
+
+fn start_remote(ctx: &Ctx, host: &Environment, thread_id: &str, agent_name: &str, prompt: &str, (files, skills): (&[PathBuf], Vec<socket::SkillRef>), start: Start) -> Result<String> {
     let thread = ctx.store.get_thread(thread_id)?.with_context(|| t!("no thread {id}", id = thread_id))?;
     let agent = ctx.store.agent_by_name(agent_name)?.with_context(|| t!("no agent named {name}", name = format!("{agent_name:?}")))?;
     let (parent, _) = super::policy::check_summon(ctx, &agent.pubkey, axel_store::SummonDestination::Existing(thread_id))
@@ -1277,7 +1290,7 @@ fn start_remote(ctx: &Ctx, host: &Environment, thread_id: &str, agent_name: &str
         }
     }
 
-    let workspace = send_workspace(ctx, host, &thread, &agent.name, carry.as_ref())?;
+    let workspace = send_workspace(ctx, host, &thread, &agent.name, &start)?;
     let (job_key, delegation) = if instance { (String::new(), vec![]) } else { delegate_to_host(ctx, host, &agent, &thread.id)? };
     let from = super::policy::caller_agent()
         .filter(|pk| *pk != agent.pubkey)
@@ -1295,7 +1308,10 @@ fn start_remote(ctx: &Ctx, host: &Environment, thread_id: &str, agent_name: &str
         workspace,
         attachments,
         skills,
-        resume: carry.map(|c| c.transcript),
+        resume: match start {
+            Start::Moved(c) => Some(c.transcript),
+            Start::Spawn | Start::NamedBranch => None,
+        },
         reach,
         budget: policy.budget,
         peers,
@@ -1347,9 +1363,16 @@ const DELEGATION_CLOCK_SKEW_SECS: u64 = 300;
 
 /// Push the code a job works on to `host`: where a moved session worked,
 /// else the thread's project.  None for a thread without a project.
-fn send_workspace(ctx: &Ctx, host: &Environment, thread: &axel_store::Thread, agent_name: &str, carry: Option<&Carry>) -> Result<Option<JobWorkspace>> {
+fn send_workspace(ctx: &Ctx, host: &Environment, thread: &axel_store::Thread, agent_name: &str, start: &Start) -> Result<Option<JobWorkspace>> {
+    let carry = match start {
+        Start::Moved(c) => Some(c),
+        Start::Spawn | Start::NamedBranch => None,
+    };
     let moved_from = carry.and_then(|c| c.work_dir.clone()).filter(|d| d.join(".git").exists() || git(d, &["rev-parse", "--git-dir"]).is_ok());
     let dir = if let Some(dir) = moved_from {
+        dir
+    } else if let Some(dir) = remote_branch_project(ctx, &thread.id)? {
+        // The branch lives on the host; the code goes from the project itself.
         dir
     } else if let Some((dir, _)) = launch::existing_project_dir(ctx, &thread.id, true)? {
         dir
@@ -1359,9 +1382,9 @@ fn send_workspace(ctx: &Ctx, host: &Environment, thread: &axel_store::Thread, ag
     if git(&dir, &["rev-parse", "--git-dir"]).is_err() {
         bail!("{}", t!("{path} isn't a git repository; remote agents need git to carry the code", path = dir.display()));
     }
-    let mut ws = push_workspace(host, &dir, thread, agent_name)?;
-    ws.reset = carry.is_some();
-    if ws.reset && dir.starts_with(paths::worktrees_dir()) {
+    let mut ws = push_workspace(ctx, host, &dir, thread, agent_name)?;
+    ws.reset = !matches!(start, Start::Spawn);
+    if carry.is_some() && dir.starts_with(paths::worktrees_dir()) {
         // A worktree Axel made for a session that moved back: its
         // work now continues on the host, so it goes back to clean
         // (kept under refs/axel/sent/…) and can take the work again
@@ -1375,10 +1398,78 @@ fn send_workspace(ctx: &Ctx, host: &Environment, thread: &axel_store::Thread, ag
 
 /// Start a new thread whose first agent runs on `host`: the thread and its
 /// projects are recorded here, then the job goes out.
-pub fn new_thread_remote(ctx: &Ctx, host: &str, title: &str, projects: &[PathBuf], agent: &str, files: &[PathBuf]) -> Result<(String, String)> {
-    let thread = super::thread::record_thread(ctx, title, projects)?;
-    let session = launch_remote(ctx, host, &thread.id, agent, &thread.intent, files, vec![])?;
+///
+/// `worktree` is `--worktree`: a remote job always works in its own
+/// worktree on the host, so `Some("")` changes nothing and the job branch
+/// is `axel/<thread>-<agent>`; `Some(BRANCH)` makes `BRANCH` that job's
+/// branch instead (see [`job_branch`]).  Refused before anything is
+/// recorded when it can't be honored.
+pub fn new_thread_remote(ctx: &Ctx, host: &str, title: &str, projects: &[PathBuf], agent: &str, files: &[PathBuf], worktree: Option<&str>) -> Result<(String, String)> {
+    let host = ctx.store.host(host)?.with_context(|| t!("no host named {quoted}; add it with `axel host add {label}`", quoted = format!("{host:?}"), label = host))?;
+    let branch = worktree.map(str::trim).filter(|b| !b.is_empty());
+    if let Some(branch) = branch {
+        check_named_branch(projects, branch)?;
+    }
+    let thread = super::thread::record_remote_thread(ctx, title, projects, branch)?;
+    let start = if branch.is_some() { Start::NamedBranch } else { Start::Spawn };
+    let session = start_remote(ctx, &host, &thread.id, agent, &thread.intent, (files, vec![]), start)?;
     Ok((thread.id, session))
+}
+
+/// Whether a remote job can work on `branch`, named with `--worktree`:
+/// there is a git project to carry, the name is a valid branch, and it
+/// doesn't already name a branch here other than the one checked out (the
+/// job starts from the working state checked out here, and syncing would
+/// overwrite that other branch with its work).
+fn check_named_branch(projects: &[PathBuf], branch: &str) -> Result<()> {
+    let Some(project) = projects.first() else {
+        bail!("{}", t!("--worktree {branch} needs a project: a scratch thread has no repository to branch", branch = branch));
+    };
+    let Some(root) = axel_config::git::repo_root(project) else {
+        bail!("{}", t!("{path} isn't a git repository; remote agents need git to carry the code", path = project.display()));
+    };
+    if git(&root, &["check-ref-format", &format!("refs/heads/{branch}")]).is_err() {
+        bail!("{}", t!("{branch} isn't a valid branch name", branch = format!("{branch:?}")));
+    }
+    let current = axel_config::git::current_branch(&root);
+    if axel_config::git::branch_exists(&root, branch) && current.as_deref() != Some(branch) {
+        bail!(
+            "{}",
+            t!(
+                "branch {branch} already exists in {path}; the remote job would start from what is checked out there and overwrite {branch} when it syncs. Check {branch} out first, or name a new branch",
+                branch = branch,
+                path = root.display()
+            )
+        );
+    }
+    Ok(())
+}
+
+/// The project of a thread whose first remote job works on a branch the
+/// owner named: recorded as a worktree with no path here.
+fn remote_branch_project(ctx: &Ctx, thread_id: &str) -> Result<Option<PathBuf>> {
+    Ok(remote_branch_record(ctx, thread_id)?.map(|(dir, _)| dir))
+}
+
+/// That project's directory here and the branch named for it.
+fn remote_branch_record(ctx: &Ctx, thread_id: &str) -> Result<Option<(PathBuf, String)>> {
+    for tp in ctx.store.thread_projects(thread_id)? {
+        if tp.workspace.kind == axel_store::WorkspaceKind::Scratch {
+            continue;
+        }
+        let ws = &tp.workspace;
+        let (axel_store::WorkspaceKind::Worktree, Some(branch), None) = (ws.kind, ws.branch.as_ref(), ws.worktree_path.as_ref()) else {
+            return Ok(None);
+        };
+        let local = tp
+            .local_project_id
+            .as_deref()
+            .and_then(|id| ctx.store.get_project(id).ok().flatten())
+            .map(|p| p.path)
+            .unwrap_or(tp.path_hint.clone());
+        return Ok(Some((local, branch.clone())));
+    }
+    Ok(None)
 }
 
 /// The first prompt of a remote job: the request, then where the agent is
@@ -1436,7 +1527,7 @@ fn move_to_host(ctx: &Ctx, s: &axel_store::Session, agent: &axel_store::Agent, n
     ctx.store.end_session(&ctx.owner()?, &s.id, Some(&format!("moved to {}", dest.label)))?;
     let transcript = wait_for_transcript(native, s.transcript_path.as_deref())?;
     let work_dir = transcript_cwd(&transcript.jsonl);
-    let id = start_remote(ctx, &dest, &s.thread_id, &agent.name, MOVED_THERE, (&[], vec![]), Some(Carry { transcript, work_dir }))?;
+    let id = start_remote(ctx, &dest, &s.thread_id, &agent.name, MOVED_THERE, (&[], vec![]), Start::Moved(Carry { transcript, work_dir }))?;
     Ok((id, dest.label))
 }
 
@@ -1454,7 +1545,7 @@ fn move_here(ctx: &Ctx, s: &axel_store::Session, agent: &axel_store::Agent, from
     sync_host(ctx, &from, true)?;
     let thread = ctx.store.get_thread(&s.thread_id)?.context(t!("the thread vanished"))?;
     let work_dir = match local_project_dir(ctx, &thread.id)? {
-        Some(dir) if git(&dir, &["rev-parse", "--git-dir"]).is_ok() => checkout_returned(&dir, &from, &job_branch(&thread, &agent.name))?,
+        Some(dir) if git(&dir, &["rev-parse", "--git-dir"]).is_ok() => checkout_returned(&dir, &from, &job_branch(ctx, &thread, &agent.name)?)?,
         Some(dir) => dir,
         None => scratch_dir(ctx, &thread.id)?,
     };
@@ -1707,12 +1798,27 @@ fn repo_name(dir: &Path) -> String {
     }
 }
 
-fn job_branch(thread: &axel_store::Thread, agent: &str) -> String {
-    format!("axel/{}-{}", axel_tui::slugify(&thread.title).chars().take(40).collect::<String>(), agent)
+/// The branch `agent`'s job on `thread` works on, on a host: the branch the
+/// owner named with `--worktree` for the thread's first agent (the one its
+/// first session ran, or the one starting now when it has none), else
+/// `axel/<thread>-<agent>`.  Other agents get their own branch: two
+/// worktrees can't share one.
+fn job_branch(ctx: &Ctx, thread: &axel_store::Thread, agent: &str) -> Result<String> {
+    if let Some((_, named)) = remote_branch_record(ctx, &thread.id)? {
+        let sessions = ctx.store.list_sessions(axel_store::SessionFilter { thread_id: Some(thread.id.clone()), ..Default::default() })?;
+        let first = match sessions.last() {
+            Some(s) => ctx.store.agent_by_pubkey(&s.agent_pubkey)?.map(|a| a.name),
+            None => Some(agent.to_string()),
+        };
+        if first.as_deref() == Some(agent) {
+            return Ok(named);
+        }
+    }
+    Ok(format!("axel/{}-{}", axel_tui::slugify(&thread.title).chars().take(40).collect::<String>(), agent))
 }
 
 /// Push a snapshot of `dir`'s working state to the host's copy of the repo.
-fn push_workspace(host: &Environment, dir: &Path, thread: &axel_store::Thread, agent: &str) -> Result<JobWorkspace> {
+fn push_workspace(ctx: &Ctx, host: &Environment, dir: &Path, thread: &axel_store::Thread, agent: &str) -> Result<JobWorkspace> {
     let repo = repo_name(dir);
     let Response::Repo { path } = call(host, &Request::PrepareRepo { repo: repo.clone() })? else { bail!("{}", t!("unexpected reply")) };
     let start = snapshot_commit(dir, "axel: working state handed to a remote agent")?;
@@ -1727,7 +1833,7 @@ fn push_workspace(host: &Environment, dir: &Path, thread: &axel_store::Thread, a
     if !out.status.success() {
         bail!("{}", t!("pushing the code to {host}: {error}", host = host.label, error = String::from_utf8_lossy(&out.stderr).trim()));
     }
-    Ok(JobWorkspace { repo, start, branch: job_branch(thread, agent), reset: false })
+    Ok(JobWorkspace { repo, start, branch: job_branch(ctx, thread, agent)?, reset: false })
 }
 
 /// Fetch the turn checkpoints of `thread_id` from the host's copy of the
@@ -2081,8 +2187,133 @@ mod tests {
             resumed_from: None,
         }).unwrap();
         let _caller = super::super::policy::act_as(&pubkey, Some(&parent.id));
-        let error = start_remote(&ctx, &environment, &destination.id, &agent.name, "new task", (&[], vec![]), None).unwrap_err();
+        let error = start_remote(&ctx, &environment, &destination.id, &agent.name, "new task", (&[], vec![]), Start::Spawn).unwrap_err();
         assert!(error.to_string().contains("launch locally to keep its ancestry"), "{error:#}");
+    }
+
+    fn test_ctx(temp: &Path) -> Ctx {
+        Ctx {
+            store: axel_store::Store::open_memory().unwrap(),
+            keystore: axel_identity::Keystore::open_at(temp.join("keys.json"), false).unwrap(),
+            rex: None,
+        }
+    }
+
+    /// A repo with one commit on `main`.
+    fn test_repo(dir: &Path) -> PathBuf {
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(&repo).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["init", "--quiet", "-b", "main"]);
+        std::fs::write(repo.join("README"), "hi").unwrap();
+        run(&["add", "README"]);
+        run(&["commit", "--quiet", "-m", "first"]);
+        repo.canonicalize().unwrap()
+    }
+
+    fn add_agent(ctx: &Ctx, name: &str) -> axel_store::Agent {
+        let pubkey = axel_identity::Keypair::generate().public().to_base58();
+        ctx.store.insert_agent(&axel_store::NewAgent { pubkey, name: name.into(), ..Default::default() }).unwrap()
+    }
+
+    fn start_session(ctx: &Ctx, thread: &str, agent: &axel_store::Agent) {
+        let environment = ctx.store.local_environment().unwrap();
+        ctx.store.start_session(&ctx.owner().unwrap(), &axel_store::NewSession {
+            thread_id: thread.into(),
+            agent_pubkey: agent.pubkey.clone(),
+            environment_id: environment.id.clone(),
+            environment_label: environment.label.clone(),
+            project_repo_key: None,
+            harness: agent.harness.clone(),
+            runtime_mode: agent.runtime_mode,
+            runtime: axel_store::SessionRuntime::Managed,
+            resumed_from: None,
+        }).unwrap();
+    }
+
+    #[test]
+    fn a_remote_thread_with_a_named_worktree_gives_that_branch_to_its_first_job() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(temp.path());
+        let repo = test_repo(temp.path());
+        let atlas = add_agent(&ctx, "atlas");
+        let orion = add_agent(&ctx, "orion");
+
+        check_named_branch(std::slice::from_ref(&repo), "feat/remote").unwrap();
+        let thread = super::super::thread::record_remote_thread(&ctx, "Remote work", std::slice::from_ref(&repo), Some("feat/remote")).unwrap();
+        let projects = ctx.store.thread_projects(&thread.id).unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(
+            projects[0].workspace,
+            axel_store::ThreadWorkspace { kind: axel_store::WorkspaceKind::Worktree, branch: Some("feat/remote".into()), worktree_path: None },
+            "nothing is checked out here; the branch lives on the host"
+        );
+        assert_eq!(remote_branch_project(&ctx, &thread.id).unwrap().as_deref(), Some(repo.as_path()), "the code goes from the project itself");
+        assert!(!axel_config::git::branch_exists(&repo, "feat/remote"), "no local branch until it comes back");
+
+        // Before any session: the agent starting now is the first.
+        assert_eq!(job_branch(&ctx, &thread, "atlas").unwrap(), "feat/remote");
+        start_session(&ctx, &thread.id, &atlas);
+        assert_eq!(job_branch(&ctx, &thread, "atlas").unwrap(), "feat/remote", "the first agent keeps it, e.g. moving home");
+        assert_eq!(job_branch(&ctx, &thread, "orion").unwrap(), "axel/remote-work-orion", "two worktrees can't share a branch");
+        start_session(&ctx, &thread.id, &orion);
+        assert_eq!(job_branch(&ctx, &thread, "atlas").unwrap(), "feat/remote");
+    }
+
+    #[test]
+    fn a_remote_thread_without_a_named_worktree_keeps_per_job_branches() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(temp.path());
+        let repo = test_repo(temp.path());
+        let thread = super::super::thread::record_remote_thread(&ctx, "Remote work", std::slice::from_ref(&repo), None).unwrap();
+        let projects = ctx.store.thread_projects(&thread.id).unwrap();
+        assert_eq!(projects[0].workspace.kind, axel_store::WorkspaceKind::InPlace);
+        assert_eq!(remote_branch_project(&ctx, &thread.id).unwrap(), None);
+        assert_eq!(job_branch(&ctx, &thread, "atlas").unwrap(), "axel/remote-work-atlas");
+    }
+
+    #[test]
+    fn a_remote_thread_refuses_a_worktree_it_cannot_honor_before_recording_anything() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(temp.path());
+        let repo = test_repo(temp.path());
+        add_agent(&ctx, "atlas");
+        // Never reached over SSH: every case is refused first.
+        ctx.store.put_host("host-1", "mini", "mini.invalid", "pk", None).unwrap();
+        let plain = temp.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        git(&repo, &["branch", "taken"]).unwrap();
+
+        let refused = |host: &str, projects: &[PathBuf], worktree: &str| {
+            new_thread_remote(&ctx, host, "Remote work", projects, "atlas", &[], Some(worktree)).unwrap_err().to_string()
+        };
+        assert!(refused("nowhere", std::slice::from_ref(&repo), "feat/x").contains("no host named"));
+        assert!(refused("mini", &[], "feat/x").contains("needs a project"));
+        assert!(refused("mini", std::slice::from_ref(&plain), "feat/x").contains("isn't a git repository"));
+        assert!(refused("mini", std::slice::from_ref(&repo), "bad..name").contains("isn't a valid branch name"));
+        assert!(refused("mini", std::slice::from_ref(&repo), "taken").contains("already exists"));
+        assert!(ctx.store.list_threads(axel_store::ThreadFilter::default()).unwrap().is_empty(), "a refused thread isn't recorded");
+
+        // The branch checked out here can go: the job starts from it.
+        check_named_branch(std::slice::from_ref(&repo), "main").unwrap();
+    }
+
+    #[test]
+    fn a_local_session_on_a_remote_branch_thread_waits_for_the_branch() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(temp.path());
+        let repo = test_repo(temp.path());
+        let thread = super::super::thread::record_remote_thread(&ctx, "Remote work", std::slice::from_ref(&repo), Some("feat/remote")).unwrap();
+        let error = launch::existing_project_dir(&ctx, &thread.id, false).unwrap_err();
+        assert!(error.to_string().contains("axel sync"), "{error:#}");
+
+        // Named after the branch checked out here: that checkout is the place.
+        let current = super::super::thread::record_remote_thread(&ctx, "On main", std::slice::from_ref(&repo), Some("main")).unwrap();
+        let (dir, _) = launch::existing_project_dir(&ctx, &current.id, false).unwrap().unwrap();
+        assert_eq!(dir, repo);
     }
 
     #[test]

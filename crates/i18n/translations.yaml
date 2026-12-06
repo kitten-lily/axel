@@ -1246,6 +1246,14 @@
   zh-Hans: "工作区目录不存在：{path}"
 "the recorded worktree for {thread} is missing: {path}":
   zh-Hans: "话题 {thread} 记录的 worktree 不存在：{path}"
+"branch {branch} of {thread} isn't here yet; fetch it from the host with `axel sync`":
+  zh-Hans: "话题 {thread} 的分支 {branch} 还不在本机；请用 `axel sync` 从主机获取"
+"--worktree {branch} needs a project: a scratch thread has no repository to branch":
+  zh-Hans: "--worktree {branch} 需要一个项目：草稿话题没有可建分支的仓库"
+"{branch} isn't a valid branch name":
+  zh-Hans: "{branch} 不是有效的分支名"
+"branch {branch} already exists in {path}; the remote job would start from what is checked out there and overwrite {branch} when it syncs. Check {branch} out first, or name a new branch":
+  zh-Hans: "{path} 中已有分支 {branch}；远程任务会从那里当前检出的内容开始，并在同步时覆盖 {branch}。请先检出 {branch}，或换一个新分支名"
 "agent {key} not found":
   zh-Hans: "找不到智能体 {key}"
 "refusing to launch {name}: its key is missing from the keystore":
