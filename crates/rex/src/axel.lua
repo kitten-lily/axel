@@ -10,7 +10,7 @@
 -- "Axel". Some run the axel CLI; the ones about an open thread ask that
 -- thread's composer, a Rex client labelled axel:<window>, with client.perform.
 
-local MODULE_VERSION = 2
+local MODULE_VERSION = 3
 -- Filled in by `axel rex setup`: the axel that installed this, and the PATH
 -- it ran with, so the commands Rex runs find the agents' CLIs.
 local AXEL = [==[@AXEL@]==]
@@ -123,12 +123,22 @@ rex.action {
   end,
 }
 
+-- Open a thread, or bring its view to the front when one is open in this
+-- session (`axel thread focus`: never a second tab). With args.thread_id,
+-- as Rex's Activity passes it, that thread without asking.
 rex.action {
   name = "axel_open_thread",
   title = "Axel: Open a thread",
   category = "Axel",
   keywords = "thread conversation switch",
-  run = function(ctx)
+  run = function(ctx, args)
+    if args ~= nil and args.thread_id ~= nil then
+      if type(args.thread_id) ~= "string" or args.thread_id == "" then
+        error("axel_open_thread: thread_id must be a thread id")
+      end
+      axel_start(ctx, { "thread", "focus", "--", args.thread_id })
+      return
+    end
     local threads = axel_json(ctx, { "thread", "ls", "--json" })
     local items = {}
     for _, entry in ipairs(threads) do
@@ -144,7 +154,7 @@ rex.action {
     if id == nil then
       return
     end
-    axel_start(ctx, { "thread", "split", id })
+    axel_start(ctx, { "thread", "focus", "--", id })
   end,
 }
 

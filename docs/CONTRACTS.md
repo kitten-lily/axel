@@ -1363,3 +1363,32 @@ macOS is not supported yet: Ctrl+V there says so. An image (PNG, JPEG, GIF or
 WebP) is staged and becomes a chip; text goes through the bracketed-paste path,
 so dropped file paths still become chips; no tool, an empty clipboard or an
 oversized image is a status line.
+
+### Thread activation (issue #21)
+
+Opening a thread from Rex brings its open view to the front instead of
+opening a second tab. The Activity feed that will call this is not built yet:
+it waits on kitten-lily/rex-rune#11.
+
+```rust
+// axel.lua (MODULE_VERSION 3): rex.action axel_open_thread, args { thread_id: String }?
+//   With args.thread_id (as a Rex Activity entry passes it) it skips the picker; a thread_id that
+//   is not a non-empty string is an error. Either way it starts `axel thread focus -- ID` detached.
+// cli: ThreadCommand::Focus { thread: String }   // `axel thread focus THREAD` (id or unique prefix)
+// axel (bin) activate
+pub enum Activation { Focused, Opened }
+pub trait Views {
+    fn composers(&self) -> Result<Vec<String>>;          // client.list: connected clients labelled axel:<window> attached to this session
+    fn thread_of(&self, client: &str) -> Option<String>; // client.perform axel.describe -> result.thread_id; no answer is None
+    fn focus(&self, client: &str) -> Result<()>;         // client.perform axel.focus
+    fn open(&self, thread_id: &str) -> Result<()>;       // what `axel thread split` does
+}
+pub fn lock_dir() -> PathBuf;                            // `activate/` beside the database
+pub fn focus_or_open(views: &dyn Views, lock_dir: &Path, thread_id: &str, wait: Duration) -> Result<Activation>;
+//   Holds an exclusive lock on lock_dir/<thread>.lock (File::lock; a crash lets go). Focuses the first
+//   composer naming the thread; else opens a tab and keeps the lock until a composer names the thread
+//   or `wait` (10 s from the CLI) passes, so concurrent activations open one tab. Outside Rex the CLI
+//   opens the thread as `split` does there.
+// composer actions (rex_link): axel.describe -> { thread_id, title, block_id } (block_id: the
+//   composer's own block); axel.focus focuses the composer's window, then its block.
+```

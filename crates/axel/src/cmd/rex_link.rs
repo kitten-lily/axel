@@ -144,7 +144,7 @@ fn perform(ctx: &Ctx, thread_id: &str, env: &axel_rex::RexEnv, request: &Perform
     match action {
         ThreadAction::Describe => {
             let thread = ctx.store.get_thread(thread_id)?.context(t!("the thread is gone"))?;
-            Ok(json!({ "thread_id": thread.id, "title": thread.title }))
+            Ok(json!({ "thread_id": thread.id, "title": thread.title, "block_id": env.block }))
         }
         ThreadAction::Stop => {
             let working: Vec<_> = live_sessions(ctx, thread_id)?
@@ -170,6 +170,10 @@ fn perform(ctx: &Ctx, thread_id: &str, env: &axel_rex::RexEnv, request: &Perform
             Ok(Value::Null)
         }
         ThreadAction::Focus => {
+            // Its tab first: the palette may be over another one.
+            if let Ok(Some(window)) = super::ui::window_of_block(rex, &env.block) {
+                rex.focus_window(&window)?;
+            }
             rex.api_call("session.focus_block", json!({ "block_id": env.block }))?;
             Ok(Value::Null)
         }

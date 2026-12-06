@@ -22,6 +22,11 @@ pub fn run(cmd: ThreadCommand) -> Result<()> {
             drop(ctx);
             super::ui::open_split(&t.id)
         }
+        ThreadCommand::Focus { thread } => {
+            let t = resolve(&ctx, &thread)?;
+            drop(ctx);
+            super::activate::run(&t.id)
+        }
         ThreadCommand::Stream { thread } => {
             let t = resolve(&ctx, &thread)?;
             drop(ctx);

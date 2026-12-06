@@ -602,6 +602,9 @@ pub enum ThreadCommand {
     /// Open a thread as a Rex window of two panes: the conversation streaming
     /// as plain terminal output (native scrollback) above, the composer below.
     Split { thread: String },
+    /// Bring the thread's open Rex view in this session to the front, or open
+    /// one as `split` does when there is none; never a second tab.
+    Focus { thread: String },
     /// The conversation as plain terminal output, following new items (the top pane of `split`).
     Stream { thread: String },
     /// Only the composer: prompt, queue, approvals, mode (the bottom pane of `split`).

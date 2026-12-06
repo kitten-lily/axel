@@ -20,7 +20,7 @@ pub const ACTION: &str = "axel_ask";
 const MODULE_TEMPLATE: &str = include_str!("axel.lua");
 /// The module's version, as `axel.lua` declares it. A module with another
 /// version is replaced on first use; the same version is left alone.
-pub const MODULE_VERSION: u32 = 2;
+pub const MODULE_VERSION: u32 = 3;
 /// The module's file name in Rex's configuration directory.
 pub const MODULE_FILE: &str = "axel.lua";
 /// Rex keeps at most 2,000 items in a pick (Rex docs, "Custom UI").
