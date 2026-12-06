@@ -1319,9 +1319,11 @@ impl Store { pub fn attachment_uses(&self, needle: &str) -> Result<Vec<Attachmen
 pub const ATTACHMENT_KEEP_SECS: i64 = 7 * 24 * 3600;
 pub fn held_attachments(uses: &[AttachmentUse]) -> HashSet<PathBuf>;
 pub fn prune_attachments(dir: &Path, now: i64, held: &HashSet<PathBuf>) -> Result<Vec<PathBuf>>;
-// web: server::Backend gains `fn tick(&self) {}`, called every poll. POST /api/draft {page: String, seq: u64, attachments: [String]} -> {}:
-// the page reports its draft's chips after every attach and chip removal, unawaited, numbered per page load;
-// a report not newer than the last one taken in from the same page is ignored (a new page starts over). The composer's backend keeps a
+// web: server::Backend gains `fn tick(&self) {}`, called every poll. POST /api/draft {} -> {generation: u64}
+// at page load gives the page an ordered generation that supersedes every earlier one; then
+// POST /api/draft {generation, seq: u64, attachments: [String]} -> {} reports the draft's chips after every attach
+// and chip removal, unawaited. A report from a superseded or never-given generation, or with a seq not newer than
+// the last taken in, is ignored. The composer's backend keeps a
 // cmd::web::attachments::DraftHold: the last report, plus /api/attach replies since (up to 32, never evicting),
 // less what a successful /api/send carried (a failed send keeps the lease); refreshed hourly from tick.
 ```

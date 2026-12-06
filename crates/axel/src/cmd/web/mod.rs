@@ -402,12 +402,14 @@ impl server::Backend for ThreadBackend {
                 Ok(reply)
             }
             Action::Draft => {
-                let paths = attachments::from_message(body)?;
-                let page = body["page"].as_str().context("which page?")?;
+                let mut held = self.held.lock().map_err(|_| anyhow::anyhow!("the draft lease is poisoned"))?;
+                // Without a generation: a page load asking for its own.
+                let Some(generation) = body.get("generation") else {
+                    return Ok(json!({ "generation": held.new_page() }));
+                };
+                let generation = generation.as_u64().context("which page load?")?;
                 let seq = body["seq"].as_u64().context("which report?")?;
-                if let Ok(mut held) = self.held.lock() {
-                    held.draft(page, seq, paths);
-                }
+                held.draft(generation, seq, attachments::from_message(body)?);
                 Ok(json!({}))
             }
             Action::CycleMode => self.cycle_mode(&ctx, body),

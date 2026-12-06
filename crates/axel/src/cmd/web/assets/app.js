@@ -299,12 +299,18 @@ function renderAttachments() {
 }
 
 // The server keeps the draft's staged images alive for `axel gc`: tell it what the draft holds.
-// Reports are not awaited, so each is numbered and the server ignores one older than it has.
-const DRAFT_PAGE = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+// Reports are not awaited, so each carries the generation the server gave this page load and a
+// number; the server ignores one from an older page load or older than one it has.
+let draftGeneration = null;
 let draftSeq = 0;
+function draftPage() {
+  draftGeneration ??= post("draft", {}).then((r) => r.generation).catch((e) => { draftGeneration = null; throw e; });
+  return draftGeneration;
+}
 function reportDraft() {
   draftSeq += 1;
-  post("draft", { page: DRAFT_PAGE, seq: draftSeq, attachments: attachments.map((a) => a.path) }).catch(() => {});
+  const report = { seq: draftSeq, attachments: attachments.map((a) => a.path) };
+  draftPage().then((generation) => post("draft", { generation, ...report })).catch(() => {});
 }
 
 function addReceivedAttachments(reply) {
@@ -360,6 +366,8 @@ function looksLikePaths(text) {
 }
 
 function setupAttachments() {
+  // A new page load supersedes the last one's reports at once.
+  draftPage().catch(() => {});
   const composer = $("composer");
   composer.addEventListener("dragover", (e) => { e.preventDefault(); composer.classList.add("dragging"); });
   composer.addEventListener("dragleave", () => composer.classList.remove("dragging"));
