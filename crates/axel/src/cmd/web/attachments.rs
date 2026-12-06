@@ -1,7 +1,7 @@
 //! Attachments from terminal path pastes and browser image drops.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
@@ -55,7 +55,55 @@ fn validate(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 }
 
 fn upload(body: &Value) -> Result<PathBuf> {
-    upload_at(body, &crate::paths::home().join("attachments"))
+    upload_at(body, &staging_dir())
+}
+
+/// `~/.axel/attachments`: where browser uploads and clipboard pastes are staged.
+pub fn staging_dir() -> PathBuf {
+    crate::paths::home().join("attachments")
+}
+
+/// How often a draft's staged images get their lease refreshed; far below the week `axel gc` waits.
+const HOLD_EVERY: Duration = Duration::from_secs(3600);
+/// Chips the page removed are not reported, so the list is capped.
+const HELD_MAX: usize = 4 * COUNT_MAX;
+
+/// The staged images the page's draft may hold: added when attached,
+/// dropped when sent.  While the pane is open their mtime is refreshed,
+/// so `axel gc` leaves them alone.
+#[derive(Default)]
+pub struct DraftHold {
+    paths: Vec<PathBuf>,
+    at: Option<Instant>,
+}
+
+impl DraftHold {
+    /// Take in the paths of an `/api/attach` reply.
+    pub fn attached(&mut self, reply: &Value) {
+        let paths = reply["attachments"].as_array().into_iter().flatten().filter_map(|a| a["path"].as_str());
+        for path in paths.map(PathBuf::from) {
+            if !self.paths.contains(&path) {
+                self.paths.push(path);
+            }
+        }
+        let over = self.paths.len().saturating_sub(HELD_MAX);
+        self.paths.drain(..over);
+        self.at = None;
+        assert!(self.paths.len() <= HELD_MAX);
+    }
+
+    pub fn sent(&mut self, paths: &[PathBuf]) {
+        self.paths.retain(|p| !paths.contains(p));
+    }
+
+    /// Refresh the lease when it is due.
+    pub fn refresh(&mut self, directory: &Path) {
+        if self.paths.is_empty() || self.at.is_some_and(|at| at.elapsed() < HOLD_EVERY) {
+            return;
+        }
+        axel_acp::attach::hold_staged(&self.paths, directory);
+        self.at = Some(Instant::now());
+    }
 }
 
 fn upload_at(body: &Value, directory: &Path) -> Result<PathBuf> {
@@ -63,22 +111,7 @@ fn upload_at(body: &Value, directory: &Path) -> Result<PathBuf> {
     ensure!(data.len() <= FILE_BYTES_MAX as usize * 4 / 3 + 4, "image must be 10 MiB or smaller");
     let bytes = base64::engine::general_purpose::STANDARD.decode(data).context("invalid image encoding")?;
     ensure!(bytes.len() as u64 <= FILE_BYTES_MAX, "image must be 10 MiB or smaller");
-    let extension = image_extension(&bytes).context("use a PNG, JPEG, GIF or WebP image")?;
-    std::fs::create_dir_all(directory).context("creating attachment directory")?;
-    // A generated name prevents a browser-supplied filename escaping the directory.
-    let mut file = tempfile::Builder::new().prefix("image-").suffix(extension).tempfile_in(directory)?;
-    file.write_all(&bytes).context("saving dropped image")?;
-    let path = file.into_temp_path().keep().context("keeping dropped image")?;
-    ensure!(path.metadata()?.len() == bytes.len() as u64, "image was not saved completely");
-    Ok(path)
-}
-
-fn image_extension(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return Some(".png") }
-    if bytes.starts_with(&[0xff, 0xd8, 0xff]) { return Some(".jpg") }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") { return Some(".gif") }
-    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") { return Some(".webp") }
-    None
+    axel_acp::attach::stage_image(&bytes, directory, FILE_BYTES_MAX)
 }
 
 #[cfg(test)]
@@ -114,8 +147,31 @@ mod tests {
         let large = directory.path().join("too-large.png");
         std::fs::File::create(&large).unwrap().set_len(FILE_BYTES_MAX + 1).unwrap();
         assert!(from_message(&json!({ "attachments": [large] })).is_err());
-        assert_eq!(image_extension(b"GIF89a"), Some(".gif"));
-        assert_eq!(image_extension(b"RIFF1234WEBP"), Some(".webp"));
-        assert_eq!(image_extension(&[0xff, 0xd8, 0xff]), Some(".jpg"));
+    }
+
+    #[test]
+    fn a_draft_holds_what_it_attached_until_it_is_sent() {
+        let directory = tempfile::tempdir().unwrap();
+        let staged = axel_acp::attach::stage_image(b"GIF89a", directory.path(), 100).unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let age = || std::fs::File::options().append(true).open(&staged).unwrap().set_modified(old).unwrap();
+        let mtime = || std::fs::metadata(&staged).unwrap().modified().unwrap();
+        let mut held = DraftHold::default();
+        held.attached(&json!({ "attachments": [{ "path": staged, "name": "image.gif" }] }));
+        age();
+        held.refresh(directory.path());
+        assert!(mtime() > old, "the lease was refreshed");
+        age();
+        held.refresh(directory.path());
+        assert_eq!(mtime(), old, "at most once an hour");
+        held.sent(std::slice::from_ref(&staged));
+        held.at = None;
+        held.refresh(directory.path());
+        assert_eq!(mtime(), old, "a sent image is the store's to hold");
+        for i in 0..HELD_MAX + 3 {
+            held.attached(&json!({ "attachments": [{ "path": format!("/x/image-{i}.png") }] }));
+        }
+        assert_eq!(held.paths.len(), HELD_MAX);
+        assert_eq!(held.paths[0], PathBuf::from("/x/image-3.png"), "the oldest go first");
     }
 }

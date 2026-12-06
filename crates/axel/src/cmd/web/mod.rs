@@ -203,6 +203,8 @@ struct ThreadBackend {
     /// one thread), so they never wait behind a poll.
     reader: Mutex<axel_store::Store>,
     updates: Option<Mutex<UpdateState>>,
+    /// The staged images the page's draft may hold, kept alive for `axel gc`.
+    held: Mutex<attachments::DraftHold>,
 }
 
 struct UpdateState {
@@ -269,7 +271,7 @@ impl ThreadBackend {
         let owner_pk = ctx.owner()?.public().to_base58();
         let reader = axel_store::Store::open_default().context(t!("opening ~/.axel/axel.db"))?;
         let updates = (view == Pane::Composer).then(|| Mutex::new(UpdateState { receiver: axel_tui::start_update_check(), hint: None }));
-        Ok(ThreadBackend { thread_id: thread.id, view, owner_pk, reader: Mutex::new(reader), updates })
+        Ok(ThreadBackend { thread_id: thread.id, view, owner_pk, reader: Mutex::new(reader), updates, held: Mutex::default() })
     }
 
     fn send(&self, ctx: &Ctx, body: &Value) -> Result<Value> {
@@ -283,6 +285,10 @@ impl ThreadBackend {
             bail!("{}", t!("that message is longer than {max} bytes", max = MESSAGE_BYTES_MAX));
         }
         let steer = body["steer"].as_bool().unwrap_or(false);
+        // Once sent, the store's reference holds them.
+        if let Ok(mut held) = self.held.lock() {
+            held.sent(&files);
+        }
         let data = axel_tui::load_thread_data(&ctx.store, &self.owner_pk, &self.thread_id)?;
         match message_dispatch(&ctx.store, &data, text, body.get("target"))? {
             Dispatch::Prompt { session_id, text } => {
@@ -377,11 +383,23 @@ impl server::Backend for ThreadBackend {
         self.reader.lock().ok().and_then(|store| store.change_marker().ok())
     }
 
+    fn tick(&self) {
+        if let Ok(mut held) = self.held.lock() {
+            held.refresh(&attachments::staging_dir());
+        }
+    }
+
     fn act(&self, action: Action, body: &Value) -> Result<Value> {
         let ctx = Ctx::open()?;
         match action {
             Action::Send => self.send(&ctx, body),
-            Action::Attach => attachments::attach(body),
+            Action::Attach => {
+                let reply = attachments::attach(body)?;
+                if let Ok(mut held) = self.held.lock() {
+                    held.attached(&reply);
+                }
+                Ok(reply)
+            }
             Action::CycleMode => self.cycle_mode(&ctx, body),
             Action::Answer => {
                 let session_id = self.own_session(&ctx, body)?;

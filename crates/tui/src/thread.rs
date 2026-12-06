@@ -12,6 +12,7 @@ use axel_acp::socket::SkillRef;
 use axel_i18n::t;
 
 use crate::attach::parse_dropped_paths;
+use crate::clipboard::{Clip, Clipboard};
 use crate::input::TextInput;
 use crate::model::{ItemBody, ItemKind, ItemStatus, RuntimeMode, ThreadData, ThreadItem};
 
@@ -375,7 +376,15 @@ pub struct ThreadView {
     pub(crate) slash: crate::slash::SlashMenu,
     /// Workspace files for the word being typed (Ctrl+G, or Tab on a path).
     pub(crate) files: crate::files::FileMenu,
+    /// What Ctrl+V reads, and where a pasted image is staged.
+    pub(crate) clipboard: Clipboard,
+    /// When the draft's staged images last had their lease refreshed.
+    held_at: Option<std::time::Instant>,
 }
+
+/// How often a draft refreshes the lease of its staged images; far below
+/// the week `axel gc` waits.
+const HOLD_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
 
 impl ThreadView {
     pub fn new(thread_id: &str, data: ThreadData) -> Self {
@@ -409,6 +418,8 @@ impl ThreadView {
             mention: crate::mention::MentionMenu::default(),
             slash: crate::slash::SlashMenu::default(),
             files: crate::files::FileMenu::default(),
+            clipboard: Clipboard::detect(),
+            held_at: None,
         };
         v.cursor = v.rows().len().saturating_sub(1);
         v
@@ -940,6 +951,10 @@ impl ThreadView {
         if ctrl && key.code == KeyCode::Char('o') {
             return self.toggle_declutter();
         }
+        if ctrl && key.code == KeyCode::Char('v') {
+            self.paste_clipboard();
+            return ThreadAction::None;
+        }
         // A workspace file being looked up or a path being completed.
         if self.focus == Focus::Composer {
             match self.files.handle_key(key, &mut self.composer) {
@@ -1148,6 +1163,39 @@ impl ThreadView {
     /// before drawing, so keys act on what is on screen.
     pub(crate) fn before_draw(&mut self) {
         self.files.show_incoming(&self.composer);
+        self.hold_draft_images();
+    }
+
+    /// Refresh the lease of the staged images this draft (or the send in
+    /// flight) holds, at most every [`HOLD_EVERY`], so `axel gc` keeps them.
+    fn hold_draft_images(&mut self) {
+        let mut held = self.attachments.clone();
+        if let Some(InFlight::Prompt { attachments, .. }) = &self.in_flight {
+            held.extend(attachments.iter().cloned());
+        }
+        if held.is_empty() || self.held_at.is_some_and(|at| at.elapsed() < HOLD_EVERY) {
+            return;
+        }
+        axel_acp::attach::hold_staged(&held, &self.clipboard.dir);
+        self.held_at = Some(std::time::Instant::now());
+    }
+
+    /// Ctrl+V: an image on the clipboard is staged and becomes a chip; text is
+    /// pasted as a bracketed paste would be.
+    fn paste_clipboard(&mut self) {
+        match self.clipboard.read() {
+            Ok(Clip::Image(bytes)) => match axel_acp::attach::stage_image(&bytes, &self.clipboard.dir, self.clipboard.limit) {
+                Ok(path) => {
+                    self.focus = Focus::Composer;
+                    self.attachments.push(path);
+                    self.set_status(t!("image pasted"));
+                }
+                Err(e) => self.set_error(t!("cannot attach the clipboard image: {error}", error = format!("{e:#}"))),
+            },
+            Ok(Clip::Text(text)) => self.handle_paste(&text),
+            Ok(Clip::Empty) => self.set_status(t!("the clipboard is empty")),
+            Err(e) => self.set_error(e),
+        }
     }
 
     /// Who the composer's text would reach (see [`target_label`]).
@@ -2498,6 +2546,97 @@ mod tests {
         assert_eq!(v.data.items[i].attachments, [file]);
         assert!(matches!(v.handle_key(ctrl('s')),
             ThreadAction::Send { cmd: SendCommand::Steer { item_id }, .. } if item_id == "queued-file"));
+    }
+
+    #[test]
+    fn a_pasted_image_rides_through_a_failed_send_queue_and_edit() {
+        use crate::clipboard::tests::{PNG, clipboard, fake_wl_paste};
+        let tmp = tempfile::tempdir().unwrap();
+        let shot = tmp.path().join("shot.png");
+        std::fs::write(&shot, PNG).unwrap();
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let mut v = ThreadView::new("T1", busy_data());
+        v.clipboard = clipboard(fake_wl_paste(tmp.path(), "text/plain image/png", &shot, "ignored"), tmp.path());
+        let staging = v.clipboard.dir.clone();
+
+        type_str(&mut v, "what is this");
+        v.handle_key(ctrl('v'));
+        assert_eq!(v.attachments.len(), 1, "{:?}", v.status);
+        let image = v.attachments[0].clone();
+        assert!(axel_acp::attach::is_staged(&image, &staging));
+        assert_eq!(std::fs::read(&image).unwrap(), PNG);
+        assert_eq!(v.composer.text(), "what is this", "an image leaves the text alone");
+
+        // A failed send gives the chip back; the retry carries it.
+        assert!(matches!(v.handle_key(key(KeyCode::Enter)),
+            ThreadAction::Send { cmd: SendCommand::Prompt { attachments, .. }, .. } if attachments == [image.clone()]));
+        v.on_reply(Ok(SendReply::Error { message: "offline".into() }));
+        assert_eq!(v.attachments, std::slice::from_ref(&image));
+        assert!(matches!(v.handle_key(key(KeyCode::Enter)),
+            ThreadAction::Send { cmd: SendCommand::Prompt { attachments, .. }, .. } if attachments == [image.clone()]));
+
+        // Queued, then edited: the message keeps it, and removing a chip never deletes the file.
+        v.on_reply(Ok(SendReply::Queued { item_id: "queued-image".into() }));
+        let i = v.data.items.iter().position(|it| it.id == "queued-image").unwrap();
+        assert_eq!(v.data.items[i].attachments, std::slice::from_ref(&image));
+        v.edit_queued(i);
+        v.handle_paste(" please");
+        assert!(matches!(v.handle_key(key(KeyCode::Enter)),
+            ThreadAction::Send { cmd: SendCommand::Edit { text, .. }, .. } if text == "what is this please"));
+        v.on_reply(Ok(SendReply::Ok));
+        let i = v.data.items.iter().position(|it| it.id == "queued-image").unwrap();
+        assert_eq!(v.data.items[i].attachments, std::slice::from_ref(&image));
+        v.attachments = vec![image.clone()];
+        v.remove_attachment(0);
+        assert!(image.exists());
+    }
+
+    #[test]
+    fn ctrl_v_pastes_text_and_says_why_it_cannot_paste() {
+        use crate::clipboard::tests::{clipboard, fake_wl_paste};
+        let tmp = tempfile::tempdir().unwrap();
+        let ctrl_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
+        let mut v = ThreadView::new("T1", data());
+        let file = tmp.path().join("notes.md");
+        std::fs::write(&file, "x").unwrap();
+        // Text goes the bracketed-paste way: prose is typed, a file path becomes a chip.
+        v.clipboard = clipboard(fake_wl_paste(tmp.path(), "text/plain", &file, "hello there"), tmp.path());
+        v.handle_key(ctrl_v);
+        assert_eq!(v.composer.text(), "hello there");
+        v.composer.clear();
+        v.clipboard = clipboard(fake_wl_paste(tmp.path(), "text/plain", &file, &file.display().to_string()), tmp.path());
+        v.handle_key(ctrl_v);
+        assert_eq!(v.attachments, [file.canonicalize().unwrap()]);
+        assert!(v.composer.is_empty());
+        // An image that is no image is refused, and nothing is staged.
+        let bogus = tmp.path().join("bogus.png");
+        std::fs::write(&bogus, "not a png").unwrap();
+        v.clipboard = clipboard(fake_wl_paste(tmp.path(), "image/png", &bogus, ""), tmp.path());
+        v.handle_key(ctrl_v);
+        assert!(v.status_is_error && v.attachments.len() == 1, "{:?}", v.status);
+        assert!(!v.clipboard.dir.exists() || std::fs::read_dir(&v.clipboard.dir).unwrap().count() == 0);
+        // No tool: a status line, not a crash.
+        v.clipboard = clipboard(tmp.path().join("wl-paste-missing"), tmp.path());
+        v.handle_key(ctrl_v);
+        assert!(v.status_is_error && v.status.as_deref().is_some_and(|s| s.contains("wl-paste-missing")), "{:?}", v.status);
+    }
+
+    #[test]
+    fn a_draft_holds_its_staged_images() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut v = ThreadView::new("T1", data());
+        v.clipboard.dir = tmp.path().to_path_buf();
+        let image = axel_acp::attach::stage_image(b"GIF89a", tmp.path(), 100).unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let age = |p: &PathBuf| std::fs::File::options().append(true).open(p).unwrap().set_modified(old).unwrap();
+        age(&image);
+        v.attachments.push(image.clone());
+        v.before_draw();
+        let mtime = || std::fs::metadata(&image).unwrap().modified().unwrap();
+        assert!(mtime() > old, "the draft refreshed its lease");
+        age(&image);
+        v.before_draw();
+        assert_eq!(mtime(), old, "at most once an hour");
     }
 
     #[test]

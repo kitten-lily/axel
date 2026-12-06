@@ -65,6 +65,8 @@ pub trait Backend: Send + Sync + 'static {
     /// A value that changes whenever [`Backend::load`] might return
     /// something new; much cheaper than loading.  `None` when it can't tell.
     fn marker(&self) -> Option<(i64, i64)>;
+    /// Called every poll: cheap upkeep, such as a draft's attachment lease.
+    fn tick(&self) {}
     /// Do `action` (`send`, `answer`, `cancel`) with the page's JSON body.
     fn act(&self, action: Action, body: &Value) -> Result<Value>;
 }
@@ -177,6 +179,7 @@ fn poll(shared: &Shared, backend: &dyn Backend) {
     // For the pane's life: the process ends with its pane, and this with it.
     loop {
         std::thread::sleep(Duration::from_millis(POLL_MS));
+        backend.tick();
         let marker = backend.marker();
         let stale = last_load.elapsed() >= Duration::from_secs(RELOAD_SECS_MAX);
         if marker.is_some() && marker == last_marker && !stale {

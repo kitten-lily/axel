@@ -1,7 +1,9 @@
-//! `axel gc`: prune old turn checkpoints.  Checkpoint refs keep objects alive,
-//! so they go once a thread is archived (after a week) or a turn is old (a
-//! month, keeping the last turns of each session).  Git's own gc then
-//! reclaims the objects.  Runs on demand, and after `axel thread archive`.
+//! `axel gc`: prune old turn checkpoints and staged images.  Checkpoint refs
+//! keep objects alive, so they go once a thread is archived (after a week) or
+//! a turn is old (a month, keeping the last turns of each session).  Git's own
+//! gc then reclaims the objects.  Pasted and uploaded images go after a week
+//! unless something may still send them.  Runs on demand, and after
+//! `axel thread archive`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -10,7 +12,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use axel_i18n::t;
 use axel_acp::checkpoint::REFS;
-use axel_store::{ThreadFilter, ThreadState};
+use axel_store::{AttachmentUse, ItemStatus, ThreadFilter, ThreadState};
 
 use super::Ctx;
 
@@ -20,6 +22,71 @@ pub const ARCHIVED_KEEP_SECS: i64 = 7 * 24 * 3600;
 pub const LIVE_KEEP_SECS: i64 = 30 * 24 * 3600;
 /// …and after that only the latest turns of each session.
 pub const KEEP_TURNS: usize = 20;
+
+/// A staged image nothing holds is removed once it is this old (by mtime).
+pub const ATTACHMENT_KEEP_SECS: i64 = 7 * 24 * 3600;
+
+/// Whether a reference may still send its file: a queued or failed item, a
+/// turn still running in a live session, or a turn that failed, on a thread
+/// that is not archived or deleted.  A thread this store doesn't know holds.
+fn holds(u: &AttachmentUse) -> bool {
+    match u.thread_state {
+        None => true,
+        Some(ThreadState::Archived | ThreadState::Deleted) => false,
+        Some(ThreadState::Open | ThreadState::Done) => {
+            matches!(u.item_status, Some(ItemStatus::Pending | ItemStatus::Failed))
+                || (u.turn_end.is_none() && !u.session_ended)
+                || u.turn_end == Some(ItemStatus::Failed)
+        }
+    }
+}
+
+fn canonical(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// The files the store's references still hold.
+pub fn held_attachments(uses: &[AttachmentUse]) -> HashSet<PathBuf> {
+    uses.iter().filter(|u| holds(u)).map(|u| canonical(Path::new(&u.path))).collect()
+}
+
+/// Remove the staged images in `dir` older than [`ATTACHMENT_KEEP_SECS`] at
+/// `now` that are not `held`; the paths removed.  Drafts hold theirs by
+/// refreshing the mtime ([`axel_acp::attach::hold_staged`]).
+pub fn prune_attachments(dir: &Path, now: i64, held: &HashSet<PathBuf>) -> Result<Vec<PathBuf>> {
+    let mut gone = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(gone),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if !axel_acp::attach::is_staged(&path, dir) {
+            continue;
+        }
+        let Ok(modified) = path.symlink_metadata().and_then(|m| m.modified()) else { continue };
+        let at = modified.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        if now - at <= ATTACHMENT_KEEP_SECS || held.contains(&canonical(&path)) {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => gone.push(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
+        }
+    }
+    gone.sort();
+    Ok(gone)
+}
+
+/// Prune `~/.axel/attachments` against this store's references.
+fn prune_staged(ctx: &Ctx, now: i64) -> Result<Vec<PathBuf>> {
+    let dir = crate::paths::home().join("attachments");
+    let needle = format!("attachments{}{}", std::path::MAIN_SEPARATOR, axel_acp::attach::STAGED_PREFIX);
+    let held = held_attachments(&ctx.store.attachment_uses(&needle)?);
+    prune_attachments(&dir, now, &held)
+}
 
 /// What the pruner knows about a thread.
 #[derive(Clone, Debug, Default)]
@@ -190,6 +257,19 @@ pub fn run(ctx: &Ctx, quiet: bool) -> Result<usize> {
         let message = if total == 1 { t!("1 checkpoint ref pruned").to_string() } else { t!("{n} checkpoint refs pruned", n = total) };
         println!("{message}");
     }
+    match prune_staged(ctx, now) {
+        Ok(gone) => {
+            if !quiet {
+                let message = if gone.len() == 1 { t!("1 staged image removed").to_string() } else { t!("{n} staged images removed", n = gone.len()) };
+                println!("{message}");
+            }
+        }
+        Err(e) => {
+            if !quiet {
+                eprintln!("{}: {e:#}", t!("staged images"));
+            }
+        }
+    }
     Ok(total)
 }
 
@@ -234,6 +314,55 @@ mod tests {
         let gone = expired(&many, now, &info);
         assert_eq!(gone.len(), 5);
         assert!(gone.contains(&format!("{REFS}/T1/S1/5/before")) && !gone.contains(&format!("{REFS}/T1/S1/6/before")));
+    }
+
+    fn aged(path: &Path, secs_ago: i64, now: i64) {
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(u64::try_from(now - secs_ago).unwrap());
+        std::fs::File::options().append(true).open(path).unwrap().set_modified(at).unwrap();
+    }
+
+    #[test]
+    fn staged_images_go_only_when_old_and_unheld() {
+        let d = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let stage = || axel_acp::attach::stage_image(b"GIF89a", d.path(), 100).unwrap();
+        let fresh = stage();
+        let old = stage();
+        let queued = stage();
+        let drafted = stage();
+        let other = d.path().join("notes.png");
+        std::fs::write(&other, b"x").unwrap();
+        for p in [&old, &queued, &drafted, &other] {
+            aged(p, ATTACHMENT_KEEP_SECS + 60, now);
+        }
+        aged(&fresh, ATTACHMENT_KEEP_SECS - 60, now);
+        // A draft's lease refreshes its mtime.
+        axel_acp::attach::hold_staged(std::slice::from_ref(&drafted), d.path());
+        let held = HashSet::from([canonical(&queued)]);
+        let gone = prune_attachments(d.path(), now, &held).unwrap();
+        assert_eq!(gone, vec![old.clone()]);
+        assert!(fresh.exists() && queued.exists() && drafted.exists() && other.exists());
+        assert!(prune_attachments(&d.path().join("missing"), now, &held).unwrap().is_empty());
+    }
+
+    #[test]
+    fn references_hold_while_they_may_still_be_sent() {
+        let u = |item_status, turn_end, session_ended, thread_state| AttachmentUse { path: "/a/image-x.png".into(), item_status, turn_end, session_ended, thread_state };
+        let open = Some(ThreadState::Open);
+        use ItemStatus::{Cancelled, Completed, Failed, Pending};
+        // Queued, failed, in flight, or in a failed turn: held.
+        assert!(holds(&u(Some(Pending), None, false, open)));
+        assert!(holds(&u(Some(Failed), Some(Completed), true, open)));
+        assert!(holds(&u(Some(Completed), None, false, open)), "a turn still running");
+        assert!(holds(&u(Some(Completed), Some(Failed), true, open)), "a failed turn can be retried");
+        assert!(holds(&u(Some(Pending), None, false, None)), "an unknown thread holds");
+        // Delivered, withdrawn, a dead session's unfinished turn, or an archived thread: not held.
+        assert!(!holds(&u(Some(Completed), Some(Completed), false, open)));
+        assert!(!holds(&u(Some(Cancelled), Some(Completed), false, Some(ThreadState::Done))));
+        assert!(!holds(&u(Some(Completed), None, true, open)));
+        assert!(!holds(&u(Some(Pending), None, false, Some(ThreadState::Archived))));
+        let held = held_attachments(&[u(Some(Pending), None, false, open), u(Some(Completed), Some(Completed), false, open)]);
+        assert_eq!(held, HashSet::from([PathBuf::from("/a/image-x.png")]));
     }
 
     #[test]

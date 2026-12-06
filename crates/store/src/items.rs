@@ -5,7 +5,7 @@
 use rusqlite::{OptionalExtension, Row, params};
 use serde_json::Value;
 
-use crate::{ConversationItem, Error, ItemKind, ItemStatus, NewItem, Store, new_id, sql_limit};
+use crate::{AttachmentUse, ConversationItem, ThreadState, Error, ItemKind, ItemStatus, NewItem, Store, new_id, sql_limit};
 
 pub(crate) const ITEM_COLS: &str =
     "id, session_id, thread_id, seq, turn, at, kind, status, ref_id, content_json";
@@ -241,6 +241,58 @@ impl Store {
             row_item,
         )?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Every attachment of a UserMessage item that contains `needle` (a staging
+    /// directory, say), with its item's and turn's status and whether its
+    /// session ended and its thread is archived: what `axel gc` weighs.
+    pub fn attachment_uses(&self, needle: &str) -> Result<Vec<AttachmentUse>, Error> {
+        // The JSON spelling of the needle, for a first cut in SQL.
+        let json_needle = serde_json::to_string(needle)?;
+        let json_needle = json_needle.trim_matches('"');
+        let mut st = self.conn.prepare(
+            "SELECT i.status, i.content_json,
+                    (SELECT e.status FROM conversation_items e
+                      WHERE e.session_id = i.session_id AND e.turn = i.turn AND e.kind = ?2
+                      ORDER BY e.seq DESC LIMIT 1),
+                    EXISTS (SELECT 1 FROM conversation_items e
+                      WHERE e.session_id = i.session_id AND e.turn = i.turn AND e.kind = ?2),
+                    s.ended_at IS NOT NULL, t.state
+             FROM conversation_items i
+             LEFT JOIN sessions s ON s.id = i.session_id
+             LEFT JOIN threads t ON t.id = i.thread_id
+             WHERE i.kind = ?1 AND instr(i.content_json, ?3) > 0",
+        )?;
+        let rows = st.query_map(
+            params![ItemKind::UserMessage.as_str(), ItemKind::TurnEnd.as_str(), json_needle],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, bool>(3)?,
+                    r.get::<_, bool>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (status, content, end_status, ended_turn, session_ended, thread_state) = row?;
+            let content: Value = serde_json::from_str(&content)?;
+            let item_status = status.map(|s| s.parse::<ItemStatus>()).transpose()?;
+            // A TurnEnd always carries a status; one without reads as completed.
+            let turn_end = ended_turn
+                .then(|| end_status.map(|s| s.parse::<ItemStatus>()).transpose())
+                .transpose()?
+                .map(|s| s.unwrap_or(ItemStatus::Completed));
+            let thread_state = thread_state.map(|s| s.parse::<ThreadState>()).transpose()?;
+            let paths = content.get("attachments").and_then(Value::as_array).into_iter().flatten();
+            for path in paths.filter_map(Value::as_str).filter(|p| p.contains(needle)) {
+                out.push(AttachmentUse { path: path.to_string(), item_status, turn_end, session_ended, thread_state });
+            }
+        }
+        Ok(out)
     }
 
     /// Permissions and questions still waiting for an answer, oldest first;

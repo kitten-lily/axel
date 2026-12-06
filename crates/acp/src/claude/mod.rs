@@ -1580,6 +1580,20 @@ mod tests {
     }
 
     #[test]
+    fn a_staged_png_reaches_claude_as_an_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        let path = crate::attach::stage_image(png, dir.path(), crate::attach::MAX_INLINE_IMAGE_BYTES).unwrap();
+        let caps = crate::attach::PromptCaps { image: true, embedded_context: true };
+        let blocks = crate::attach::build_prompt_blocks("what is this", &[path], caps, &mut |w| panic!("{w}"));
+        let m = prompt_to_claude(&json!({ "sessionId": "s1", "prompt": blocks }));
+        let c = &m["message"]["content"];
+        use base64::Engine;
+        let data = base64::prelude::BASE64_STANDARD.encode(png);
+        assert_eq!(c[1]["source"], json!({ "type": "base64", "data": data, "media_type": "image/png" }));
+    }
+
+    #[test]
     fn prompts_become_claude_user_messages() {
         let p = json!({
             "sessionId": "s1",

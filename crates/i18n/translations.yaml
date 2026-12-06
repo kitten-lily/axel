@@ -2074,3 +2074,49 @@
   zh-Hans: "文件搜索需要本机上运行中的智能体会话"
 "this agent's host predates file search; restart its session":
   zh-Hans: "此智能体的主机版本过旧，不支持文件搜索；请重启其会话"
+
+# --- clipboard images (issue #4) ---
+"1 staged image removed":
+  zh-Hans: "已删除 1 张暂存图片"
+"{n} staged images removed":
+  zh-Hans: "已删除 {n} 张暂存图片"
+"staged images":
+  zh-Hans: "暂存图片"
+"cannot attach the clipboard image: {error}":
+  zh-Hans: "无法附加剪贴板图片：{error}"
+"could not read the clipboard image":
+  zh-Hans: "无法读取剪贴板图片"
+"could not read the clipboard":
+  zh-Hans: "无法读取剪贴板"
+"could not read the clipboard: {error}":
+  zh-Hans: "无法读取剪贴板：{error}"
+"could not run {program}: {error}":
+  zh-Hans: "无法运行 {program}：{error}"
+"creating the attachment directory":
+  zh-Hans: "正在创建附件目录"
+"image pasted":
+  zh-Hans: "已粘贴图片"
+"keeping the image":
+  zh-Hans: "正在保留图片"
+"no clipboard here: pasting images needs Wayland or X11":
+  zh-Hans: "这里没有剪贴板：粘贴图片需要 Wayland 或 X11"
+"pasting images needs Linux for now; drop the file in or pick it with Ctrl+G":
+  zh-Hans: "目前粘贴图片仅支持 Linux；请拖入文件或用 Ctrl+G 选择"
+"pasting images needs {program}; install it":
+  zh-Hans: "粘贴图片需要 {program}，请先安装"
+"saving the image":
+  zh-Hans: "正在保存图片"
+"the clipboard image is larger than {limit} bytes; save it and attach a smaller copy":
+  zh-Hans: "剪贴板图片超过 {limit} 字节；请保存后附加一份更小的副本"
+"the clipboard is empty":
+  zh-Hans: "剪贴板为空"
+"the clipboard text is too large to paste":
+  zh-Hans: "剪贴板文本过大，无法粘贴"
+"the image is {size} bytes; the limit is {limit}":
+  zh-Hans: "图片大小为 {size} 字节，上限为 {limit}"
+"the image was not saved completely":
+  zh-Hans: "图片未完整保存"
+"use a PNG, JPEG, GIF or WebP image":
+  zh-Hans: "请使用 PNG、JPEG、GIF 或 WebP 图片"
+"{program} did not answer in time":
+  zh-Hans: "{program} 未及时响应"
