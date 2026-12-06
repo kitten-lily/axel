@@ -77,6 +77,8 @@ const HELD_MAX: usize = 4 * COUNT_MAX;
 pub struct DraftHold {
     paths: Vec<PathBuf>,
     at: Option<Instant>,
+    /// The page load and number of the newest report taken in.
+    report: Option<(String, u64)>,
 }
 
 impl DraftHold {
@@ -92,9 +94,16 @@ impl DraftHold {
         assert!(self.paths.len() <= HELD_MAX);
     }
 
-    /// What the page's draft holds now (at most [`COUNT_MAX`], validated).
-    pub fn draft(&mut self, paths: Vec<PathBuf>) {
+    /// What the page's draft holds now (at most [`COUNT_MAX`], validated), as
+    /// report `seq` of page load `page`.  The page does not wait for one
+    /// report before the next, so one older than the newest taken in from
+    /// the same page is ignored; a new page load starts over.
+    pub fn draft(&mut self, page: &str, seq: u64, paths: Vec<PathBuf>) {
         assert!(paths.len() <= COUNT_MAX);
+        if self.report.as_ref().is_some_and(|(p, s)| p == page && *s >= seq) {
+            return;
+        }
+        self.report = Some((page.to_string(), seq));
         let added = paths.iter().any(|p| !self.paths.contains(p));
         self.paths = paths;
         if added {
@@ -192,21 +201,34 @@ mod tests {
         assert_eq!(mtime(), old, "a sent image is the store's to hold");
         // A failed send keeps the lease; a successful one releases it.
         let lease = std::sync::Mutex::new(DraftHold::default());
-        lease.lock().unwrap().draft(vec![staged.clone()]);
+        lease.lock().unwrap().draft("p", 1, vec![staged.clone()]);
         assert!(deliver(&lease, std::slice::from_ref(&staged), || anyhow::bail!("no agent")).is_err());
         assert_eq!(lease.lock().unwrap().paths, std::slice::from_ref(&staged));
         assert_eq!(deliver(&lease, std::slice::from_ref(&staged), || Ok(json!({ "ok": true }))).unwrap(), json!({ "ok": true }));
         assert!(lease.lock().unwrap().paths.is_empty());
         // A chip added and removed over and over never pushes out the one kept.
         let kept = PathBuf::from("/x/image-kept.png");
-        held.draft(vec![kept.clone()]);
+        held.draft("p", 2, vec![kept.clone()]);
         for i in 0..HELD_MAX * 3 {
             let other = format!("/x/image-{i}.png");
             held.attached(&json!({ "attachments": [{ "path": other }] }));
-            held.draft(vec![kept.clone(), PathBuf::from(&other)]);
-            held.draft(vec![kept.clone()]);
+            let seq = 3 + 2 * i as u64;
+            held.draft("p", seq, vec![kept.clone(), PathBuf::from(&other)]);
+            held.draft("p", seq + 1, vec![kept.clone()]);
         }
         assert_eq!(held.paths, std::slice::from_ref(&kept));
+        // Reports that arrive out of order: the older one is ignored.
+        let b = PathBuf::from("/x/image-b.png");
+        let mut held = DraftHold::default();
+        held.draft("p", 2, vec![b.clone()]);
+        held.draft("p", 1, vec![]);
+        assert_eq!(held.paths, std::slice::from_ref(&b), "a stale empty report keeps B held");
+        held.draft("p", 2, vec![]);
+        assert_eq!(held.paths, std::slice::from_ref(&b), "a repeated number is stale too");
+        // A reloaded page numbers from 1 again, and is taken in.
+        held.draft("q", 1, vec![]);
+        assert!(held.paths.is_empty());
+        held.draft("q", 2, vec![kept.clone()]);
         // Unreported attach replies stop at the cap without evicting anything.
         for i in 0..HELD_MAX * 2 {
             held.attached(&json!({ "attachments": [{ "path": format!("/y/image-{i}.png") }] }));

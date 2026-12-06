@@ -299,8 +299,12 @@ function renderAttachments() {
 }
 
 // The server keeps the draft's staged images alive for `axel gc`: tell it what the draft holds.
+// Reports are not awaited, so each is numbered and the server ignores one older than it has.
+const DRAFT_PAGE = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+let draftSeq = 0;
 function reportDraft() {
-  post("draft", { attachments: attachments.map((a) => a.path) }).catch(() => {});
+  draftSeq += 1;
+  post("draft", { page: DRAFT_PAGE, seq: draftSeq, attachments: attachments.map((a) => a.path) }).catch(() => {});
 }
 
 function addReceivedAttachments(reply) {

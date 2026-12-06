@@ -403,8 +403,10 @@ impl server::Backend for ThreadBackend {
             }
             Action::Draft => {
                 let paths = attachments::from_message(body)?;
+                let page = body["page"].as_str().context("which page?")?;
+                let seq = body["seq"].as_u64().context("which report?")?;
                 if let Ok(mut held) = self.held.lock() {
-                    held.draft(paths);
+                    held.draft(page, seq, paths);
                 }
                 Ok(json!({}))
             }
