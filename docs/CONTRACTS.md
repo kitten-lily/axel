@@ -593,13 +593,14 @@ pub enum HostOutcome { Stopped, Restart { executable: PathBuf, handoff: HostRest
 pub fn self_exe() -> std::io::Result<PathBuf>;   // this binary, to start again: `<path> (deleted)` after a reinstall reads as `<path>` (the new build), else `axel`; every self-launch uses it
 pub async fn run_host(cfg: HostConfig, store: axel_store::Store, signer: axel_identity::Keypair, out: impl std::io::Write + Send, restart: impl AsyncFnMut(i64) -> Option<PathBuf>) -> anyhow::Result<HostOutcome>;
 // HostConfig::restart: Option<HostRestart> continues the same managed session row,
-// requires session/load of the specified native id, and restores the pending item ids in queue order.
+// requires session/load of the specified native id, restores the pending item ids in queue order,
+// and cannot be combined with a session deadline.
 //   - at an idle boundary after migration, asks the caller for a compatible executable;
 //     if supplied, stops the adapter and returns Restart without ending the session or cancelling its queue
 //   - bounded single-turn workers and callers without a compatible executable keep the manual recovery path
 //     and report the stale host once automatic restart is unavailable
-//   - a replacement that fails to resume records an Error and cancels its pending handoff items;
-//     it ends the session if it still owns the conversation
+//   - a failed adapter shutdown before restart or a replacement that fails to resume records an Error
+//     and cancels its pending handoff items; it ends the session if it still owns the conversation
 //   - spawns adapter, initialize (clientCapabilities fs read/write = true, terminal = false), session/new {cwd, mcpServers: []} (or session/load when resume_native_id and agent supports loadSession)
 //   - stores native session id via store.update_session(harness_session_id)
 //   - serves socket commands; `prompt` sends session/prompt and streams updates into store items; `cancel` → session/cancel
