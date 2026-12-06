@@ -14,3 +14,5 @@ base64.workspace = true
 sha2.workspace = true
 # The control connection (control.rs): WebSocket framing over a Unix socket, no async runtime.
 tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+# getuid, for the server socket's per-user fallback (control.rs).
+libc.workspace = true
