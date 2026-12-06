@@ -1319,9 +1319,10 @@ impl Store { pub fn attachment_uses(&self, needle: &str) -> Result<Vec<Attachmen
 pub const ATTACHMENT_KEEP_SECS: i64 = 7 * 24 * 3600;
 pub fn held_attachments(uses: &[AttachmentUse]) -> HashSet<PathBuf>;
 pub fn prune_attachments(dir: &Path, now: i64, held: &HashSet<PathBuf>) -> Result<Vec<PathBuf>>;
-// web: server::Backend gains `fn tick(&self) {}`, called every poll. The composer's backend keeps a
-// cmd::web::attachments::DraftHold of the staged images /api/attach returned (at most 32, oldest
-// dropped), drops those /api/send carries, and refreshes the rest hourly from tick.
+// web: server::Backend gains `fn tick(&self) {}`, called every poll. POST /api/draft {attachments: [String]} -> {}:
+// the page reports its draft's chips after every attach and chip removal. The composer's backend keeps a
+// cmd::web::attachments::DraftHold: the last report, plus /api/attach replies since (up to 32, never evicting),
+// less what a successful /api/send carried (a failed send keeps the lease); refreshed hourly from tick.
 ```
 A staged image is deleted by `axel gc` only when it is older than seven days by
 mtime and no reference holds it. A reference holds it on a thread that is not
@@ -1330,8 +1331,9 @@ or when its turn has no `TurnEnd` yet in a session that has not ended, or that
 turn ended `Failed`. A thread this store does not know holds its references.
 Drafts are not in the store: the terminal composer and the web composer's
 server refresh the mtime of the staged images a draft holds at least hourly, so
-a draft never ages out while its pane is open. The page reports no chip
-removal, so the web server may hold a removed chip's image until the pane closes. Removing a chip never deletes a file. Only files named
+a draft never ages out while its pane is open. The page reports its chips to
+the server after every attach and removal; a lease is released only by such a
+report or by a send that succeeded. Removing a chip never deletes a file. Only files named
 `image-*` directly in `~/.axel/attachments` are considered; files a remote host
 unpacked into its subdirectories are left alone.
 

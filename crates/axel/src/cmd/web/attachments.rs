@@ -65,12 +65,14 @@ pub fn staging_dir() -> PathBuf {
 
 /// How often a draft's staged images get their lease refreshed; far below the week `axel gc` waits.
 const HOLD_EVERY: Duration = Duration::from_secs(3600);
-/// Chips the page removed are not reported, so the list is capped.
+/// Attach replies the page has not reported back yet are kept up to this many;
+/// a report replaces the list, and nothing held is ever evicted.
 const HELD_MAX: usize = 4 * COUNT_MAX;
 
-/// The staged images the page's draft may hold: added when attached,
-/// dropped when sent.  While the pane is open their mtime is refreshed,
-/// so `axel gc` leaves them alone.
+/// The staged images the page's draft holds: what the page last reported
+/// (`/api/draft`, after every attach and chip removal), plus attach replies
+/// since, less what a send delivered.  While the pane is open their mtime is
+/// refreshed, so `axel gc` leaves them alone.
 #[derive(Default)]
 pub struct DraftHold {
     paths: Vec<PathBuf>,
@@ -82,16 +84,25 @@ impl DraftHold {
     pub fn attached(&mut self, reply: &Value) {
         let paths = reply["attachments"].as_array().into_iter().flatten().filter_map(|a| a["path"].as_str());
         for path in paths.map(PathBuf::from) {
-            if !self.paths.contains(&path) {
+            if !self.paths.contains(&path) && self.paths.len() < HELD_MAX {
                 self.paths.push(path);
             }
         }
-        let over = self.paths.len().saturating_sub(HELD_MAX);
-        self.paths.drain(..over);
         self.at = None;
         assert!(self.paths.len() <= HELD_MAX);
     }
 
+    /// What the page's draft holds now (at most [`COUNT_MAX`], validated).
+    pub fn draft(&mut self, paths: Vec<PathBuf>) {
+        assert!(paths.len() <= COUNT_MAX);
+        let added = paths.iter().any(|p| !self.paths.contains(p));
+        self.paths = paths;
+        if added {
+            self.at = None;
+        }
+    }
+
+    /// After a successful send only: the store's reference holds them now.
     pub fn sent(&mut self, paths: &[PathBuf]) {
         self.paths.retain(|p| !paths.contains(p));
     }
@@ -104,6 +115,17 @@ impl DraftHold {
         axel_acp::attach::hold_staged(&self.paths, directory);
         self.at = Some(Instant::now());
     }
+}
+
+/// Send `files` with `send`; only once it succeeded does the store's
+/// reference hold them, so only then does the draft release their lease.
+/// A failed send keeps its chips in the page, and so their lease.
+pub fn deliver(held: &std::sync::Mutex<DraftHold>, files: &[PathBuf], send: impl FnOnce() -> Result<Value>) -> Result<Value> {
+    let reply = send()?;
+    if let Ok(mut held) = held.lock() {
+        held.sent(files);
+    }
+    Ok(reply)
 }
 
 fn upload_at(body: &Value, directory: &Path) -> Result<PathBuf> {
@@ -168,10 +190,28 @@ mod tests {
         held.at = None;
         held.refresh(directory.path());
         assert_eq!(mtime(), old, "a sent image is the store's to hold");
-        for i in 0..HELD_MAX + 3 {
-            held.attached(&json!({ "attachments": [{ "path": format!("/x/image-{i}.png") }] }));
+        // A failed send keeps the lease; a successful one releases it.
+        let lease = std::sync::Mutex::new(DraftHold::default());
+        lease.lock().unwrap().draft(vec![staged.clone()]);
+        assert!(deliver(&lease, std::slice::from_ref(&staged), || anyhow::bail!("no agent")).is_err());
+        assert_eq!(lease.lock().unwrap().paths, std::slice::from_ref(&staged));
+        assert_eq!(deliver(&lease, std::slice::from_ref(&staged), || Ok(json!({ "ok": true }))).unwrap(), json!({ "ok": true }));
+        assert!(lease.lock().unwrap().paths.is_empty());
+        // A chip added and removed over and over never pushes out the one kept.
+        let kept = PathBuf::from("/x/image-kept.png");
+        held.draft(vec![kept.clone()]);
+        for i in 0..HELD_MAX * 3 {
+            let other = format!("/x/image-{i}.png");
+            held.attached(&json!({ "attachments": [{ "path": other }] }));
+            held.draft(vec![kept.clone(), PathBuf::from(&other)]);
+            held.draft(vec![kept.clone()]);
+        }
+        assert_eq!(held.paths, std::slice::from_ref(&kept));
+        // Unreported attach replies stop at the cap without evicting anything.
+        for i in 0..HELD_MAX * 2 {
+            held.attached(&json!({ "attachments": [{ "path": format!("/y/image-{i}.png") }] }));
         }
         assert_eq!(held.paths.len(), HELD_MAX);
-        assert_eq!(held.paths[0], PathBuf::from("/x/image-3.png"), "the oldest go first");
+        assert_eq!(held.paths[0], kept);
     }
 }

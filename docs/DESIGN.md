@@ -895,7 +895,7 @@ Ctrl+V there says to drop the file in or pick it with Ctrl+G. Linked devices are
 Staged images are removed by `axel gc` after 7 days unless something may still send them: a
 queued or failed message, a turn still running in a live session, or a turn that failed, on a
 thread that is not archived. Drafts are not in the store, so the terminal composer, and the web
-composer's server for the images it handed to its page, refresh their mtime every hour; removing a chip never deletes
+composer's server for the chips its page reports, refresh their mtime every hour; removing a chip never deletes
 the file, since the same path may be queued or in flight.
 
 **So is Codex's** (`axel codex-acp`, `axel-acp/src/codex/`). Zed's `codex-acp` compiles

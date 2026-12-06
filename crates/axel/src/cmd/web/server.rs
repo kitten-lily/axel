@@ -82,6 +82,8 @@ pub enum Action {
     /// Open the thread controls (Ctrl+D in the composer).
     OpenControls,
     Attach,
+    /// The staged images the page's draft holds now.
+    Draft,
     CycleMode,
 }
 
@@ -90,6 +92,7 @@ impl Action {
         match path {
             "/api/cycle_mode" => Some(Action::CycleMode),
             "/api/attach" => Some(Action::Attach),
+            "/api/draft" => Some(Action::Draft),
             "/api/send" => Some(Action::Send),
             "/api/answer" => Some(Action::Answer),
             "/api/cancel" => Some(Action::Cancel),

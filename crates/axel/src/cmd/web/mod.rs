@@ -285,12 +285,13 @@ impl ThreadBackend {
             bail!("{}", t!("that message is longer than {max} bytes", max = MESSAGE_BYTES_MAX));
         }
         let steer = body["steer"].as_bool().unwrap_or(false);
-        // Once sent, the store's reference holds them.
-        if let Ok(mut held) = self.held.lock() {
-            held.sent(&files);
-        }
+        attachments::deliver(&self.held, &files, || self.dispatch(ctx, text, &files, steer, body.get("target")))
+    }
+
+    fn dispatch(&self, ctx: &Ctx, text: &str, files: &[PathBuf], steer: bool, target: Option<&Value>) -> Result<Value> {
+        let files = files.to_vec();
         let data = axel_tui::load_thread_data(&ctx.store, &self.owner_pk, &self.thread_id)?;
-        match message_dispatch(&ctx.store, &data, text, body.get("target"))? {
+        match message_dispatch(&ctx.store, &data, text, target)? {
             Dispatch::Prompt { session_id, text } => {
                 let reply = super::ui::send_to_session(ctx, &session_id, SendCommand::Prompt { text, attachments: files, steer, skills: vec![] })?;
                 reply_json(reply)
@@ -399,6 +400,13 @@ impl server::Backend for ThreadBackend {
                     held.attached(&reply);
                 }
                 Ok(reply)
+            }
+            Action::Draft => {
+                let paths = attachments::from_message(body)?;
+                if let Ok(mut held) = self.held.lock() {
+                    held.draft(paths);
+                }
+                Ok(json!({}))
             }
             Action::CycleMode => self.cycle_mode(&ctx, body),
             Action::Answer => {

@@ -298,6 +298,11 @@ function renderAttachments() {
   $("attachments").innerHTML = attachments.map((a, i) => `<span class="attachment"><span title="${esc(a.path)}">▧ ${esc(a.name)}</span><button type="button" data-remove="${i}" aria-label="Remove ${esc(a.name)}">×</button></span>`).join("");
 }
 
+// The server keeps the draft's staged images alive for `axel gc`: tell it what the draft holds.
+function reportDraft() {
+  post("draft", { attachments: attachments.map((a) => a.path) }).catch(() => {});
+}
+
 function addReceivedAttachments(reply) {
   const combined = [...new Map([...attachments, ...reply.attachments].map((a) => [a.path, a])).values()];
   if (combined.length > ATTACHMENTS_MAX) throw new Error(`at most ${ATTACHMENTS_MAX} attachments`);
@@ -339,6 +344,7 @@ async function receiveAttachments(files, text, paste = false) {
     setStatus(e.message, true);
   } finally {
     attaching = false;
+    reportDraft();
     updateDraftPin();
     if (thread) renderComposer();
     input.focus();
@@ -371,6 +377,7 @@ function setupAttachments() {
     const button = e.target.closest("[data-remove]");
     if (!button || busy || attaching) return;
     attachments.splice(Number(button.dataset.remove), 1);
+    reportDraft();
     updateDraftPin();
     renderAttachments();
     if (thread) renderComposer();
