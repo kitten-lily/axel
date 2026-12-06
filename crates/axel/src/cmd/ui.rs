@@ -6,6 +6,7 @@
 //! hand.  Calls that open the panes a command exists for are errors.
 
 use anyhow::{Context, Result};
+use axel_acp::socket::SkillRef;
 use axel_i18n::t;
 use axel_tui::{Deps, Outcome, Screen, SendCommand, SendReply};
 use axel_store::SessionRuntime;
@@ -219,7 +220,7 @@ pub fn run_inline(screen: Option<ScreenArg>, thread: Option<String>) -> Result<(
 
     let cwd = std::env::current_dir().context(t!("reading the current directory"))?;
     let send = |session_id: &str, cmd: SendCommand| -> Result<SendReply> { send_to_session(&ctx, session_id, cmd) };
-    let summon = |thread_id: &str, agent: &str, text: &str, files: &[std::path::PathBuf]| -> Result<String> { summon(&ctx, thread_id, agent, text, files) };
+    let summon = |thread_id: &str, agent: &str, text: &str, files: &[std::path::PathBuf], skills| -> Result<String> { summon(&ctx, thread_id, agent, text, files, skills) };
     let runtime_label = |h: &axel_store::Harness| launch::runtime_label(h);
     // From the floating launcher, a thread docks into the window under it:
     // the conversation above, the composer below, and the launcher closes.
@@ -958,7 +959,7 @@ pub fn run_compose(thread_id: &str, return_dashboard: Option<&str>) -> Result<()
     super::rex_link::spawn(thread_id.to_string());
     let cwd = std::env::current_dir().context(t!("reading the current directory"))?;
     let send = |session_id: &str, cmd: SendCommand| -> Result<SendReply> { send_to_session(&ctx, session_id, cmd) };
-    let summon = |thread_id: &str, agent: &str, text: &str, files: &[std::path::PathBuf]| -> Result<String> { summon(&ctx, thread_id, agent, text, files) };
+    let summon = |thread_id: &str, agent: &str, text: &str, files: &[std::path::PathBuf], skills| -> Result<String> { summon(&ctx, thread_id, agent, text, files, skills) };
     let runtime_label = |h: &axel_store::Harness| launch::runtime_label(h);
     let open_controls = |thread_id: &str| {
         if let Some(rex) = &ctx.rex {
@@ -1199,7 +1200,7 @@ pub fn run_ask(thread_id: &str, item_id: &str) -> Result<()> {
     }
     let cwd = std::env::current_dir().context(t!("reading the current directory"))?;
     let send = |session_id: &str, cmd: SendCommand| -> Result<SendReply> { send_to_session(&ctx, session_id, cmd) };
-    let summon = |_: &str, _: &str, _: &str, _: &[std::path::PathBuf]| -> Result<String> { anyhow::bail!("not from here") };
+    let summon = |_: &str, _: &str, _: &str, _: &[std::path::PathBuf], _: Vec<SkillRef>| -> Result<String> { anyhow::bail!("not from here") };
     let runtime_label = |h: &axel_store::Harness| launch::runtime_label(h);
     let start_swarm = |thread: &str, command: &str| super::swarm::from_composer(&ctx, thread, command);
     let open_directory = |thread: &str| super::directory::open(&ctx, thread);
@@ -1316,7 +1317,7 @@ pub fn run_answer(thread_id: &str, item_id: &str) -> Result<()> {
     let ctx = Ctx::open()?;
     let cwd = std::env::current_dir().context(t!("reading the current directory"))?;
     let send = |session_id: &str, cmd: SendCommand| -> Result<SendReply> { send_to_session(&ctx, session_id, cmd) };
-    let summon = |_: &str, _: &str, _: &str, _: &[std::path::PathBuf]| -> Result<String> { anyhow::bail!("not from here") };
+    let summon = |_: &str, _: &str, _: &str, _: &[std::path::PathBuf], _: Vec<SkillRef>| -> Result<String> { anyhow::bail!("not from here") };
     let runtime_label = |h: &axel_store::Harness| launch::runtime_label(h);
     let start_swarm = |thread: &str, command: &str| super::swarm::from_composer(&ctx, thread, command);
     let open_directory = |thread: &str| super::directory::open(&ctx, thread);
@@ -1629,13 +1630,13 @@ fn revive(ctx: &Ctx, session: &axel_store::Session, text: &str, attachments: &[s
 }
 
 /// Start another agent on a thread with `text` as its first message.
-pub(crate) fn summon(ctx: &Ctx, thread_id: &str, agent_name: &str, text: &str, files: &[std::path::PathBuf]) -> Result<String> {
-    summon_with(ctx, thread_id, agent_name, text, files, false)
+pub(crate) fn summon(ctx: &Ctx, thread_id: &str, agent_name: &str, text: &str, files: &[std::path::PathBuf], skills: Vec<SkillRef>) -> Result<String> {
+    summon_with(ctx, thread_id, agent_name, text, files, skills, false)
 }
 
 /// [`summon`], with `fresh` starting a new harness conversation instead of
 /// resuming the agent's last one on the thread (a reset).
-pub(crate) fn summon_with(ctx: &Ctx, thread_id: &str, agent_name: &str, text: &str, files: &[std::path::PathBuf], fresh: bool) -> Result<String> {
+pub(crate) fn summon_with(ctx: &Ctx, thread_id: &str, agent_name: &str, text: &str, files: &[std::path::PathBuf], skills: Vec<SkillRef>, fresh: bool) -> Result<String> {
     // `atlas@mini` runs it on that host, `atlas@local` here; plain `atlas`
     // wherever it runs by default.
     let (name, asked) = match agent_name.split_once('@') {
@@ -1644,7 +1645,7 @@ pub(crate) fn summon_with(ctx: &Ctx, thread_id: &str, agent_name: &str, text: &s
     };
     let agent = ctx.store.agent_by_name(name)?.with_context(|| t!("no agent named {name}", name = format!("{name:?}")))?;
     if let super::host::Placement::Host(h) = super::host::placement(ctx, &agent.pubkey, asked)? {
-        return super::host::launch_remote(ctx, &h.label, thread_id, &agent.name, text, files);
+        return super::host::launch_remote(ctx, &h.label, thread_id, &agent.name, text, files, skills);
     }
     let thread = ctx.store.get_thread(thread_id)?.with_context(|| t!("no thread {id}", id = thread_id))?;
     // Back on a thread it worked on: it picks up its own conversation there,
@@ -1659,7 +1660,7 @@ pub(crate) fn summon_with(ctx: &Ctx, thread_id: &str, agent_name: &str, text: &s
         thread_id: Some(thread.id),
         attachments: vec![],
     };
-    let opts = launch::LaunchOptions { mode_cap: None, target: launch::Target::NewWindow, runtime: Some(SessionRuntime::Managed), prompt: Some(text.to_string()), attachments: files.to_vec(), skills: vec![], work_dir: None, resume };
+    let opts = launch::LaunchOptions { mode_cap: None, target: launch::Target::NewWindow, runtime: Some(SessionRuntime::Managed), prompt: Some(text.to_string()), attachments: files.to_vec(), skills, work_dir: None, resume };
     match launch::launch(ctx, req, opts)? {
         // No Rex to host it in (e.g. summoned from an agent's process): run detached.
         launch::Launched::Managed { session_id, host_spec: Some(spec), .. } => {

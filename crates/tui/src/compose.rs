@@ -172,11 +172,11 @@ fn carry_out(deps: &Deps, thread_id: &str, v: &mut ThreadView, action: ThreadAct
             v.on_reply(reply);
             return Next::Refresh;
         }
-        ThreadAction::Summon { thread_id, agent, text, attachments } => {
+        ThreadAction::Summon { thread_id, agent, text, attachments, skills } => {
             // A bare `@name` summons with no text: the name is the mention.
             let mention = if text.is_empty() { format!("@{agent}") } else { text.clone() };
             let _ = glue::expand_mentioned(deps.store, &thread_id, &mention);
-            let reply = (deps.summon)(&thread_id, &agent, &text, &attachments).map_err(|e| format!("{e:#}"));
+            let reply = (deps.summon)(&thread_id, &agent, &text, &attachments, skills).map_err(|e| format!("{e:#}"));
             v.on_reply(reply.map(|_| crate::thread::SendReply::Ok));
             return Next::Refresh;
         }
@@ -541,7 +541,7 @@ mod tests {
         let keystore = axel_identity::Keystore::open_at(Default::default(), false).unwrap();
         let deps = Deps {
             store: &store, keystore: &keystore, cwd: Default::default(), harnesses: vec![],
-            send: &|_, _| unreachable!(), summon: &|_, _, _, _| unreachable!(),
+            send: &|_, _| unreachable!(), summon: &|_, _, _, _, _| unreachable!(),
             runtime_label: &|_| unreachable!(), open_thread: None, focus_peer: None,
             fit_prompt: None, manage_thread: None, open_controls: None, open_terminal: None,
             start_swarm: None, open_directory: None,

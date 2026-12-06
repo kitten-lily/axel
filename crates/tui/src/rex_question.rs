@@ -299,7 +299,7 @@ mod tests {
             sent.borrow_mut().push(cmd);
             Ok(SendReply::Ok)
         };
-        let summon = |_: &str, _: &str, _: &str, _: &[std::path::PathBuf]| -> Result<String> { anyhow::bail!("not in tests") };
+        let summon = |_: &str, _: &str, _: &str, _: &[std::path::PathBuf], _: Vec<axel_acp::socket::SkillRef>| -> Result<String> { anyhow::bail!("not in tests") };
         let runtime_label = |_: &axel_store::Harness| String::new();
         let deps = Deps {
             store: &f.store, keystore: &f.keystore, cwd: f.directory.clone(), harnesses: vec![],

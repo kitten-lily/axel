@@ -265,7 +265,7 @@ fn deliver(
         Some(h) => format!("{name}@{h}"),
         None => name,
     };
-    let session = super::ui::summon(ctx, thread_id, &target, text, &[])?;
+    let session = super::ui::summon(ctx, thread_id, &target, text, &[], vec![])?;
     Ok(Outcome::Summoned { session })
 }
 

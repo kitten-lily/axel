@@ -616,7 +616,8 @@ pub mod socket {  // JSON lines over a unix socket
     // The host resolves owner $name tokens and leading /name before catch-up. An explicit selection keeps its path on edits
     // and retries while the token remains. A disabled or missing selection goes through as text.
     // The host sends _meta.axel { ownerTextBytes, skills } to session/prompt and _axel/steer.
-    // The composer and queued item model carry SkillRefs; managed relaunch passes them as initial_skills.
+    // The composer and queued item model carry SkillRefs; managed summon and relaunch pass them as initial_skills.
+    // Remote summon jobs carry those same identities; Codex binds them when the exact pair is available there.
     // Codex checks the exact pair, normalizes owner invocations to $name, and appends typed skill input.
     // Codex can resolve raw $mentions, so the adapter quotes only skill mentions in catch-up and relays. Built-in slash commands take priority.
     // Owner slash commands wait for their own turn.
@@ -968,7 +969,7 @@ host::fetch_checkpoints(host: &Environment, dir: &Path, thread_id: &str) -> Resu
 pub enum Screen { Dashboard, Launcher, Inbox, Thread(String /*thread_id*/) }
 pub enum Outcome { Launch(LaunchRequest), FocusSession(String), OpenLog(String /*session_id*/), Quit }
 // Deps gains: pub send: &'a dyn Fn(&str /*session_id*/, axel_acp::socket::Command) -> anyhow::Result<axel_acp::socket::Reply>
-//            pub summon: &'a dyn Fn(&str /*thread_id*/, &str /*agent name*/, &str /*text*/) -> anyhow::Result<String /*session_id*/>
+//            pub summon: &'a dyn Fn(&str /*thread_id*/, &str /*agent name*/, &str /*text*/, &[PathBuf] /*attachments*/, Vec<SkillRef>) -> anyhow::Result<String /*session_id*/>
 ```
 Thread view: header (title · agents with state glyphs · env · tokens · $), timeline from `thread_items` + `turns` (turns used only when a session has no local items anywhere, not merely outside the latest 500-item window), folds for consecutive ToolCall items between prose, Space/→ expands a fold, Shift-Space folds all, `l` → `Outcome::OpenLog(session_id of item under cursor or latest live)`, pending Permission/Question rendered inline with options; ↑/↓ moves, Enter on a pending item picks the highlighted option → `send(Answer)`; composer at the bottom: Enter → `send(Prompt)` to the thread's latest live managed session, or `summon()` when text starts with `@name` (or when no live session exists: summon the thread's last agent); Esc → Dashboard. Dashboard: Enter on a thread → `Screen::Thread`. Poll every 300 ms while a session is live.
 

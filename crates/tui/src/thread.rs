@@ -194,7 +194,7 @@ pub enum ThreadAction {
     Back,
     OpenLog(String),
     Send { session_id: String, cmd: SendCommand },
-    Summon { thread_id: String, agent: String, text: String, attachments: Vec<PathBuf> },
+    Summon { thread_id: String, agent: String, text: String, attachments: Vec<PathBuf>, skills: Vec<SkillRef> },
     /// Ctrl+D: the thread controls (reset, move, settle, archive, stop, rename).
     Manage,
     /// Ctrl+T: a floating shell in the thread's workspace.
@@ -1658,7 +1658,7 @@ impl ThreadView {
                 self.sending = true;
                 self.set_status(t!("summoning @{agent}…", agent = agent));
                 self.follow = true;
-                ThreadAction::Summon { thread_id: self.thread_id.clone(), agent, text, attachments }
+                ThreadAction::Summon { thread_id: self.thread_id.clone(), agent, text, attachments, skills }
             }
             Dispatch::NoTarget => {
                 self.set_status(t!("no agent on this thread yet · start with @name"));
@@ -2263,7 +2263,7 @@ mod tests {
         type_str(&mut v, "@nova take over");
         assert_eq!(
             v.handle_key(key(KeyCode::Enter)),
-            ThreadAction::Summon { thread_id: "T1".into(), agent: "nova".into(), text: "@nova take over".into(), attachments: vec![] }
+            ThreadAction::Summon { thread_id: "T1".into(), agent: "nova".into(), text: "@nova take over".into(), attachments: vec![], skills: vec![] }
         );
         v.on_reply(Err("spawn failed".into()));
         assert_eq!(v.status.as_deref(), Some("error: spawn failed"));

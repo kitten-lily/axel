@@ -290,7 +290,7 @@ impl ThreadBackend {
                 reply_json(reply)
             }
             Dispatch::Summon { agent, text } => {
-                super::ui::summon(ctx, &self.thread_id, &agent, &text, &files)?;
+                super::ui::summon(ctx, &self.thread_id, &agent, &text, &files, vec![])?;
                 Ok(json!({ "note": t!("summoning @{agent}…", agent = agent) }))
             }
             Dispatch::NoTarget => {

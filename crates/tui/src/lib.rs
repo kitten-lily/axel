@@ -123,8 +123,8 @@ pub type ManageThreadFn<'a> = dyn Fn(&str, ThreadOp) -> anyhow::Result<()> + 'a;
 /// `open_thread(thread_id)`: show a thread outside this TUI.
 pub type OpenThreadFn<'a> = dyn Fn(&str) -> anyhow::Result<()> + 'a;
 
-/// `summon(thread_id, agent_name, text, attachments) -> session_id`.
-pub type SummonFn<'a> = dyn Fn(&str, &str, &str, &[PathBuf]) -> anyhow::Result<String> + 'a;
+/// `summon(thread_id, agent_name, text, attachments, skills) -> session_id`.
+pub type SummonFn<'a> = dyn Fn(&str, &str, &str, &[PathBuf], Vec<axel_acp::socket::SkillRef>) -> anyhow::Result<String> + 'a;
 
 /// Launch a composer swarm on a thread and return its status.
 pub type StartSwarmFn<'a> = dyn Fn(&str, &str) -> anyhow::Result<String> + 'a;
