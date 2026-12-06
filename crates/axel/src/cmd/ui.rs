@@ -231,7 +231,7 @@ pub fn run_inline(screen: Option<ScreenArg>, thread: Option<String>) -> Result<(
         if let Some((window, Some(_))) = locate_block(rex, block)? {
             return dock_thread(&ctx, rex, tid, Some(&window));
         }
-        open_split_tab(&ctx, tid, Some(block))
+        open_split_tab(&ctx, tid, Some(block)).map(drop)
     };
     let open_thread_ref: Option<&axel_tui::OpenThreadFn> = if ctx.rex.is_some() { Some(&open_thread) } else { None };
     // The prompt and the recent threads under it hand focus to each other.
@@ -525,7 +525,30 @@ pub fn open_split(thread_id: &str) -> Result<()> {
         drop(ctx);
         return run_inline(Some(ScreenArg::Thread), Some(thread_id.to_string()));
     }
+    open_split_tab(&ctx, thread_id, None).map(drop)
+}
+
+/// Open `thread_id` in a new tab of this Rex session, as `axel thread split`
+/// does there; the tab's window id.
+pub fn open_split_window(thread_id: &str) -> Result<String> {
+    let ctx = Ctx::open()?;
     open_split_tab(&ctx, thread_id, None)
+}
+
+/// Bring `window_id` to the front with its composer focused; false when this
+/// session has no such window.
+pub fn focus_thread_window(rex: &axel_rex::Rex, window_id: &str) -> Result<bool> {
+    let view = rex.view()?;
+    let Some(window) = view.get("windows").and_then(|w| w.as_array()).into_iter().flatten().find(|w| w.get("window_id").and_then(|i| i.as_str()) == Some(window_id)) else {
+        return Ok(false);
+    };
+    rex.focus_window(window_id)?;
+    let blocks = window.get("layers").and_then(|l| l.as_array()).into_iter().flatten().filter_map(|l| l.get("blocks")?.as_array()).flatten();
+    let compose = blocks.filter(|b| b.get("label").and_then(|l| l.as_str()) == Some(COMPOSE_LABEL)).find_map(|b| b.get("block_id")?.as_str());
+    if let Some(block) = compose {
+        rex.api_call("session.focus_block", serde_json::json!({ "block_id": block }))?;
+    }
+    Ok(true)
 }
 
 /// `axel thread open` inside Rex: this pane becomes the conversation, with
@@ -843,7 +866,7 @@ fn find_split(node: &serde_json::Value, want: &dyn Fn(&str, &str) -> bool) -> Op
 }
 
 /// A new Rex tab with the stream above and the composer below; the composer gets focus.
-fn open_split_tab(ctx: &Ctx, thread_id: &str, return_dashboard: Option<&str>) -> Result<()> {
+fn open_split_tab(ctx: &Ctx, thread_id: &str, return_dashboard: Option<&str>) -> Result<String> {
     let rex = ctx.rex.as_ref().context(t!("not inside Rex"))?;
     let thread = ctx.store.get_thread(thread_id)?.with_context(|| t!("no thread {id}", id = thread_id))?;
     let display = Display::chosen();
@@ -859,7 +882,7 @@ fn open_split_tab(ctx: &Ctx, thread_id: &str, return_dashboard: Option<&str>) ->
     if let Some(b) = w.block_ids.get(1) {
         let _ = rex.api_call("session.focus_block", serde_json::json!({ "block_id": b }));
     }
-    Ok(())
+    Ok(w.window_id)
 }
 
 /// `axel thread stream`: the top pane.

@@ -1799,6 +1799,8 @@
   zh-Hans: "Axel：聚焦输入框"
 "Put the cursor in this thread's composer.":
   zh-Hans: "把光标放到此话题的输入框中。"
+"opening the activation lock {path}":
+  zh-Hans: "打开激活锁 {path}"
 "Axel offers no action {action}":
   zh-Hans: "Axel 没有提供操作 {action}"
 "the thread is gone":

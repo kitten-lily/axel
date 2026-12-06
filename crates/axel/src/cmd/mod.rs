@@ -1,6 +1,7 @@
 //! Command dispatch and shared context.
 
 pub(crate) mod swarm;
+mod activate;
 mod agent;
 mod claude_profile;
 mod convert;

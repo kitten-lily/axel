@@ -72,9 +72,22 @@ impl ThreadAction {
     }
 }
 
-/// Start the link for the composer of `thread_id`, in this Rex terminal.
+/// Whether this process has started its link: one composer, one client,
+/// even when a web composer falls back to the terminal one.
+static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Claim the process's one link; true only the first time.
+fn claim(started: &std::sync::atomic::AtomicBool) -> bool {
+    !started.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Start the link for the composer of `thread_id`, in this Rex terminal,
+/// terminal or web; a second call in the same process does nothing.
 pub fn spawn(thread_id: String) {
     let Some(env) = axel_rex::detect() else { return };
+    if !claim(&STARTED) {
+        return;
+    }
     std::thread::spawn(move || run(&thread_id, &env));
 }
 
@@ -144,7 +157,7 @@ fn perform(ctx: &Ctx, thread_id: &str, env: &axel_rex::RexEnv, request: &Perform
     match action {
         ThreadAction::Describe => {
             let thread = ctx.store.get_thread(thread_id)?.context(t!("the thread is gone"))?;
-            Ok(json!({ "thread_id": thread.id, "title": thread.title }))
+            Ok(json!({ "thread_id": thread.id, "title": thread.title, "block_id": env.block }))
         }
         ThreadAction::Stop => {
             let working: Vec<_> = live_sessions(ctx, thread_id)?
@@ -170,6 +183,10 @@ fn perform(ctx: &Ctx, thread_id: &str, env: &axel_rex::RexEnv, request: &Perform
             Ok(Value::Null)
         }
         ThreadAction::Focus => {
+            // Its tab first: the palette may be over another one.
+            if let Ok(Some(window)) = super::ui::window_of_block(rex, &env.block) {
+                rex.focus_window(&window)?;
+            }
             rex.api_call("session.focus_block", json!({ "block_id": env.block }))?;
             Ok(Value::Null)
         }
@@ -187,5 +204,12 @@ mod tests {
             assert!(action.name().starts_with("axel."), "{}", action.name());
         }
         assert_eq!(ThreadAction::parse("axel.nope"), None);
+    }
+
+    #[test]
+    fn a_process_starts_one_link() {
+        let started = std::sync::atomic::AtomicBool::new(false);
+        assert!(claim(&started));
+        assert!(!claim(&started), "a fallen-back web composer doesn't register twice");
     }
 }
