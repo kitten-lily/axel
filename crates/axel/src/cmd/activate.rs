@@ -38,6 +38,9 @@ pub enum Activation {
 
 /// The thread views of one Rex session, as [`focus_or_open`] needs them.
 pub trait Views {
+    /// The Rex server and session these views are in: activations take
+    /// turns, and remember the tab they opened, per scope and thread.
+    fn scope(&self) -> (String, String);
     /// The composer clients attached to this session.
     fn composers(&self) -> Result<Vec<String>>;
     /// The thread a composer writes to; `None` when it doesn't answer.
@@ -61,7 +64,8 @@ pub fn lock_dir() -> PathBuf {
 /// the thread's lock in `lock_dir` throughout; after opening, until the new
 /// composer answers or `wait` passes.
 pub fn focus_or_open(views: &dyn Views, lock_dir: &Path, thread_id: &str, wait: Duration) -> Result<Activation> {
-    let (_turn, opened) = take_turn(lock_dir, thread_id)?;
+    let (server, session) = views.scope();
+    let (_turn, opened) = take_turn(lock_dir, &server, &session, thread_id)?;
     if let Some(client) = find(views, thread_id)? {
         // Best effort: a stale record only costs one look at the view.
         let _ = std::fs::remove_file(&opened);
@@ -89,17 +93,30 @@ fn find(views: &dyn Views, thread_id: &str) -> Result<Option<String>> {
     Ok(views.composers()?.into_iter().find(|c| views.thread_of(c).as_deref() == Some(thread_id)))
 }
 
-/// Wait for, then hold, the exclusive lock on the thread's lock file; it is
-/// let go when the file closes, so a crashed activation never leaves it held.
-/// Also the path of the record of the window the last activation opened.
-fn take_turn(dir: &Path, thread_id: &str) -> Result<(File, PathBuf)> {
+/// Wait for, then hold, the exclusive lock on the lock file of `thread_id`
+/// in `session` of `server`; it is let go when the file closes, so a crashed
+/// activation never leaves it held. Also the path of the record of the
+/// window the last activation there opened.
+fn take_turn(dir: &Path, server: &str, session: &str, thread_id: &str) -> Result<(File, PathBuf)> {
     std::fs::create_dir_all(dir).with_context(|| t!("opening the activation lock {path}", path = dir.display()))?;
-    let name: String = thread_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    let name = scope_name(server, session, thread_id);
     let path = dir.join(format!("{name}.lock"));
     let file = File::options().create(true).truncate(false).write(true).open(&path);
     let file = file.and_then(|f| f.lock().map(|()| f));
     let file = file.with_context(|| t!("opening the activation lock {path}", path = path.display()))?;
     Ok((file, dir.join(format!("{name}.window"))))
+}
+
+/// The file name of one (server, session, thread): an FNV-1a hash, stable
+/// across builds, since every axel that activates must agree on it.
+fn scope_name(server: &str, session: &str, thread_id: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in [server, session, thread_id] {
+        for byte in part.bytes().chain([0]) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    format!("{hash:016x}")
 }
 
 /// The composer clients `client.list` reports attached to `session`.
@@ -124,6 +141,11 @@ struct RexViews<'a> {
 }
 
 impl Views for RexViews<'_> {
+    fn scope(&self) -> (String, String) {
+        let env = self.rex.env();
+        (env.server.clone().unwrap_or_default(), env.session.clone())
+    }
+
     fn composers(&self) -> Result<Vec<String>> {
         let listed = self.rex.api_call("client.list", json!({}))?;
         Ok(composers_in(&listed, &self.rex.env().session))
@@ -171,14 +193,19 @@ mod tests {
     /// after.
     #[derive(Default)]
     struct FakeViews {
+        /// The session activations run in now; windows are (session, id).
+        session: Mutex<String>,
         composers: Mutex<Vec<(String, String)>>,
-        windows: Mutex<Vec<String>>,
+        windows: Mutex<Vec<(String, String)>>,
         opened: Mutex<Vec<String>>,
         focused: Mutex<Vec<String>>,
         register_after: Duration,
     }
 
     impl Views for Arc<FakeViews> {
+        fn scope(&self) -> (String, String) {
+            (String::new(), self.session.lock().unwrap().clone())
+        }
         fn composers(&self) -> Result<Vec<String>> {
             Ok(self.composers.lock().unwrap().iter().map(|(c, _)| c.clone()).collect())
         }
@@ -197,7 +224,8 @@ mod tests {
                 opened.len()
             };
             let window = format!("window:{n}");
-            self.windows.lock().unwrap().push(window.clone());
+            let session = self.session.lock().unwrap().clone();
+            self.windows.lock().unwrap().push((session, window.clone()));
             let (me, thread, after) = (self.clone(), thread_id.to_string(), self.register_after);
             std::thread::spawn(move || {
                 std::thread::sleep(after);
@@ -206,7 +234,8 @@ mod tests {
             Ok(window)
         }
         fn focus_window(&self, window_id: &str) -> Result<bool> {
-            let open = self.windows.lock().unwrap().iter().any(|w| w == window_id);
+            let session = self.session.lock().unwrap().clone();
+            let open = self.windows.lock().unwrap().iter().any(|(s, w)| *s == session && w == window_id);
             if open {
                 self.focused.lock().unwrap().push(window_id.to_string());
             }
@@ -284,6 +313,36 @@ mod tests {
     }
 
     #[test]
+    fn each_session_remembers_its_own_pending_tab() {
+        let dir = temp_dir("sessions");
+        let views = Arc::new(FakeViews { register_after: Duration::from_secs(60), ..Default::default() });
+        let activate_in = |session: &str| {
+            *views.session.lock().unwrap() = session.to_string();
+            focus_or_open(&views, &dir, "t1", Duration::from_millis(50)).unwrap()
+        };
+        // Neither composer answers during the test: both tabs stay pending.
+        assert_eq!(activate_in("session:a"), Activation::Opened);
+        assert_eq!(activate_in("session:b"), Activation::Opened);
+        assert_eq!(activate_in("session:a"), Activation::Focused, "A's tab, not a duplicate");
+        assert_eq!(activate_in("session:b"), Activation::Focused);
+        assert_eq!(views.opened.lock().unwrap().len(), 2, "one tab per session");
+        assert_eq!(*views.focused.lock().unwrap(), ["window:1", "window:2"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn scopes_name_distinct_stable_files() {
+        let name = scope_name("", "session:a", "t1");
+        assert_eq!(name, scope_name("", "session:a", "t1"));
+        assert_eq!(name.len(), 16);
+        assert_ne!(name, scope_name("", "session:b", "t1"));
+        assert_ne!(name, scope_name("unix:///other.sock", "session:a", "t1"));
+        assert_ne!(name, scope_name("", "session:a", "t2"));
+        // The parts can't run into each other.
+        assert_ne!(scope_name("", "ab", "c"), scope_name("", "a", "bc"));
+    }
+
+    #[test]
     fn a_closed_pending_tab_opens_a_new_one() {
         let dir = temp_dir("closed");
         let views = Arc::new(FakeViews { register_after: Duration::from_secs(60), ..Default::default() });
@@ -301,7 +360,7 @@ mod tests {
         let views = Arc::new(FakeViews { register_after: Duration::from_millis(10), ..Default::default() });
         assert_eq!(focus_or_open(&views, &dir, "t1", Duration::from_secs(5)).unwrap(), Activation::Opened);
         assert_eq!(focus_or_open(&views, &dir, "t1", Duration::from_secs(5)).unwrap(), Activation::Focused);
-        assert!(!dir.join("t1.window").exists());
+        assert!(!dir.join(format!("{}.window", scope_name("", "", "t1"))).exists());
         assert_eq!(*views.focused.lock().unwrap(), ["client:new-1"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -309,7 +368,7 @@ mod tests {
     #[test]
     fn other_threads_do_not_wait_on_this_one() {
         let dir = temp_dir("others");
-        let _held = take_turn(&dir, "t1").unwrap();
+        let _held = take_turn(&dir, "", "", "t1").unwrap();
         let views = Arc::new(FakeViews::default());
         views.composers.lock().unwrap().push(("client:b".into(), "t2".into()));
         assert_eq!(focus_or_open(&views, &dir, "t2", Duration::from_secs(1)).unwrap(), Activation::Focused);

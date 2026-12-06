@@ -1378,6 +1378,7 @@ it waits on kitten-lily/rex-rune#11.
 // axel (bin) activate
 pub enum Activation { Focused, Opened }
 pub trait Views {
+    fn scope(&self) -> (String, String);                 // (REX_SERVER or "", REX_SESSION): lock and record are per scope and thread
     fn composers(&self) -> Result<Vec<String>>;          // client.list: connected clients labelled axel:<window> attached to this session
     fn thread_of(&self, client: &str) -> Option<String>; // client.perform axel.describe -> result.thread_id; no answer is None
     fn focus(&self, client: &str) -> Result<()>;         // client.perform axel.focus
@@ -1386,10 +1387,10 @@ pub trait Views {
 }
 pub fn lock_dir() -> PathBuf;                            // `activate/` beside the database
 pub fn focus_or_open(views: &dyn Views, lock_dir: &Path, thread_id: &str, wait: Duration) -> Result<Activation>;
-//   Holds an exclusive lock on lock_dir/<thread>.lock (File::lock; a crash lets go). Focuses the first
-//   composer naming the thread (and removes lock_dir/<thread>.window). Else, when <thread>.window
+//   Holds an exclusive lock on lock_dir/<key>.lock, key = FNV-1a 64 hex of (server, session, thread) (File::lock; a crash lets go). Focuses the first
+//   composer naming the thread (and removes lock_dir/<key>.window). Else, when <key>.window
 //   names a window still open in this session, focuses that window: a tab whose composer hasn't
-//   answered yet. Else opens a tab, writes its window id to <thread>.window, and keeps the lock until
+//   answered yet. Else opens a tab, writes its window id to <key>.window, and keeps the lock until
 //   a composer names the thread or `wait` (10 s from the CLI) passes. So concurrent activations open
 //   one tab however slow the composer is. Outside Rex the CLI opens the thread as `split` does there.
 // composer actions (rex_link): axel.describe -> { thread_id, title, block_id } (block_id: the
