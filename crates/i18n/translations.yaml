@@ -2120,3 +2120,10 @@
   zh-Hans: "请使用 PNG、JPEG、GIF 或 WebP 图片"
 "{program} did not answer in time":
   zh-Hans: "{program} 未及时响应"
+
+"Hermes panes cannot enforce Plan mode. Use the managed runtime with hermes-acp.":
+  zh-Hans: "Hermes 窗格无法强制执行 Plan 模式。请使用带有 hermes-acp 的托管运行时。"
+"A Hermes pane needs a terminal to start an interactive chat with a first prompt.":
+  zh-Hans: "Hermes 窗格需要终端才能使用首条提示启动交互式对话。"
+"Hermes session history can only be resumed with the same agent and harness; starting fresh on the same thread":
+  zh-Hans: "只有使用相同的智能体和运行框架才能恢复 Hermes 会话历史，将在同一线程中启动新会话。"

@@ -112,7 +112,7 @@ pub mod drivers {
 }
 pub mod launch {
     pub struct LaunchSpec { pub program: String, pub args: Vec<String>, pub env: Vec<(String, String)> }
-    pub fn build(profile: &AgentProfile, prompt: Option<&str>) -> LaunchSpec;  // claude: --model, --allowedTools...; codex: -c project_doc_fallback_filenames=...; hermes: hermes; custom: command
+    pub fn build(profile: &AgentProfile, prompt: Option<&str>) -> LaunchSpec;  // claude: --model, --allowedTools...; codex: -c project_doc_fallback_filenames=...; hermes: chat --query=<prompt> for interactive panes with a first prompt; custom: command
 }
 pub mod git { pub fn repo_root(dir: &Path) -> Option<PathBuf>; pub fn current_branch(dir: &Path) -> Option<String>;
     pub fn ensure_worktree(repo: &Path, branch: &str, dest: &Path) -> Result<PathBuf, Error>; pub fn restore_worktree(repo: &Path, branch: &str, dest: &Path) -> Result<PathBuf, Error>;  // local branch, then cached tracking refs, then fetch

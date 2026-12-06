@@ -219,6 +219,29 @@ fn a_resume_from_another_sessions_shell_sends_no_prompt() {
 }
 
 #[test]
+fn switching_from_hermes_explains_why_resume_starts_fresh() {
+    let home = Home::new();
+    home.ok(&["agent", "new", "hermes-test", "hermes"], &[]);
+    let adapter = home.path().join("bin/acp-agent");
+    home.ok(
+        &["thread", "new", "fix it", "--agent", "hermes-test", "--scratch"],
+        &[("AXEL_ACP_HERMES", adapter.to_str().unwrap())],
+    );
+    let first = home.sessions().pop().unwrap();
+    wait_until("the Hermes session id", || home.session(&first.id).harness_session_id.as_deref() == Some("native-1"));
+
+    let out = home.ok(
+        &["thread", "resume", &first.thread_id, "--agent", "gus"],
+        &[("AXEL_RESUME", "unrelated-native-id")],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Hermes session history can only be resumed with the same agent and harness"), "{stderr}");
+    let fresh = home.sessions().pop().unwrap();
+    assert_ne!(fresh.id, first.id);
+    assert!(fresh.resumed_from.is_none());
+}
+
+#[test]
 fn a_session_whose_host_died_is_ended_when_sessions_are_listed() {
     let home = Home::new();
     home.ok(&["thread", "new", "fix it", "--agent", "gus", "--scratch", "--runtime", "managed"], &[]);

@@ -108,7 +108,11 @@ pub fn build(profile: &AgentProfile, prompt: Option<&str>) -> LaunchSpec {
                 args.push("--prompt".to_string());
                 args.push(prompt.to_string());
             }
-            HarnessKind::Hermes | HarnessKind::Custom => {}
+            HarnessKind::Hermes => {
+                args.push("chat".into());
+                args.push(format!("--query={prompt}"));
+            }
+            HarnessKind::Custom => {}
         }
     }
 
@@ -326,6 +330,16 @@ mod tests {
             spec.args,
             ["--model", "anthropic/claude-sonnet-4", "--prompt", "go"]
         );
+    }
+
+    #[test]
+    fn hermes_seeds_interactive_chat_with_one_literal_argument() {
+        let p = profile(HarnessKind::Hermes);
+        let prompt = "--start here\nPreserve 'quotes' and $(pwd).";
+        let spec = build(&p, Some(prompt));
+        assert_eq!(spec.program, "hermes");
+        assert_eq!(spec.args, ["chat", &format!("--query={prompt}")]);
+        assert!(build(&p, None).args.is_empty());
     }
 
     #[test]

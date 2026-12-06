@@ -171,15 +171,22 @@ fn resume(ctx: &Ctx, thread: &str, agent: Option<String>, here: bool) -> Result<
     };
     let same_agent = selected.pubkey == last.agent_pubkey && selected.harness == last.harness;
     let hermes = selected.harness == axel_store::Harness::Hermes || last.harness == axel_store::Harness::Hermes;
-    let resume = if !hermes || same_agent { last.harness_session_id.clone() } else { None };
-    if resume.is_none() {
-        eprintln!("axel: {}", t!("the last session has no harness session id yet; starting fresh on the same thread"));
-    }
+    let resume = match last.harness_session_id {
+        Some(_) if hermes && !same_agent => {
+            eprintln!("axel: {}", t!("Hermes session history can only be resumed with the same agent and harness; starting fresh on the same thread"));
+            String::new()
+        }
+        Some(id) => id,
+        None => {
+            eprintln!("axel: {}", t!("the last session has no harness session id yet; starting fresh on the same thread"));
+            String::new()
+        }
+    };
     let req = LaunchRequest { title: t.title.clone(), projects: vec![], agent_pubkey: selected.pubkey, workspace: WorkspaceKind::InPlace, branch: None, thread_id: Some(t.id), attachments: vec![] };
     let opts = launch::LaunchOptions {
         target: target(here),
         runtime: (hermes && same_agent).then_some(last.runtime),
-        resume,
+        resume: Some(resume),
         ..Default::default()
     };
     report(ctx, launch::launch(ctx, req, opts)?, here)
