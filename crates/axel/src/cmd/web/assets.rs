@@ -8,8 +8,30 @@ pub const JS: &str = include_str!("assets/app.js");
 /// JetBrains Mono 2.304 (SIL OFL 1.1, `assets/fonts/OFL.txt`), the font
 /// Rex's terminal draws with by default (Ghostty's built-in one), which
 /// Ladybird can only use from here: it isn't installed as a system font.
-pub const FONTS: [(&str, &[u8]); 3] = [
+///
+/// Axel Symbols is a six-glyph subset of Adwaita Fonts 51.0's Adwaita Mono
+/// Regular (Iosevka 34.8.0, SIL OFL 1.1). See `assets/fonts/AxelSymbols.md`
+/// for the pinned source, subsetting and family rename commands.
+pub const FONTS: [(&str, &[u8]); 4] = [
     ("/fonts/JetBrainsMono-Regular.woff2", include_bytes!("assets/fonts/JetBrainsMono-Regular.woff2")),
     ("/fonts/JetBrainsMono-Bold.woff2", include_bytes!("assets/fonts/JetBrainsMono-Bold.woff2")),
     ("/fonts/JetBrainsMono-Italic.woff2", include_bytes!("assets/fonts/JetBrainsMono-Italic.woff2")),
+    ("/fonts/AxelSymbols-Regular.woff2", include_bytes!("assets/fonts/AxelSymbols-Regular.woff2")),
 ];
+
+#[cfg(test)]
+mod tests {
+    /// Every font stack in the page falls back to Axel Symbols, so the
+    /// plan-limit glyphs (`▰▱↻`) draw the same wherever they land.
+    #[test]
+    fn every_font_stack_has_axel_symbols() {
+        let stacks: Vec<&str> = super::CSS
+            .lines()
+            .filter_map(|l| ["font:", "font-family:", "--mono:"].iter().find_map(|k| l.split_once(k)).map(|(_, v)| v))
+            .filter(|v| v.contains(','))
+            .collect();
+        assert!(!stacks.is_empty());
+        let missing: Vec<&&str> = stacks.iter().filter(|v| !v.contains("\"Axel Symbols\"")).collect();
+        assert!(missing.is_empty(), "font stacks without Axel Symbols: {missing:?}");
+    }
+}

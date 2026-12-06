@@ -14,6 +14,8 @@
 @font-face { font-family: "Axel Mono"; src: url("/fonts/JetBrainsMono-Bold.woff2") format("woff2"); font-weight: 700; font-style: normal; }
 @font-face { font-family: "Axel Mono"; src: url("/fonts/JetBrainsMono-Italic.woff2") format("woff2"); font-weight: 400; font-style: italic; }
 
+@font-face { font-family: "Axel Symbols"; src: url("/fonts/AxelSymbols-Regular.woff2") format("woff2"); unicode-range: U+21BB, U+23F5, U+25A7, U+25B0-25B1, U+283F; }
+
 :root {
   --bg: #1d1d21;
   --surface: var(--bg);
@@ -32,7 +34,7 @@
   --accent: #ff7565;
   --orange: #ff8700;
   --font-size: 13px;
-  --mono: "JetBrainsMono Nerd Font Mono", "JetBrains Mono", "Axel Mono", "SF Mono", Menlo, monospace;
+  --mono: "JetBrainsMono Nerd Font Mono", "JetBrains Mono", "Axel Mono", "Axel Symbols", "SF Mono", Menlo, monospace;
   --radius: 6px;
   color-scheme: dark;
 }
@@ -205,7 +207,7 @@ textarea::placeholder { color: var(--dim); }
   display: grid; grid-template-columns: 5.5em 9em minmax(0, 1fr);
   align-items: center; gap: .7em; min-width: 0; height: 2.8em;
   border-bottom: 1px solid var(--line-soft);
-  font: 500 max(9px, .78em)/1.1 "Helvetica Neue", Arial, sans-serif;
+  font: 500 max(9px, .78em)/1.1 "Helvetica Neue", Arial, "Axel Symbols", sans-serif;
   font-variant-numeric: tabular-nums; text-transform: uppercase;
 }
 .strip-name { color: var(--agent); font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
