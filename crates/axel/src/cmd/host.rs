@@ -1428,7 +1428,11 @@ fn check_named_branch(projects: &[PathBuf], branch: &str) -> Result<()> {
     let Some(root) = axel_config::git::repo_root(project) else {
         bail!("{}", t!("{path} isn't a git repository; remote agents need git to carry the code", path = project.display()));
     };
-    if git(&root, &["check-ref-format", "--branch", branch]).is_err() {
+    // `--branch` rejects names like `-bad` but expands `@{-1}` to the
+    // previous branch, and the host needs the literal name.  `@` is a legal
+    // branch, but `git worktree add DIR @` on the host would read it as HEAD.
+    let literal = git(&root, &["check-ref-format", "--branch", branch]).is_ok_and(|b| b == branch);
+    if !literal || branch == "@" {
         bail!("{}", t!("{branch} isn't a valid branch name", branch = format!("{branch:?}")));
     }
     let current = axel_config::git::current_branch(&root);
@@ -2307,6 +2311,9 @@ mod tests {
         let plain = temp.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         git(&repo, &["branch", "taken"]).unwrap();
+        // A previous branch, so `@{-1}` expands to something.
+        git(&repo, &["checkout", "--quiet", "taken"]).unwrap();
+        git(&repo, &["checkout", "--quiet", "main"]).unwrap();
 
         let refused = |host: &str, projects: &[PathBuf], worktree: &str| {
             new_thread_remote(&ctx, host, "Remote work", projects, "atlas", &[], Some(worktree)).unwrap_err().to_string()
@@ -2317,6 +2324,9 @@ mod tests {
         assert!(refused("mini", std::slice::from_ref(&repo), "bad..name").contains("isn't a valid branch name"));
         assert!(refused("mini", std::slice::from_ref(&repo), "-bad").contains("isn't a valid branch name"));
         assert!(refused("mini", std::slice::from_ref(&repo), "HEAD").contains("isn't a valid branch name"));
+        for bad in ["@{-1}", "@", "feat@{1}"] {
+            assert!(refused("mini", std::slice::from_ref(&repo), bad).contains("isn't a valid branch name"), "{bad}");
+        }
         assert!(refused("mini", std::slice::from_ref(&repo), "taken").contains("already exists"));
         assert!(ctx.store.list_threads(axel_store::ThreadFilter::default()).unwrap().is_empty(), "a refused thread isn't recorded");
 
