@@ -1,6 +1,7 @@
 //! Turn a `LaunchRequest` into a thread (new or existing) plus a running session
 //! in a Rex window.
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -39,7 +40,8 @@ pub struct LaunchOptions {
     /// Work here instead of the thread's project (a remote job's worktree).
     pub work_dir: Option<PathBuf>,
     /// Continue this harness conversation (its native session id) instead of
-    /// starting a new one.  `$AXEL_RESUME` does the same.
+    /// starting a new one. None falls back to `$AXEL_RESUME`; an empty string
+    /// starts fresh even when the environment variable is set.
     pub resume: Option<String>,
 }
 
@@ -208,6 +210,11 @@ pub fn launch(ctx: &Ctx, req: LaunchRequest, opts: LaunchOptions) -> Result<Laun
     record_rex_host(ctx, &env);
     let Cleared { agent, agent_kp, parent_session, runtime_mode } = clear_agent(ctx, &req)?;
     let runtime_mode = opts.mode_cap.map_or(runtime_mode, |cap| axel_store::narrower(runtime_mode, cap));
+    let runtime = pick_runtime(&agent.harness, opts.runtime);
+    let hermes_pane = agent.harness == axel_store::Harness::Hermes && runtime == SessionRuntime::Pane;
+    if hermes_pane && runtime_mode == RuntimeMode::Plan {
+        bail!("{}", t!("Hermes panes cannot enforce Plan mode. Use the managed runtime with hermes-acp."));
+    }
     let claude_profile = ClaudeProfile::load(&agent.pubkey)?;
     let claude_state = claude_profile.as_ref().map(ClaudeProfile::state_path).transpose()?;
 
@@ -223,7 +230,22 @@ pub fn launch(ctx: &Ctx, req: LaunchRequest, opts: LaunchOptions) -> Result<Laun
 
     // 3. Profile, from the agent's row in the store.
     let config = WorkspaceConfig::load(&work_dir).context(t!("reading AXEL.md"))?;
-    let profile = build_profile(&agent);
+    let mut profile = build_profile(&agent);
+    let prompt = first_prompt(opts.prompt.as_deref(), req.thread_id.is_some(), &thread.intent);
+    let prompt_arg = if profile.harness.kind == HarnessKind::Hermes && (resume.is_some() || !hermes_pane) {
+        // Hermes resumes through the bare CLI and managed sessions get their prompt over ACP.
+        profile.prompt = None;
+        None
+    } else {
+        resume.is_none().then_some(prompt.as_str())
+    };
+    let mut spec = cfg_launch::build(&profile, prompt_arg);
+    if hermes_pane && spec.args.iter().any(|arg| arg.starts_with("--query="))
+        && (ctx.rex.is_none() || opts.target != Target::NewWindow)
+        && !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
+    {
+        bail!("{}", t!("A Hermes pane needs a terminal to start an interactive chat with a first prompt."));
+    }
 
     // 4. Skills (remote ones fetched and pinned in AXEL.lock, then its teams'), the project context and the roster.
     let (roster, trust_notice) = prepare_skills(ctx, &agent, &profile, &work_dir, config.as_ref())?;
@@ -232,7 +254,6 @@ pub fn launch(ctx: &Ctx, req: LaunchRequest, opts: LaunchOptions) -> Result<Laun
     }
 
     // 5. Session, signed by the agent itself.
-    let runtime = pick_runtime(&agent.harness, opts.runtime);
     let session = ctx.store.start_session(
         &agent_kp,
         &NewSession {
@@ -266,9 +287,6 @@ pub fn launch(ctx: &Ctx, req: LaunchRequest, opts: LaunchOptions) -> Result<Laun
     }
 
     // 6. Command line.
-    let prompt = first_prompt(opts.prompt.as_deref(), req.thread_id.is_some(), &thread.intent);
-    let prompt_arg = resume.is_none().then_some(prompt.as_str());
-    let mut spec = cfg_launch::build(&profile, prompt_arg);
     if runtime == SessionRuntime::Pane
         && let Some(harness_session) = &resume
     {
@@ -1443,7 +1461,8 @@ mod tests {
             (RuntimeMode::Supervised, Some("hermes-session-42"), vec!["--reasoning", "high", "--resume", "hermes-session-42", "--no-restore-cwd"]),
             (RuntimeMode::Supervised, None, vec!["--reasoning", "high"]),
             (RuntimeMode::Edits, None, vec!["--reasoning", "high"]),
-            (RuntimeMode::Plan, None, vec!["--reasoning", "high"]),
+            (RuntimeMode::Plan, None, vec![]),
+            (RuntimeMode::Autopilot, None, vec![]), // Capped to Plan below.
         ] {
             ctx.store.set_agent_runtime_mode(&agent_pubkey, mode).unwrap();
             let req = axel_tui::LaunchRequest {
@@ -1458,10 +1477,18 @@ mod tests {
             let opts = LaunchOptions {
                 runtime: Some(SessionRuntime::Pane),
                 work_dir: Some(work_dir.clone()),
-                resume: resume.map(str::to_owned),
+                resume: Some(resume.unwrap_or_default().into()),
+                prompt: Some(String::new()),
+                mode_cap: (expected.is_empty() && mode == RuntimeMode::Autopilot).then_some(RuntimeMode::Plan),
                 ..Default::default()
             };
-            let Launched::Inline { spec, .. } = super::launch(&ctx, req, opts).unwrap() else {
+            let result = super::launch(&ctx, req, opts);
+            if expected.is_empty() {
+                let Err(error) = result else { panic!("expected Hermes pane Plan to be refused") };
+                assert!(error.to_string().contains("cannot enforce Plan mode"));
+                continue;
+            }
+            let Launched::Inline { spec, .. } = result.unwrap() else {
                 panic!("expected an inline pane launch");
             };
             assert!(std::path::Path::new(&spec.program).ends_with("hermes"), "{}", spec.program);

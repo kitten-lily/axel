@@ -469,14 +469,16 @@ Each agent (overridable per thread) has a **runtime mode**:
 | `autopilot` (default) | `--permission-mode bypassPermissions` | `--full-auto` / `-a never -s workspace-write` | `dont_ask` | `--yolo` | Never asks for tool permission. A `PreToolUse` guard hook still denies a short list of irreversible actions. |
 | `edits` | `--permission-mode acceptEdits` | `-a on-request` | `accept_edits` | default | File edits auto-approved; shell commands prompt. |
 | `supervised` | default | default | `default` | default | Every prompt is forwarded to the inbox. |
-| `plan` | `--permission-mode plan` | read-only sandbox | `default` with Axel Plan policy | default | Reads only; produces a plan. |
+| `plan` | `--permission-mode plan` | read-only sandbox | `default` with Axel Plan policy | launch refused | Reads only; produces a plan. |
 
 Managed Hermes can auto-approve file edits outside sensitive paths. Shell approval requests
-still reach Axel’s policy. Hermes panes use Hermes's default approvals for Edits,
-Supervised and Plan. A known Hermes session ID adds `--resume <id> --no-restore-cwd`.
-Hermes v0.23.5 can still restore the saved directory later during session loading.
-Axel has no Hermes pane hook to learn the ID, so a pane with no recorded ID starts
-fresh on the same thread.
+still reach Axel’s policy. Hermes panes use Hermes's default approvals for Edits
+and Supervised. Plan, including a Plan cap from a summon, requires managed Hermes.
+A fresh Hermes pane passes the first prompt via `chat --query=<prompt>`, which
+Hermes v0.23.5 submits as the first turn in an interactive terminal. A known Hermes
+session ID adds `--resume <id> --no-restore-cwd`. Hermes v0.23.5 can still restore
+the saved directory later during session loading. Axel has no Hermes pane hook to
+learn the ID, so a pane with no recorded ID starts fresh on the same thread.
 
 The **guard** (`axel hook claude` on `PreToolUse`) returns
 `permissionDecision: "deny"` with a reason for: `git push --force`, `git reset --hard`,
