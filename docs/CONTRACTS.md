@@ -1299,3 +1299,46 @@ other key cancels it. Successful actions unmark their ID; failures stay selected
 resolves the thread directory on each invocation, preferring an existing worktree
 over the project directory, then falling back to the pane's working directory.
 The native file manager runs on the machine hosting Axel.
+
+### Clipboard images (issue #4)
+
+```rust
+// axel-acp attach (shared by the web pane and the terminal composer)
+pub const STAGED_PREFIX: &str = "image-";
+pub fn image_extension(bytes: &[u8]) -> Option<&'static str>;   // ".png" | ".jpg" | ".gif" | ".webp", by magic bytes
+pub fn stage_image(bytes: &[u8], dir: &Path, limit: u64) -> anyhow::Result<PathBuf>;
+//   dir/image-<random><ext>: a generated name, never one a client chose; refuses more than
+//   `limit` bytes or an unknown format. The web upload passes 10 MiB; the terminal composer
+//   passes MAX_INLINE_IMAGE_BYTES (5 MiB), so a pasted image is always delivered inline.
+pub fn is_staged(path: &Path, dir: &Path) -> bool;   // a file stage_image made directly in dir
+pub fn hold_staged(paths: &[PathBuf], dir: &Path);   // refresh the mtime of the staged ones (a draft's lease); other files untouched
+// axel-store
+pub struct AttachmentUse { pub path: String, pub item_status: Option<ItemStatus>, pub turn_end: Option<ItemStatus> /* None: turn not ended */, pub session_ended: bool, pub thread_state: Option<ThreadState> }
+impl Store { pub fn attachment_uses(&self, needle: &str) -> Result<Vec<AttachmentUse>, Error>; }   // UserMessage items whose attachments contain `needle`
+// axel (bin) gc
+pub const ATTACHMENT_KEEP_SECS: i64 = 7 * 24 * 3600;
+pub fn held_attachments(uses: &[AttachmentUse]) -> HashSet<PathBuf>;
+pub fn prune_attachments(dir: &Path, now: i64, held: &HashSet<PathBuf>) -> Result<Vec<PathBuf>>;
+// web: server::Backend gains `fn tick(&self) {}`, called every poll. The composer's backend keeps a
+// cmd::web::attachments::DraftHold of the staged images /api/attach returned (at most 32, oldest
+// dropped), drops those /api/send carries, and refreshes the rest hourly from tick.
+```
+A staged image is deleted by `axel gc` only when it is older than seven days by
+mtime and no reference holds it. A reference holds it on a thread that is not
+archived or deleted when its UserMessage item is queued (`Pending`) or `Failed`,
+or when its turn has no `TurnEnd` yet in a session that has not ended, or that
+turn ended `Failed`. A thread this store does not know holds its references.
+Drafts are not in the store: the terminal composer and the web composer's
+server refresh the mtime of the staged images a draft holds at least hourly, so
+a draft never ages out while its pane is open. The page reports no chip
+removal, so the web server may hold a removed chip's image until the pane closes. Removing a chip never deletes a file. Only files named
+`image-*` directly in `~/.axel/attachments` are considered; files a remote host
+unpacked into its subdirectories are left alone.
+
+`clipboard::Clipboard` (axel-tui, crate-private) reads the clipboard for Ctrl+V
+in the composer: `wl-paste` on Wayland (`$WAYLAND_DISPLAY`), else `xclip` on X11
+(`$DISPLAY`), with a 2-second timeout and a byte cap of the limit plus one.
+macOS is not supported yet: Ctrl+V there says so. An image (PNG, JPEG, GIF or
+WebP) is staged and becomes a chip; text goes through the bracketed-paste path,
+so dropped file paths still become chips; no tool, an empty clipboard or an
+oversized image is a status line.
