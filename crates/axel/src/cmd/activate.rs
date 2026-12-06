@@ -6,7 +6,9 @@
 //! focuses its own block. Otherwise the thread opens as `axel thread split`
 //! does. Activations of one thread take turns on a lock file, and the one that
 //! opened a tab keeps the lock until the new composer answers, so the next
-//! finds that tab instead of opening a second one.
+//! finds that tab instead of opening a second one. It also records the tab's
+//! window beside the lock: a composer slower than that wait still has its
+//! window, which the next activation brings forward while it is open.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -42,8 +44,11 @@ pub trait Views {
     fn thread_of(&self, client: &str) -> Option<String>;
     /// Have the composer focus its own block.
     fn focus(&self, client: &str) -> Result<()>;
-    /// Open the thread in a new tab.
-    fn open(&self, thread_id: &str) -> Result<()>;
+    /// Open the thread in a new tab; its window id.
+    fn open(&self, thread_id: &str) -> Result<String>;
+    /// Bring the window forward, its composer focused; false when this
+    /// session has no such window (it closed).
+    fn focus_window(&self, window_id: &str) -> Result<bool>;
 }
 
 /// Where activations take turns: `activate/` beside the database.
@@ -56,12 +61,22 @@ pub fn lock_dir() -> PathBuf {
 /// the thread's lock in `lock_dir` throughout; after opening, until the new
 /// composer answers or `wait` passes.
 pub fn focus_or_open(views: &dyn Views, lock_dir: &Path, thread_id: &str, wait: Duration) -> Result<Activation> {
-    let _turn = take_turn(lock_dir, thread_id)?;
+    let (_turn, opened) = take_turn(lock_dir, thread_id)?;
     if let Some(client) = find(views, thread_id)? {
+        // Best effort: a stale record only costs one look at the view.
+        let _ = std::fs::remove_file(&opened);
         views.focus(&client)?;
         return Ok(Activation::Focused);
     }
-    views.open(thread_id)?;
+    // A tab an earlier activation opened, whose composer hasn't answered yet.
+    let pending = std::fs::read_to_string(&opened).ok().map(|w| w.trim().to_string()).filter(|w| !w.is_empty());
+    if let Some(window) = pending
+        && views.focus_window(&window)?
+    {
+        return Ok(Activation::Focused);
+    }
+    let window = views.open(thread_id)?;
+    std::fs::write(&opened, &window).with_context(|| t!("opening the activation lock {path}", path = opened.display()))?;
     let deadline = Instant::now() + wait;
     while Instant::now() < deadline && find(views, thread_id)?.is_none() {
         std::thread::sleep(REGISTER_POLL);
@@ -76,14 +91,15 @@ fn find(views: &dyn Views, thread_id: &str) -> Result<Option<String>> {
 
 /// Wait for, then hold, the exclusive lock on the thread's lock file; it is
 /// let go when the file closes, so a crashed activation never leaves it held.
-fn take_turn(dir: &Path, thread_id: &str) -> Result<File> {
+/// Also the path of the record of the window the last activation opened.
+fn take_turn(dir: &Path, thread_id: &str) -> Result<(File, PathBuf)> {
     std::fs::create_dir_all(dir).with_context(|| t!("opening the activation lock {path}", path = dir.display()))?;
     let name: String = thread_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
     let path = dir.join(format!("{name}.lock"));
     let file = File::options().create(true).truncate(false).write(true).open(&path);
     let file = file.and_then(|f| f.lock().map(|()| f));
     let file = file.with_context(|| t!("opening the activation lock {path}", path = path.display()))?;
-    Ok(file)
+    Ok((file, dir.join(format!("{name}.window"))))
 }
 
 /// The composer clients `client.list` reports attached to `session`.
@@ -124,8 +140,12 @@ impl Views for RexViews<'_> {
         Ok(())
     }
 
-    fn open(&self, thread_id: &str) -> Result<()> {
-        super::ui::open_split(thread_id)
+    fn open(&self, thread_id: &str) -> Result<String> {
+        super::ui::open_split_window(thread_id)
+    }
+
+    fn focus_window(&self, window_id: &str) -> Result<bool> {
+        super::ui::focus_thread_window(self.rex, window_id)
     }
 }
 
@@ -146,11 +166,13 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Barrier, Mutex};
 
-    /// A Rex session in memory: composers by client id, each with its thread.
-    /// A tab opens slowly, and its composer answers a while after.
+    /// A Rex session in memory: composers by client id, each with its thread,
+    /// and open windows. A tab opens slowly, and its composer answers a while
+    /// after.
     #[derive(Default)]
     struct FakeViews {
         composers: Mutex<Vec<(String, String)>>,
+        windows: Mutex<Vec<String>>,
         opened: Mutex<Vec<String>>,
         focused: Mutex<Vec<String>>,
         register_after: Duration,
@@ -167,20 +189,46 @@ mod tests {
             self.focused.lock().unwrap().push(client.to_string());
             Ok(())
         }
-        fn open(&self, thread_id: &str) -> Result<()> {
+        fn open(&self, thread_id: &str) -> Result<String> {
             std::thread::sleep(Duration::from_millis(50));
             let n = {
                 let mut opened = self.opened.lock().unwrap();
                 opened.push(thread_id.to_string());
                 opened.len()
             };
+            let window = format!("window:{n}");
+            self.windows.lock().unwrap().push(window.clone());
             let (me, thread, after) = (self.clone(), thread_id.to_string(), self.register_after);
             std::thread::spawn(move || {
                 std::thread::sleep(after);
                 me.composers.lock().unwrap().push((format!("client:new-{n}"), thread));
             });
-            Ok(())
+            Ok(window)
         }
+        fn focus_window(&self, window_id: &str) -> Result<bool> {
+            let open = self.windows.lock().unwrap().iter().any(|w| w == window_id);
+            if open {
+                self.focused.lock().unwrap().push(window_id.to_string());
+            }
+            Ok(open)
+        }
+    }
+
+    /// Activate `t1` from `n` threads at once.
+    fn race(views: &Arc<FakeViews>, dir: &Path, n: usize, wait: Duration) -> Vec<Activation> {
+        let start = Arc::new(Barrier::new(n));
+        let runs: Vec<_> = (0..n)
+            .map(|_| {
+                let (views, dir, start) = (views.clone(), dir.to_path_buf(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    focus_or_open(&views, &dir, "t1", wait).unwrap()
+                })
+            })
+            .collect();
+        let mut done: Vec<Activation> = runs.into_iter().map(|r| r.join().unwrap()).collect();
+        done.sort_by_key(|a| *a == Activation::Focused);
+        done
     }
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -216,21 +264,45 @@ mod tests {
         let dir = temp_dir("race");
         // The composer answers well after its tab opened, as a real one does.
         let views = Arc::new(FakeViews { register_after: Duration::from_millis(300), ..Default::default() });
-        let start = Arc::new(Barrier::new(4));
-        let runs: Vec<_> = (0..4)
-            .map(|_| {
-                let (views, dir, start) = (views.clone(), dir.clone(), start.clone());
-                std::thread::spawn(move || {
-                    start.wait();
-                    focus_or_open(&views, &dir, "t1", Duration::from_secs(5)).unwrap()
-                })
-            })
-            .collect();
-        let mut done: Vec<Activation> = runs.into_iter().map(|r| r.join().unwrap()).collect();
-        done.sort_by_key(|a| *a == Activation::Focused);
+        let done = race(&views, &dir, 4, Duration::from_secs(5));
         assert_eq!(done, [Activation::Opened, Activation::Focused, Activation::Focused, Activation::Focused]);
         assert_eq!(*views.opened.lock().unwrap(), ["t1"], "one tab");
         assert_eq!(*views.focused.lock().unwrap(), ["client:new-1"; 3]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_composer_slower_than_the_wait_still_gets_one_tab() {
+        let dir = temp_dir("slow");
+        // The composer doesn't answer within this test at all.
+        let views = Arc::new(FakeViews { register_after: Duration::from_secs(60), ..Default::default() });
+        let done = race(&views, &dir, 3, Duration::from_millis(100));
+        assert_eq!(done, [Activation::Opened, Activation::Focused, Activation::Focused]);
+        assert_eq!(*views.opened.lock().unwrap(), ["t1"], "one tab");
+        assert_eq!(*views.focused.lock().unwrap(), ["window:1"; 2], "the pending tab came forward");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_closed_pending_tab_opens_a_new_one() {
+        let dir = temp_dir("closed");
+        let views = Arc::new(FakeViews { register_after: Duration::from_secs(60), ..Default::default() });
+        assert_eq!(focus_or_open(&views, &dir, "t1", Duration::from_millis(50)).unwrap(), Activation::Opened);
+        views.windows.lock().unwrap().clear(); // The owner closed it before its composer answered.
+        assert_eq!(focus_or_open(&views, &dir, "t1", Duration::from_millis(50)).unwrap(), Activation::Opened);
+        assert_eq!(*views.opened.lock().unwrap(), ["t1", "t1"]);
+        assert!(views.focused.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_composer_that_answers_clears_the_pending_tab() {
+        let dir = temp_dir("answered");
+        let views = Arc::new(FakeViews { register_after: Duration::from_millis(10), ..Default::default() });
+        assert_eq!(focus_or_open(&views, &dir, "t1", Duration::from_secs(5)).unwrap(), Activation::Opened);
+        assert_eq!(focus_or_open(&views, &dir, "t1", Duration::from_secs(5)).unwrap(), Activation::Focused);
+        assert!(!dir.join("t1.window").exists());
+        assert_eq!(*views.focused.lock().unwrap(), ["client:new-1"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

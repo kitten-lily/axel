@@ -1381,14 +1381,20 @@ pub trait Views {
     fn composers(&self) -> Result<Vec<String>>;          // client.list: connected clients labelled axel:<window> attached to this session
     fn thread_of(&self, client: &str) -> Option<String>; // client.perform axel.describe -> result.thread_id; no answer is None
     fn focus(&self, client: &str) -> Result<()>;         // client.perform axel.focus
-    fn open(&self, thread_id: &str) -> Result<()>;       // what `axel thread split` does
+    fn open(&self, thread_id: &str) -> Result<String>;   // what `axel thread split` does; the new tab's window id
+    fn focus_window(&self, window_id: &str) -> Result<bool>; // window forward, its `compose` block focused; false when not in this session
 }
 pub fn lock_dir() -> PathBuf;                            // `activate/` beside the database
 pub fn focus_or_open(views: &dyn Views, lock_dir: &Path, thread_id: &str, wait: Duration) -> Result<Activation>;
 //   Holds an exclusive lock on lock_dir/<thread>.lock (File::lock; a crash lets go). Focuses the first
-//   composer naming the thread; else opens a tab and keeps the lock until a composer names the thread
-//   or `wait` (10 s from the CLI) passes, so concurrent activations open one tab. Outside Rex the CLI
-//   opens the thread as `split` does there.
+//   composer naming the thread (and removes lock_dir/<thread>.window). Else, when <thread>.window
+//   names a window still open in this session, focuses that window: a tab whose composer hasn't
+//   answered yet. Else opens a tab, writes its window id to <thread>.window, and keeps the lock until
+//   a composer names the thread or `wait` (10 s from the CLI) passes. So concurrent activations open
+//   one tab however slow the composer is. Outside Rex the CLI opens the thread as `split` does there.
 // composer actions (rex_link): axel.describe -> { thread_id, title, block_id } (block_id: the
-//   composer's own block); axel.focus focuses the composer's window, then its block.
+//   composer's own block); axel.focus focuses the composer's window, then its block. Terminal and
+//   web composers (`axel web pane THREAD --view composer`) both register; one client per process.
+// axel-rex control: with no server address, macOS uses ~/Library/Application Support/rex/server.sock;
+//   elsewhere $XDG_RUNTIME_DIR/rex/server.sock, or /run/user/<uid>/rex/server.sock without it (as `rex` does).
 ```
