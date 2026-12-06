@@ -169,7 +169,7 @@ impl PaneDisplay for WebPanes {
 
 /// This binary, then `args`.
 fn command_of(args: &[&str]) -> Vec<String> {
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "axel".into());
+    let exe = axel_acp::self_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "axel".into());
     std::iter::once(exe).chain(args.iter().map(|a| a.to_string())).collect()
 }
 

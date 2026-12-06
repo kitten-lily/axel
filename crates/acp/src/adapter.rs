@@ -47,13 +47,13 @@ fn default_command(harness: &Harness) -> Vec<String> {
         // Built in: `axel claude-acp` drives the `claude` CLI directly (see
         // `crate::claude`).  `AXEL_ACP_CLAUDE=claude-code-acp` goes back to
         // Zed's Node adapter.
-        Harness::Claude => match std::env::current_exe() {
+        Harness::Claude => match crate::self_exe() {
             Ok(exe) => vec![exe.to_string_lossy().into_owned(), "claude-acp".into()],
             Err(_) => vec!["axel".into(), "claude-acp".into()],
         },
         // Built in too: `axel codex-acp` drives `codex app-server` (see
         // `crate::codex`).  `AXEL_ACP_CODEX=codex-acp` goes back to Zed's.
-        Harness::Codex => match std::env::current_exe() {
+        Harness::Codex => match crate::self_exe() {
             Ok(exe) => vec![exe.to_string_lossy().into_owned(), "codex-acp".into()],
             Err(_) => vec!["axel".into(), "codex-acp".into()],
         },

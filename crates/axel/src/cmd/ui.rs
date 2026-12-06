@@ -92,7 +92,7 @@ pub fn open_launcher() -> Result<()> {
     if let Err(error) = ensure_rex_module(true) {
         eprintln!("axel: {error:#}");
     }
-    let exe = std::env::current_exe().context(t!("locating the axel binary"))?;
+    let exe = axel_acp::self_exe().context(t!("locating the axel binary"))?;
     let exe = exe.to_string_lossy().into_owned();
     let cwd = std::env::current_dir().ok();
     // A window still called "Window 7ca9480b" takes the project's name.
@@ -155,7 +155,7 @@ pub fn toggle_usage() -> Result<()> {
         .ok()
         .filter(|s| s.columns > 0 && s.rows > 0)
         .map_or(TOKENS_FALLBACK, |s| corner_bounds(s.columns, s.rows));
-    let exe = std::env::current_exe().context(t!("locating the axel binary"))?.to_string_lossy().into_owned();
+    let exe = axel_acp::self_exe().context(t!("locating the axel binary"))?.to_string_lossy().into_owned();
     let cmd = vec![exe, "ui".into(), "--screen".into(), "usage".into()];
     let cwd = std::env::current_dir().ok();
     rex.new_floating_terminal_with_focus(TOKENS_LABEL, bounds, &cmd, cwd.as_deref(), &passthrough_env(), false)
@@ -178,7 +178,7 @@ pub fn toggle_usage_web() -> Result<()> {
         }
         return Ok(());
     }
-    let exe = std::env::current_exe().context(t!("locating the axel binary"))?.to_string_lossy().into_owned();
+    let exe = axel_acp::self_exe().context(t!("locating the axel binary"))?.to_string_lossy().into_owned();
     let cmd = vec![exe, "web".into(), "usage".into()];
     let cwd = std::env::current_dir().ok();
     rex.new_floating_terminal_with_focus(USAGE_WEB_LABEL, INSPECT_BOUNDS, &cmd, cwd.as_deref(), &passthrough_env(), true)
@@ -210,7 +210,7 @@ pub fn toggle_inspect(thread: Option<String>) -> Result<()> {
         }
         return Ok(());
     }
-    let exe = std::env::current_exe().context(t!("locating the axel binary"))?.to_string_lossy().into_owned();
+    let exe = axel_acp::self_exe().context(t!("locating the axel binary"))?.to_string_lossy().into_owned();
     let mut cmd = vec![exe, "ui".into(), "--screen".into(), "inspect".into()];
     if let Some(thread) = thread {
         cmd.extend(["--thread".into(), thread]);
@@ -480,7 +480,7 @@ fn open_thread_here(ctx: &Ctx, thread_id: &str) -> Result<()> {
         name_window_after_thread(ctx, rex, thread_id);
         return split_here(rex, thread_id, Display::chosen());
     }
-    let exe = std::env::current_exe()?;
+    let exe = axel_acp::self_exe()?;
     let spec = axel_config::launch::LaunchSpec {
         program: exe.to_string_lossy().into_owned(),
         args: vec!["ui".into(), "--screen".into(), "thread".into(), "--thread".into(), thread_id.to_string()],
@@ -1201,7 +1201,7 @@ fn open_question(rex: &axel_rex::Rex, thread_id: &str, item_id: &str) {
     }
     // A process of its own: the question stays open on your devices after
     // this composer closes, and waiting never holds the composer up.
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "axel".into());
+    let exe = axel_acp::self_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "axel".into());
     let spawned = std::process::Command::new(exe)
         .args(["thread", "ask", thread_id, item_id])
         .stdin(std::process::Stdio::null())
@@ -1274,7 +1274,7 @@ fn rex_module_source() -> String {
 /// The `axel` the palette runs: this binary, by its name on PATH when that
 /// resolves to it (a reinstall that relinks it keeps working).
 fn rex_module_program() -> String {
-    let exe = std::env::current_exe().ok();
+    let exe = axel_acp::self_exe().ok();
     let same = |p: &std::path::Path| exe.as_ref().is_some_and(|e| std::fs::canonicalize(p).ok() == std::fs::canonicalize(e).ok());
     launch::which("axel")
         .filter(|p| same(p))
@@ -1309,7 +1309,7 @@ pub fn rex_setup(remove: bool) -> Result<()> {
 /// Open `axel thread answer` for `item_id` in a floating pane over this
 /// window, focused, so you can answer it right away.
 fn open_question_pane(rex: &axel_rex::Rex, thread_id: &str, item_id: &str) {
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "axel".into());
+    let exe = axel_acp::self_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "axel".into());
     let cmd = vec![exe, "thread".into(), "answer".into(), thread_id.to_string(), item_id.to_string()];
     if let Err(e) = rex.new_floating_terminal_with_focus(QUESTION_LABEL, QUESTION_BOUNDS, &cmd, None, &passthrough_env(), true) {
         eprintln!("axel: {}", t!("could not open the question: {error}", error = e));

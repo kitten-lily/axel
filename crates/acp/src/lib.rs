@@ -2,6 +2,8 @@
 //! Disable default features to embed the headless transport without the store or Rex.
 
 pub mod headless;
+mod exe;
+pub use exe::self_exe;
 pub use agent_client_protocol as protocol;
 
 #[cfg(feature = "managed")]

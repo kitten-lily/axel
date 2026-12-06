@@ -45,7 +45,7 @@ fn log_path() -> PathBuf {
 
 /// The handler app is there, and runs this `axel`.
 pub fn installed() -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
+    let Ok(exe) = axel_acp::self_exe() else { return false };
     std::fs::read_to_string(app_path().join(MARKER)).is_ok_and(|m| m.trim() == exe.to_string_lossy())
 }
 
@@ -54,7 +54,7 @@ pub fn install() -> Result<PathBuf> {
     if !cfg!(target_os = "macos") {
         bail!("{}", t!("`axel-links://` links need macOS"));
     }
-    let exe = std::env::current_exe().context(t!("locating the axel binary"))?;
+    let exe = axel_acp::self_exe().context(t!("locating the axel binary"))?;
     let app = app_path();
     if app.exists() {
         std::fs::remove_dir_all(&app).with_context(|| t!("replacing {path}", path = app.display()))?;
@@ -119,7 +119,7 @@ pub fn open_url(url: &str) -> Result<()> {
     }
     let link = ToolsLink::parse(url).with_context(|| t!("not an Axel link: {url}", url = url))?;
     let rex = axel_rex::Rex::new(axel_rex::RexEnv { server: link.server.clone(), session: link.session.clone(), block: String::new() });
-    let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+    let exe = axel_acp::self_exe()?.to_string_lossy().into_owned();
     let cmd = vec![exe, "thread".into(), "tools".into(), link.thread.clone(), link.fold.clone()];
     let label = super::Ctx::open().ok().and_then(|ctx| pane_label(&ctx, &link)).unwrap_or_else(|| t!("tool calls").to_string());
     rex.new_floating_terminal_with_focus(&label, TOOLS_BOUNDS, &cmd, None, &[], true).context(t!("opening the tool calls in Rex"))?;
@@ -130,7 +130,7 @@ pub fn open_url(url: &str) -> Result<()> {
 /// tool calls pane goes, titled `lyra · turn 4 · 3 files +42 −7`.
 fn open_diff(link: &DiffLink) -> Result<()> {
     let rex = axel_rex::Rex::new(axel_rex::RexEnv { server: link.server.clone(), session: link.rex_session.clone(), block: String::new() });
-    let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+    let exe = axel_acp::self_exe()?.to_string_lossy().into_owned();
     let cmd = vec![
         exe,
         "thread".into(),
@@ -155,7 +155,7 @@ fn open_diff(link: &DiffLink) -> Result<()> {
 /// declutter holds back of `agent` in
 /// that stretch, in a floating pane where the tool calls pane goes.
 pub(super) fn open_activity(rex: &axel_rex::Rex, thread: &str, after: &str, agent: &str) -> Result<()> {
-    let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+    let exe = axel_acp::self_exe()?.to_string_lossy().into_owned();
     let cmd = vec![exe, "thread".into(), "activity".into(), thread.to_string(), after.to_string(), agent.to_string()];
     let label = t!("{agent} · activity", agent = agent.to_lowercase());
     // The pane reads the database this process reads (`$AXEL_DB`, `$AXEL_HOME`).

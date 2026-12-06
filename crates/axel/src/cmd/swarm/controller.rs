@@ -29,7 +29,7 @@ pub(super) fn spawn(run: &str) -> Result<()> {
         .create(true)
         .append(true)
         .open(directory(run)?.join("controller.log"))?;
-    ProcessCommand::new(std::env::current_exe()?)
+    ProcessCommand::new(axel_acp::self_exe()?)
         .args(["swarm", "supervise", run])
         .current_dir(&plan.cwd)
         .env_remove("AXEL_RESUME")

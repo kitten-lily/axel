@@ -557,6 +557,7 @@ pub fn adapter_command(harness: &axel_store::Harness) -> Vec<String>;  // claude
 
 pub struct HostConfig { pub session_id: String, pub thread_id: String, pub agent_pubkey: String, pub cwd: PathBuf, pub harness: Harness, pub runtime_mode: RuntimeMode, pub disallowed_tools: Vec<String>, pub log_path: PathBuf, pub socket_path: PathBuf, pub env: Vec<(String,String)>, pub initial_prompt: Option<String>, pub resume_native_id: Option<String>, pub effort: Option<axel_store::Effort>, pub on_turn: Option<TurnHook> /* told each turn number as it starts */, pub notices: Vec<String> /* Error items pushed on the thread once the host is up */, pub adapter_args: Vec<String> /* appended to the adapter command */, pub reads_plan_limits: bool /* false on a provider other than the harness's own */ }
 pub struct TurnHook(pub std::sync::Arc<dyn Fn(u32) + Send + Sync>);
+pub fn self_exe() -> std::io::Result<PathBuf>;   // restart path for this binary; NotFound if it was deleted and no replacement exists
 pub async fn run_host(cfg: HostConfig, store: axel_store::Store, signer: axel_identity::Keypair, out: impl std::io::Write + Send) -> anyhow::Result<()>;
 //   - spawns adapter, initialize (clientCapabilities fs read/write = true, terminal = false), session/new {cwd, mcpServers: []} (or session/load when resume_native_id and agent supports loadSession)
 //   - stores native session id via store.update_session(harness_session_id)

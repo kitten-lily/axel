@@ -26,7 +26,7 @@ const WATCH_MAX: Duration = Duration::from_secs(61 * 60);
 pub(super) fn open(run: &str, rex: Option<&axel_rex::Rex>) -> Result<()> {
     if let Some(rex) = rex {
         let command = vec![
-            std::env::current_exe()?.to_string_lossy().into_owned(),
+            axel_acp::self_exe()?.to_string_lossy().into_owned(),
             "swarm".into(),
             "watch".into(),
             run.into(),
