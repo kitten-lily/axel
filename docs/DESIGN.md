@@ -568,8 +568,9 @@ ControlMaster connection), each call being `axel host rpc` with one JSON request
    host, so a bare `--worktree` changes nothing. `--worktree BRANCH` names the job branch
    of the thread's first agent: its job works on `BRANCH` instead of
    `axel/<thread>-<agent>`, starting from this machine's working state (an older
-   `BRANCH` on the host is reset to it), and syncing brings `BRANCH` back under that
-   name. Other agents spawned on the thread keep their own `axel/<thread>-<agent>`
+   `BRANCH` on the host is reset to it, its work that never came back kept first under
+   `refs/axel/replaced/<branch>/<commit>` in the host's repo), and syncing brings
+   `BRANCH` back under that name. Other agents spawned on the thread keep their own `axel/<thread>-<agent>`
    (two worktrees can't share a branch). Nothing is checked out here: the project is
    recorded as a worktree on `BRANCH` with no path, so a later local session restores a
    worktree on `BRANCH` once it has synced back, and the remote job's code comes from
@@ -596,7 +597,8 @@ session stops and ends, and its Claude conversation file (`~/.claude/projects/<c
 <id>.jsonl`) travels with the code; a new session on the same thread `session/load`s
 the conversation in the new directory and gets a short "you were moved" prompt. Out:
 the snapshot is taken from where the conversation last ran (its `cwd`), and the host's
-branch is reset to it; a worktree Axel made here is cleaned after (kept under
+branch is reset to it (work there that never came back is kept under
+`refs/axel/replaced/<branch>/<commit>`); a worktree Axel made here is cleaned after (kept under
 `refs/axel/sent/<branch>`). Home: the branch and uncommitted work are fetched, checked
 out in a worktree under `~/.axel/worktrees` with the host's uncommitted work left
 uncommitted, and the session resumes there. While that branch is checked out here, later

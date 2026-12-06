@@ -1428,7 +1428,7 @@ fn check_named_branch(projects: &[PathBuf], branch: &str) -> Result<()> {
     let Some(root) = axel_config::git::repo_root(project) else {
         bail!("{}", t!("{path} isn't a git repository; remote agents need git to carry the code", path = project.display()));
     };
-    if git(&root, &["check-ref-format", &format!("refs/heads/{branch}")]).is_err() {
+    if git(&root, &["check-ref-format", "--branch", branch]).is_err() {
         bail!("{}", t!("{branch} isn't a valid branch name", branch = format!("{branch:?}")));
     }
     let current = axel_config::git::current_branch(&root);
@@ -2064,12 +2064,33 @@ fn job_work_dir(job: &Job) -> Result<PathBuf> {
         }
     }
     if ws.reset {
-        // A moved session: the laptop has its newest work.
-        git(&wt, &["checkout", "--quiet", &ws.branch])?;
-        git(&wt, &["reset", "--quiet", "--hard", &ws.start])?;
-        git(&wt, &["clean", "--quiet", "-fd"])?;
+        // A moved session (the laptop has its newest work) or a branch the
+        // owner named for a new thread.
+        if let Some(kept) = reset_to_start(&wt, &ws.branch, &ws.start)? {
+            eprintln!("axel: {} had work that never came back; kept at {kept}", ws.branch);
+        }
     }
     Ok(wt)
+}
+
+/// Put `wt`'s `branch` at `start`, committed and uncommitted work alike.
+/// Work there that `start` doesn't already contain (commits that never
+/// came back, or uncommitted changes) is kept first under
+/// `refs/axel/replaced/<branch>/<commit>`, which is returned.
+fn reset_to_start(wt: &Path, branch: &str, start: &str) -> Result<Option<String>> {
+    git(wt, &["checkout", "--quiet", branch])?;
+    let current = snapshot_commit(wt, "axel: work replaced by a new start")?;
+    let contained = git(wt, &["merge-base", "--is-ancestor", &current, start]).is_ok();
+    let kept = if contained {
+        None
+    } else {
+        let name = format!("refs/axel/replaced/{branch}/{current}");
+        git(wt, &["update-ref", &name, &current])?;
+        Some(name)
+    };
+    git(wt, &["reset", "--quiet", "--hard", start])?;
+    git(wt, &["clean", "--quiet", "-fd"])?;
+    Ok(kept)
 }
 
 /// The host's Rex CLI, if Rex is installed.
@@ -2294,11 +2315,46 @@ mod tests {
         assert!(refused("mini", &[], "feat/x").contains("needs a project"));
         assert!(refused("mini", std::slice::from_ref(&plain), "feat/x").contains("isn't a git repository"));
         assert!(refused("mini", std::slice::from_ref(&repo), "bad..name").contains("isn't a valid branch name"));
+        assert!(refused("mini", std::slice::from_ref(&repo), "-bad").contains("isn't a valid branch name"));
+        assert!(refused("mini", std::slice::from_ref(&repo), "HEAD").contains("isn't a valid branch name"));
         assert!(refused("mini", std::slice::from_ref(&repo), "taken").contains("already exists"));
         assert!(ctx.store.list_threads(axel_store::ThreadFilter::default()).unwrap().is_empty(), "a refused thread isn't recorded");
 
         // The branch checked out here can go: the job starts from it.
         check_named_branch(std::slice::from_ref(&repo), "main").unwrap();
+    }
+
+    #[test]
+    fn a_new_start_keeps_work_the_branch_had_that_never_came_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = test_repo(temp.path());
+        let commit = |msg: &str| {
+            std::fs::write(repo.join("work"), msg).unwrap();
+            git(&repo, &["add", "work"]).unwrap();
+            git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", msg]).unwrap();
+            git(&repo, &["rev-parse", "HEAD"]).unwrap()
+        };
+        let start = git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        git(&repo, &["checkout", "--quiet", "-b", "feat/remote"]).unwrap();
+        let unsynced = commit("never came back");
+
+        // Committed work start doesn't contain is kept, then replaced.
+        let kept = reset_to_start(&repo, "feat/remote", &start).unwrap().expect("kept");
+        assert_eq!(kept, format!("refs/axel/replaced/feat/remote/{unsynced}"));
+        assert_eq!(git(&repo, &["rev-parse", &kept]).unwrap(), unsynced);
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]).unwrap(), start);
+
+        // Uncommitted work is kept too.
+        std::fs::write(repo.join("README"), "changed").unwrap();
+        let kept = reset_to_start(&repo, "feat/remote", &start).unwrap().expect("kept");
+        assert_eq!(git(&repo, &["show", &format!("{kept}:README")]).unwrap(), "changed");
+        assert_eq!(std::fs::read_to_string(repo.join("README")).unwrap(), "hi");
+
+        // Nothing new: nothing kept.
+        let ahead = commit("ahead");
+        git(&repo, &["reset", "--quiet", "--hard", &start]).unwrap();
+        assert_eq!(reset_to_start(&repo, "feat/remote", &ahead).unwrap(), None);
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]).unwrap(), ahead);
     }
 
     #[test]
