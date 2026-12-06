@@ -559,6 +559,7 @@ pub enum ThreadCommand {
         #[arg(long)]
         scratch: bool,
         /// Work in a new git worktree on this branch (default: axel/<slug>).
+        /// With a host, BRANCH is the remote job's branch there.
         #[arg(long, value_name = "BRANCH", num_args = 0..=1, default_missing_value = "")]
         worktree: Option<String>,
         /// Prepare and record the workspace without starting a session.

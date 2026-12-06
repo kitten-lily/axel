@@ -474,11 +474,17 @@ pub(super) fn existing_project_dir(ctx: &Ctx, thread_id: &str, skip_scratch: boo
                 return Ok(Some((dir.to_path_buf(), tp.repo_key)));
             }
             let expected = recorded.unwrap_or(&tp.path_hint);
-            let missing = || t!("the recorded worktree for {thread} is missing: {path}", thread = thread_id, path = expected.display());
+            let missing = || match (recorded, tp.workspace.branch.as_deref()) {
+                // A branch a remote job works on (`thread new --host H --worktree B`).
+                (None, Some(branch)) => t!("branch {branch} of {thread} isn't here yet; fetch it from the host with `axel sync`", branch = branch, thread = thread_id),
+                _ => t!("the recorded worktree for {thread} is missing: {path}", thread = thread_id, path = expected.display()),
+            };
             let branch = tp.workspace.branch.as_deref().with_context(missing)?;
             let repo = git::repo_root(&local).with_context(missing)?;
             let dir = git::restore_worktree(&repo, branch, &worktree_destination(&repo, branch)).with_context(missing)?;
-            if dir == repo {
+            // Only a recorded worktree can't be the main checkout; a remote
+            // job's branch may be the one checked out there.
+            if dir == repo && recorded.is_some() {
                 bail!("{}", missing());
             }
             return Ok(Some((dir, tp.repo_key)));

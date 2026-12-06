@@ -125,8 +125,8 @@ fn new_thread(ctx: &Ctx, args: NewThread) -> Result<()> {
         bail!("{}", t!("give the thread a title: what are we building?"));
     }
     let projects = if scratch { vec![] } else if projects.is_empty() { vec![std::env::current_dir()?] } else { projects };
-    let (workspace, branch) = workspace_args(worktree);
     if no_launch {
+        let (workspace, branch) = workspace_args(worktree);
         let t = record_thread_with_workspace(ctx, &title, &projects, workspace, branch.as_deref())?;
         println!("{}", t.id);
         return Ok(());
@@ -134,10 +134,11 @@ fn new_thread(ctx: &Ctx, args: NewThread) -> Result<()> {
     let agent = agent.context(t!("choose an agent to start with --agent"))?;
     let a = ctx.store.agent_by_name(&agent)?.with_context(|| t!("no agent named {name}", name = format!("{agent:?}")))?;
     if let super::host::Placement::Host(h) = super::host::placement(ctx, &a.pubkey, host.as_deref())? {
-        let (thread, session) = super::host::new_thread_remote(ctx, &h.label, &title, &projects, &a.name, &[])?;
+        let (thread, session) = super::host::new_thread_remote(ctx, &h.label, &title, &projects, &a.name, &[], worktree.as_deref())?;
         println!("{}", t!("thread {thread}\nsession {session} on {host}\nopen the thread: axel thread open {short}", thread = thread, session = session, host = h.label, short = short_id(&thread, THREAD_ID_SHORT_CHARS)));
         return Ok(());
     }
+    let (workspace, branch) = workspace_args(worktree);
     let req = LaunchRequest { title, projects, agent_pubkey: a.pubkey, workspace, branch, thread_id: None, attachments: vec![] };
     let opts = launch::LaunchOptions { mode_cap: None, target: target(here), runtime: runtime.map(rt), prompt: None, attachments: vec![], skills: vec![], work_dir: None, resume: None };
     report(ctx, launch::launch(ctx, req, opts)?, here)
@@ -393,6 +394,25 @@ pub fn set_state(ctx: &Ctx, thread_id: &str, op: ThreadOp) -> Result<()> {
 /// starting anyone on it.
 pub fn record_thread(ctx: &Ctx, title: &str, projects: &[std::path::PathBuf]) -> Result<Thread> {
     record_thread_with_workspace(ctx, title, projects, WorkspaceKind::InPlace, None)
+}
+
+/// Record a new thread whose first agent runs on a host.  `branch` is the
+/// branch that agent's job works on there (`--worktree BRANCH`): the project
+/// records it as a worktree with no path here, since nothing is checked out
+/// on this machine until the branch comes back.
+pub fn record_remote_thread(ctx: &Ctx, title: &str, projects: &[std::path::PathBuf], branch: Option<&str>) -> Result<Thread> {
+    let Some(branch) = branch else { return record_thread(ctx, title, projects) };
+    let owner = ctx.owner()?;
+    let env = ctx.store.local_environment()?;
+    let t = ctx.store.create_thread(&owner, &axel_tui::util::title_line(title), title, None)?;
+    for p in projects {
+        let path = std::fs::canonicalize(p).unwrap_or(p.clone());
+        let key = launch::repo_key(&path);
+        ctx.store.upsert_project(&env.id, &path, key.as_deref())?;
+        let ws = axel_store::ThreadWorkspace { kind: WorkspaceKind::Worktree, branch: Some(branch.to_string()), worktree_path: None };
+        ctx.store.attach_project(&owner, &t.id, key.as_deref(), &path, &ws)?;
+    }
+    Ok(t)
 }
 
 fn record_thread_with_workspace(

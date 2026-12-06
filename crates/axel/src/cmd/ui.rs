@@ -363,7 +363,8 @@ fn launch_from_launcher(ctx: &Ctx, req: axel_tui::LaunchRequest) -> Result<()> {
     // agent starts there, and this pane becomes the thread view.
     if let super::host::Placement::Host(h) = super::host::placement(ctx, &req.agent_pubkey, None)? {
         let agent = ctx.store.agent_by_pubkey(&req.agent_pubkey)?.context(t!("the agent vanished"))?;
-        let (thread_id, _) = super::host::new_thread_remote(ctx, &h.label, &req.title, &req.projects, &agent.name, &req.attachments)?;
+        let worktree = (req.workspace == axel_store::WorkspaceKind::Worktree).then(|| req.branch.as_deref().unwrap_or(""));
+        let (thread_id, _) = super::host::new_thread_remote(ctx, &h.label, &req.title, &req.projects, &agent.name, &req.attachments, worktree)?;
         return open_thread_here(ctx, &thread_id);
     }
     // Inside Rex the launcher pane becomes the agent pane (pane runtime)

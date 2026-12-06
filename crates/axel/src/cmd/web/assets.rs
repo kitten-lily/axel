@@ -18,3 +18,20 @@ pub const FONTS: [(&str, &[u8]); 4] = [
     ("/fonts/JetBrainsMono-Italic.woff2", include_bytes!("assets/fonts/JetBrainsMono-Italic.woff2")),
     ("/fonts/AxelSymbols-Regular.woff2", include_bytes!("assets/fonts/AxelSymbols-Regular.woff2")),
 ];
+
+#[cfg(test)]
+mod tests {
+    /// Every font stack in the page falls back to Axel Symbols, so the
+    /// plan-limit glyphs (`▰▱↻`) draw the same wherever they land.
+    #[test]
+    fn every_font_stack_has_axel_symbols() {
+        let stacks: Vec<&str> = super::CSS
+            .lines()
+            .filter_map(|l| ["font:", "font-family:", "--mono:"].iter().find_map(|k| l.split_once(k)).map(|(_, v)| v))
+            .filter(|v| v.contains(','))
+            .collect();
+        assert!(!stacks.is_empty());
+        let missing: Vec<&&str> = stacks.iter().filter(|v| !v.contains("\"Axel Symbols\"")).collect();
+        assert!(missing.is_empty(), "font stacks without Axel Symbols: {missing:?}");
+    }
+}

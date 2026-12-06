@@ -103,7 +103,7 @@ projects(id PK, environment_id, path, name, repo_key NULL, has_axel_md, last_ope
 CLI surface that follows from the model:
 
 ```
-axel thread new "intent" --agent atlas [--project P]... [--worktree [BRANCH]]   # thread + first session
+axel thread new "intent" --agent atlas [--project P]... [--worktree [BRANCH]] [--host H]   # thread + first session
 axel thread spawn THREAD --agent nova [--env studio]                         # another session on the thread
 axel thread resume THREAD [--env studio]                                     # new session continuing the last one (--resume)
 # new, spawn, resume: --here hosts a managed session in this process (or pane); see *Session host*
@@ -565,6 +565,21 @@ ControlMaster connection), each call being `axel host rpc` with one JSON request
    on `axel/<thread>-<agent>` and a managed session in the host's `axel` Rex session,
    on autopilot (nobody can answer prompts; the guard hook still runs). Rex shows
    OSC 9 notifications when a turn ends or a permission is needed.
+
+   **`--worktree` with a host.** A remote job always works in its own worktree on the
+   host, so a bare `--worktree` changes nothing. `--worktree BRANCH` names the job branch
+   of the thread's first agent: its job works on `BRANCH` instead of
+   `axel/<thread>-<agent>`, starting from this machine's working state (an older
+   `BRANCH` on the host is reset to it, its work that never came back kept first under
+   `refs/axel/replaced/<branch>/<commit>` in the host's repo), and syncing brings
+   `BRANCH` back under that name. Other agents spawned on the thread keep their own `axel/<thread>-<agent>`
+   (two worktrees can't share a branch). Nothing is checked out here: the project is
+   recorded as a worktree on `BRANCH` with no path, so a later local session restores a
+   worktree on `BRANCH` once it has synced back, and the remote job's code comes from
+   the project itself. It is refused before anything is recorded when it can't be
+   honored: a scratch thread, a project that isn't a git repository, an invalid branch
+   name, or a `BRANCH` that already exists here and isn't the one checked out (syncing
+   would overwrite it with work that didn't start from it).
 4. A background follower (`axel sync mini --follow`) pulls envelopes and conversation
    items every couple of seconds while the host has live sessions, so the thread view
    streams; git branches every 30 s and on state changes. It backs off while the laptop
@@ -584,7 +599,8 @@ session stops and ends, and its Claude conversation file (`~/.claude/projects/<c
 <id>.jsonl`) travels with the code; a new session on the same thread `session/load`s
 the conversation in the new directory and gets a short "you were moved" prompt. Out:
 the snapshot is taken from where the conversation last ran (its `cwd`), and the host's
-branch is reset to it; a worktree Axel made here is cleaned after (kept under
+branch is reset to it (work there that never came back is kept under
+`refs/axel/replaced/<branch>/<commit>`); a worktree Axel made here is cleaned after (kept under
 `refs/axel/sent/<branch>`). Home: the branch and uncommitted work are fetched, checked
 out in a worktree under `~/.axel/worktrees` with the host's uncommitted work left
 uncommitted, and the session resumes there. While that branch is checked out here, later

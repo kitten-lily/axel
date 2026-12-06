@@ -207,7 +207,7 @@ textarea::placeholder { color: var(--dim); }
   display: grid; grid-template-columns: 5.5em 9em minmax(0, 1fr);
   align-items: center; gap: .7em; min-width: 0; height: 2.8em;
   border-bottom: 1px solid var(--line-soft);
-  font: 500 max(9px, .78em)/1.1 "Helvetica Neue", Arial, sans-serif;
+  font: 500 max(9px, .78em)/1.1 "Helvetica Neue", Arial, "Axel Symbols", sans-serif;
   font-variant-numeric: tabular-nums; text-transform: uppercase;
 }
 .strip-name { color: var(--agent); font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
