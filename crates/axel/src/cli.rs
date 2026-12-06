@@ -719,7 +719,11 @@ pub enum SessionCommand {
         timeout_seconds: Option<u64>,
         #[arg(long, requires = "single_turn", hide = true)]
         completion_file: Option<std::path::PathBuf>,
+        #[arg(long, hide = true, conflicts_with = "single_turn")]
+        schema_handoff: Option<String>,
     },
+    #[command(hide = true)]
+    SchemaVersion,
     /// Bring an agent's session back in this pane, continuing its
     /// conversation (what Rex runs after it restarts).
     Resume { session: String },

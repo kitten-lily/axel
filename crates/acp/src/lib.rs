@@ -36,4 +36,4 @@ mod transport;
 pub use adapter::{adapter_command, env_var_name, shell_split};
 pub use exe::self_exe;
 #[cfg(feature = "managed")]
-pub use host::{HostConfig, McpStdio, resolve_model, run_host};
+pub use host::{HostConfig, HostOutcome, HostRestart, McpStdio, resolve_model, run_host};

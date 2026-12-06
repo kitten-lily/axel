@@ -1022,7 +1022,13 @@ thread view (TUI, any pane) ──unix socket──▶ axel session host <id> �
   the conversation) and its socket refuses; it refuses to go on when it can't find the
   host's processes or confirm that. It then ends the session and starts a new one on the running
   `axel` that `session/load`s that session's own conversation, in its mode or narrower.
-  Restarting by itself at the end of a turn is a later change.
+  Managed hosts, including detached hosts, check for a compatible installed executable when
+  idle or after the active turn finishes. They wait for the old adapter and harness to exit,
+  then replace the host process in place. The replacement loads that session's own native
+  conversation, reusing its workspace, runtime mode, socket and session id. It restores the
+  pending prompts in queue order. If no compatible executable is available, the host keeps
+  reporting the manual restart command. Pane sessions and bounded single-turn workers stay
+  outside the automatic handoff.
 - **Thread view**: the timeline at *conversation* altitude (your messages, agent prose,
   questions inline), tool bursts folded into one line; Space expands a fold into the
   *tools* altitude; `l` focuses the host pane (raw); Esc back. A composer at the bottom:

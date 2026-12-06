@@ -1,10 +1,12 @@
 //! `axel session …` — hosting and controlling managed (ACP) sessions.
 
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use axel_i18n::t;
-use axel_acp::HostConfig;
+use axel_acp::{HostConfig, HostOutcome, HostRestart};
 use axel_store::{HostSchema, SessionFilter, SessionRuntime, SessionState};
 
 use super::{Ctx, claude_profile::ClaudeProfile};
@@ -13,11 +15,16 @@ use crate::paths;
 
 pub fn run(cmd: SessionCommand) -> Result<()> {
     match cmd {
-        SessionCommand::Host { session, single_turn, timeout_seconds, completion_file } => {
-            host(&session, single_turn, timeout_seconds)?;
+        SessionCommand::Host { session, single_turn, timeout_seconds, completion_file, schema_handoff } => {
+            let handoff = schema_handoff.as_deref().map(serde_json::from_str).transpose()?;
+            host(&session, single_turn, timeout_seconds, handoff)?;
             if let Some(path) = completion_file { write_completion(&path, &session)?; }
             Ok(())
         },
+        SessionCommand::SchemaVersion => {
+            println!("{}", axel_store::SCHEMA_VERSION);
+            Ok(())
+        }
         SessionCommand::Resume { session } => resume(&session),
         SessionCommand::Restart { session } => restart(&session),
         SessionCommand::Stop { session } => {
@@ -337,11 +344,16 @@ fn still_running(ctx: &Ctx, s: &axel_store::Session) -> bool {
     }
 }
 
-fn host(session_id: &str, single_turn: bool, timeout_seconds: Option<u64>) -> Result<()> {
+fn host(session_id: &str, single_turn: bool, timeout_seconds: Option<u64>, handoff: Option<HostRestart>) -> Result<()> {
     let ctx = Ctx::open()?;
     let session = ctx.store.get_session(session_id)?.with_context(|| t!("no session {id}", id = session_id))?;
     if session.runtime != SessionRuntime::Managed {
         bail!("{}", t!("session {id} is a pane session, not managed", id = session_id));
+    }
+    if let Some(handoff) = &handoff {
+        anyhow::ensure!(session.state != SessionState::Ended
+            && session.harness_session_id.as_ref() == Some(&handoff.native_id),
+            "session {session_id} no longer hosts the restart conversation");
     }
     let thread = ctx.store.get_thread(&session.thread_id)?.context(t!("the thread vanished"))?;
     let agent = ctx.store.agent_by_pubkey(&session.agent_pubkey)?.context(t!("the agent vanished"))?;
@@ -373,6 +385,7 @@ fn host(session_id: &str, single_turn: bool, timeout_seconds: Option<u64>) -> Re
     }
     // Agents signed in to different Claude subscriptions keep separate limits.
     let plan_account = if agent.harness == axel_store::Harness::Claude { ClaudeProfile::plan_account(profile.as_ref()) } else { String::new() };
+    let rex_env: Vec<_> = REX_HOST_ENV.iter().filter_map(|&key| std::env::var_os(key).map(|value| (key, value))).collect();
     let env = harness_env(&thread.id, &session.id, &agent);
 
     let roster = super::team::roster(&ctx.store, &agent.profile_id)?;
@@ -380,11 +393,12 @@ fn host(session_id: &str, single_turn: bool, timeout_seconds: Option<u64>) -> Re
     let mcp_servers = if single_turn { vec![] } else { vec![super::launch::axel_mcp_server(&env)] };
     let cfg = HostConfig {
         single_turn,
+        restart: handoff,
         session_timeout: timeout_seconds.map(std::time::Duration::from_secs),
         session_id: session.id.clone(),
         thread_id: thread.id.clone(),
         agent_pubkey: agent.pubkey.clone(),
-        cwd,
+        cwd: cwd.clone(),
         harness: agent.harness.clone(),
         // The session's mode, not the agent's: a summoned session may run narrower.
         runtime_mode: session.runtime_mode,
@@ -414,8 +428,59 @@ fn host(session_id: &str, single_turn: bool, timeout_seconds: Option<u64>) -> Re
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     let store = ctx.store;
-    local.block_on(&rt, axel_acp::run_host(cfg, store, signer, std::io::stdout()))
+    let mut descendants = None;
+    let outcome = local.block_on(&rt, axel_acp::run_host(cfg, store, signer, std::io::stdout(), async |schema| {
+        let executable = compatible_executable(schema).await?;
+        match super::process_control::HostTree::children_of_current() {
+            Ok(tree) => {
+                descendants = Some(tree);
+                Some(executable)
+            }
+            Err(error) => {
+                eprintln!("axel: checking adapter processes before schema restart: {error:#}");
+                None
+            }
+        }
+    }))?;
+    if let HostOutcome::Restart { executable, handoff } = outcome {
+        let tree = descendants.context("missing adapter process snapshot")?;
+        let started = std::time::Instant::now();
+        while tree.running()? {
+            anyhow::ensure!(started.elapsed() < Duration::from_secs(RESTART_STOP_SECS_MAX), "adapter processes did not exit before schema restart");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let handoff = serde_json::to_string(&handoff)?;
+        let mut replacement = std::process::Command::new(executable);
+        replacement.envs(rex_env);
+        if let Some(token) = axel_rex::resume::token() {
+            replacement.env(axel_rex::resume::TOKEN_ENV, token);
+        }
+        let error = replacement
+            .args(["session", "host", session_id, "--schema-handoff", &handoff])
+            .current_dir(cwd)
+            .exec();
+        return Err(error).context("replacing the stale session host");
+    }
+    Ok(())
 }
+
+/// The probe uses no store or credentials. Older executables lack the
+/// command. Opening the store in the replacement also checks its actual schema.
+async fn compatible_executable(schema: i64) -> Option<PathBuf> {
+    let executable = axel_acp::self_exe().ok()?;
+    let executable = if executable.is_absolute() { executable } else { super::launch::which("axel")? };
+    let executable = std::path::absolute(executable).ok()?;
+    let mut probe = tokio::process::Command::new(&executable);
+    probe.args(["session", "schema-version"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(3), probe.output()).await.ok()?.ok()?;
+    let supported: i64 = std::str::from_utf8(&output.stdout).ok()?.trim().parse().ok()?;
+    (output.status.success() && supported >= schema).then_some(executable)
+}
+
+const REX_HOST_ENV: &[&str] = &["REX_SESSION", "REX_BLOCK", "REX_SERVER", "REX_CLIENT", "REX_BIN_DIR", "REX_HOME", "REX_RUNTIME_DIR"];
 
 /// The environment the adapter and harness run with: credentials, PATH and
 /// Axel's own variables from ours, plus the session's identity.
@@ -424,7 +489,7 @@ fn harness_env(thread_id: &str, session_id: &str, agent: &axel_store::Agent) -> 
     // Rex: user-level hooks (e.g. the Rex skill's SessionStart hook) would fire
     // and the agent would start renaming the user's Rex session. The host pane
     // keeps its own REX_* for Axel; the children lose them.
-    for k in ["REX_SESSION", "REX_BLOCK", "REX_SERVER", "REX_CLIENT", "REX_BIN_DIR", "REX_HOME", "REX_RUNTIME_DIR"] {
+    for k in REX_HOST_ENV {
         // SAFETY: single-threaded here, before the tokio runtime starts.
         unsafe { std::env::remove_var(k) };
     }
