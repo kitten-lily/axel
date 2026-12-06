@@ -350,11 +350,6 @@ fn host(session_id: &str, single_turn: bool, timeout_seconds: Option<u64>, hando
     if session.runtime != SessionRuntime::Managed {
         bail!("{}", t!("session {id} is a pane session, not managed", id = session_id));
     }
-    if let Some(handoff) = &handoff {
-        anyhow::ensure!(session.state != SessionState::Ended
-            && session.harness_session_id.as_ref() == Some(&handoff.native_id),
-            "session {session_id} no longer hosts the restart conversation");
-    }
     let thread = ctx.store.get_thread(&session.thread_id)?.context(t!("the thread vanished"))?;
     let agent = ctx.store.agent_by_pubkey(&session.agent_pubkey)?.context(t!("the agent vanished"))?;
     let signer = ctx.agent_signer(&agent.pubkey, Some(&session.thread_id))?;
