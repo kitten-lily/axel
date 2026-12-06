@@ -275,11 +275,19 @@ fn socket_path(server: Option<&str>) -> Result<PathBuf, Error> {
                 .ok_or_else(|| Error::Invalid(format!("the control connection needs a unix:// server, not {address}")))?;
             Ok(PathBuf::from(percent_decode(path)?))
         }
-        None => {
-            let home = std::env::var_os("HOME").ok_or_else(|| Error::Invalid("HOME is not set".into()))?;
-            Ok(PathBuf::from(home).join("Library/Application Support/rex/server.sock"))
-        }
+        None => default_socket(std::env::var_os("HOME"), std::env::var_os("XDG_RUNTIME_DIR")),
     }
+}
+
+/// Where the account's own server listens when no address is given: under
+/// Application Support on macOS, in `$XDG_RUNTIME_DIR/rex` elsewhere.
+fn default_socket(home: Option<std::ffi::OsString>, runtime_dir: Option<std::ffi::OsString>) -> Result<PathBuf, Error> {
+    if cfg!(target_os = "macos") {
+        let home = home.ok_or_else(|| Error::Invalid("HOME is not set".into()))?;
+        return Ok(PathBuf::from(home).join("Library/Application Support/rex/server.sock"));
+    }
+    let runtime_dir = runtime_dir.filter(|d| !d.is_empty()).ok_or_else(|| Error::Invalid("XDG_RUNTIME_DIR is not set; set REX_SERVER".into()))?;
+    Ok(PathBuf::from(runtime_dir).join("rex/server.sock"))
 }
 
 /// Undo a URL path's percent-encoding (`%20` for a space, as Rex writes it).
@@ -311,6 +319,18 @@ mod tests {
         assert!(socket_path(Some("https://rex.example.ts.net")).is_err());
         assert!(socket_path(Some("unix:///bad%2")).is_err());
         assert!(socket_path(Some("unix:///bad%zz")).is_err());
+    }
+
+    #[test]
+    fn without_an_address_the_accounts_own_server() {
+        let found = default_socket(Some("/Users/me".into()), Some("/run/user/501".into())).unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(found, PathBuf::from("/Users/me/Library/Application Support/rex/server.sock"));
+        } else {
+            assert_eq!(found, PathBuf::from("/run/user/501/rex/server.sock"));
+            assert!(default_socket(Some("/home/me".into()), None).is_err());
+            assert!(default_socket(Some("/home/me".into()), Some("".into())).is_err());
+        }
     }
 
     #[test]
