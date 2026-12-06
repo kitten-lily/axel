@@ -13,7 +13,7 @@ impl Store {
                 || [d.input_tokens,d.output_tokens,d.cache_read_tokens,d.cache_write_tokens,d.reasoning_tokens].iter().any(|v| *v < 0)
             { return Err(Error::Invalid("invalid native usage reading".into())) }
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         tx.execute("DELETE FROM native_usage WHERE session_id = ?1", [session_id])?;
         for r in records {
             let d = &r.delta;

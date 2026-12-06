@@ -598,8 +598,10 @@ fn changes_note(changes: Option<&TurnChanges>) -> String {
     format!(" · {files}")
 }
 
+/// The text item being streamed. `id` is `None` while its insert has not
+/// succeeded yet: the next chunk, or the closing write, inserts the whole text.
 struct TextItem {
-    id: String,
+    id: Option<String>,
     kind: ItemKind,
     text: String,
 }
@@ -2313,40 +2315,41 @@ impl<W: Write> Host<W> {
         if kind == ItemKind::AssistantMessage {
             self.turn_assistant_text.push_str(text);
         }
-        match &mut self.open_text {
-            Some(cur) => {
-                cur.text.push_str(text);
-                let (id, full) = (cur.id.clone(), cur.text.clone());
-                self.store
-                    .update_item(&id, None, Some(json!({ "text": full })))?;
-            }
+        let cur = self.open_text.get_or_insert_with(|| TextItem {
+            id: None,
+            kind,
+            text: String::new(),
+        });
+        let first = cur.text.is_empty();
+        cur.text.push_str(text);
+        // Every write carries the whole text so far: a failed one is repaired
+        // by the next, and the closing write in `finalize_text` repairs the last.
+        let (id, full) = (cur.id.clone(), cur.text.clone());
+        if first && kind == ItemKind::Thought {
+            self.dim(t!("· thinking…"));
+        }
+        match id {
+            Some(id) => self.store.update_item(&id, None, Some(json!({ "text": full })))?,
             None => {
-                let item = self.push(
-                    kind,
-                    Some(ItemStatus::Running),
-                    None,
-                    json!({ "text": text }),
-                )?;
-                self.open_text = Some(TextItem {
-                    id: item.id,
-                    kind,
-                    text: text.to_string(),
-                });
-                if kind == ItemKind::Thought {
-                    self.dim(t!("· thinking…"));
+                let item = self.push(kind, Some(ItemStatus::Running), None, json!({ "text": full }))?;
+                if let Some(cur) = &mut self.open_text {
+                    cur.id = Some(item.id);
                 }
             }
         }
         Ok(())
     }
 
-    /// Close the open text item (marks it Completed and prints the prose head).
+    /// Close the open text item: one write sets it Completed with its whole
+    /// text (inserting it if every earlier insert failed), then prints the prose head.
     fn finalize_text(&mut self) {
         if let Some(cur) = self.open_text.take() {
-            if let Err(e) = self
-                .store
-                .update_item(&cur.id, Some(ItemStatus::Completed), None)
-            {
+            let content = json!({ "text": cur.text });
+            let written = match &cur.id {
+                Some(id) => self.store.update_item(id, Some(ItemStatus::Completed), Some(content)).map_err(anyhow::Error::from),
+                None => self.push(cur.kind, Some(ItemStatus::Completed), None, content).map(drop),
+            };
+            if let Err(e) = written {
                 self.store_failed(&e);
             }
             if cur.kind == ItemKind::AssistantMessage {
