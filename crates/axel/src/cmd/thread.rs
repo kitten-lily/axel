@@ -148,7 +148,7 @@ fn spawn(ctx: &Ctx, thread: &str, agent: &str, prompt: Option<String>, runtime: 
     let a = ctx.store.agent_by_name(agent)?.with_context(|| t!("no agent named {name}", name = format!("{agent:?}")))?;
     if let super::host::Placement::Host(h) = super::host::placement(ctx, &a.pubkey, host)? {
         let prompt = prompt.unwrap_or_else(|| t.intent.clone());
-        let session = super::host::launch_remote(ctx, &h.label, &t.id, &a.name, &prompt, &[])?;
+        let session = super::host::launch_remote(ctx, &h.label, &t.id, &a.name, &prompt, &[], vec![])?;
         println!("{}", t!("thread {thread}\nsession {session} on {host}", thread = t.id, session = session, host = h.label));
         return Ok(());
     }

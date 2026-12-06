@@ -3,10 +3,12 @@
 //! outlives it, and a host that dies leaves no `running` row behind.
 #![cfg(unix)]
 
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use axel_store::{SessionFilter, SessionState, SessionUpdate, Store};
@@ -23,7 +25,7 @@ const WAIT_SECS_MAX: u64 = 20;
 /// second to write its conversation when stopped (`agent.flushed`); each
 /// start notes whether an earlier one had finished that (`agent.starts`).
 const ACP_AGENT: &str = r#"#!/bin/sh
-{ echo started; env | grep -E '^AXEL_(PROMPT|PROMPT_FROM|ATTACHMENTS|CWD|RESUME)='; } >> "$HOME/agent.env"
+{ echo started; env | grep -E '^AXEL_(PROMPT|PROMPT_FROM|PROMPT_SKILLS|ATTACHMENTS|CWD|RESUME)='; } >> "$HOME/agent.env"
 if [ -f "$HOME/agent.flushed" ]; then echo flushed; else echo fresh; fi >> "$HOME/agent.starts"
 sh -c 'trap "sleep 1; echo flushed >> \"$HOME/agent.flushed\"; exit 0" TERM; while kill -0 $PPID 2>/dev/null; do sleep 0.1; done' &
 while IFS= read -r line; do
@@ -32,7 +34,8 @@ while IFS= read -r line; do
   [ -n "$id" ] || continue
   case "$line" in
     *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id" ;;
-    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native-1"}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native-1","_meta":{"axel":{"availableCommands":[{"name":"test-notes","description":"Test notes","_meta":{"axel":{"kind":"skill","path":"/project/test-notes/SKILL.md"}}},{"name":"test-notes","description":"Test notes","_meta":{"axel":{"kind":"skill","path":"/personal/test-notes/SKILL.md"}}}]}}}}\n' "$id" ;;
     *'"method":"session/prompt"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
     *'"method":'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
   esac
@@ -365,11 +368,68 @@ fn a_synced_thread_restores_its_worktree_from_the_matching_repos_remote() {
 
 #[test]
 fn the_terminal_composer_restores_a_worktree_without_writing_to_stderr() {
-    use std::io::{Read, Write};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-
     let home = Home::new();
     let (thread, restored, remote) = synced_thread_with_unfetched_worktree(&home);
+    let command = home.command(&["thread", "compose", &thread], &[("TERM", "xterm")]);
+    let stderr = home.path().join("composer.stderr");
+    let (mut child, mut terminal) = open_composer(command, &stderr);
+
+    terminal.write_all(b"@gus hello\r").unwrap();
+    wait_for_restored_session(&home, &restored);
+
+    let _ = child.kill();
+    child.wait().unwrap();
+    let session = home.sessions().pop().unwrap();
+    home.ok(&["session", "stop", &session.id], &[]);
+    assert_eq!(axel_config::git::head(&restored), axel_config::git::head(&remote));
+    assert_eq!(std::fs::read_to_string(stderr).unwrap(), "");
+}
+
+#[test]
+fn the_terminal_composer_summons_with_the_selected_skill_path() {
+    let home = Home::new();
+    home.ok(&["agent", "new", "atlas", "codex"], &[]);
+    home.ok(&["agent", "new", "nova", "codex"], &[]);
+    let adapter = home.path().join("bin/acp-agent");
+    let env = [("TERM", "xterm"), ("AXEL_ACP_CODEX", adapter.to_str().unwrap())];
+    home.ok(&["thread", "new", "start here", "--agent", "atlas", "--scratch", "--runtime", "managed"], &env);
+    let first = home.sessions().pop().unwrap();
+    let catalog = || axel_acp::socket::send(&home.socket(&first.id), &axel_acp::socket::Command::Commands);
+    wait_until("both skills in the live session's catalog", || {
+        matches!(catalog(), Ok(axel_acp::socket::Reply::Commands { commands }) if commands.len() == 2)
+    });
+    let command = home.command(&["thread", "compose", &first.thread_id], &env);
+    let (mut child, mut terminal) = open_composer(command, &home.path().join("composer.stderr"));
+
+    // Select the second of two skills with the same name, then change the recipient.
+    terminal.write_all(b"\x1b[200~Use /test-notes\x1b[201~\t").unwrap();
+    wait_for_composer_text(&mut terminal, "/personal/test-notes/SKILL.md");
+    terminal.write_all(b"\x1b[B\t\x01@nova \r").unwrap();
+
+    let mut prompt = None;
+    wait_until("the summoned session's first prompt", || {
+        prompt = home.received().lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|message| message["method"] == "session/prompt")
+            .nth(1);
+        prompt.is_some()
+    });
+    let _ = child.kill();
+    child.wait().unwrap();
+
+    let sessions = home.sessions();
+    assert_eq!(sessions.len(), 2);
+    let nova = home.store().agent_by_name("nova").unwrap().unwrap();
+    assert!(sessions.iter().any(|session| session.agent_pubkey == nova.pubkey));
+    let prompt = prompt.unwrap();
+    assert!(prompt.to_string().contains("Use $test-notes"), "{prompt}");
+    assert_eq!(prompt["params"]["_meta"]["axel"]["skills"], serde_json::json!([
+        {"name": "test-notes", "path": "/personal/test-notes/SKILL.md"}
+    ]));
+    assert_eq!(home.adapter_env(2), "", "launch inputs reached an adapter");
+}
+
+fn open_composer(mut command: Command, stderr: &Path) -> (Child, std::fs::File) {
     let mut master = 0;
     let mut slave = 0;
     let mut size = libc::winsize { ws_row: 24, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 };
@@ -380,11 +440,9 @@ fn the_terminal_composer_restores_a_worktree_without_writing_to_stderr() {
     // SAFETY: the composer must not inherit the master.
     assert_eq!(unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) }, 0);
     let mut terminal = std::fs::File::from(master);
-    let stderr = home.path().join("composer.stderr");
-    let mut command = home.command(&["thread", "compose", &thread], &[("TERM", "xterm")]);
     command.stdin(slave.try_clone().unwrap())
         .stdout(slave)
-        .stderr(std::fs::File::create(&stderr).unwrap());
+        .stderr(std::fs::File::create(stderr).unwrap());
     // SAFETY: these calls establish the composer's controlling terminal.
     unsafe {
         command.pre_exec(|| {
@@ -394,11 +452,15 @@ fn the_terminal_composer_restores_a_worktree_without_writing_to_stderr() {
             Ok(())
         });
     }
-    let mut child = command.spawn().unwrap();
+    let child = command.spawn().unwrap();
     drop(command);
+    wait_for_composer_text(&mut terminal, "message the thread");
+    (child, terminal)
+}
 
+fn wait_for_composer_text(terminal: &mut std::fs::File, text: &str) {
     let mut drawn = Vec::new();
-    wait_until("the composer to draw its input", || {
+    wait_until(text, || {
         let mut poll = libc::pollfd { fd: terminal.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         // SAFETY: poll reads and writes this one live descriptor entry.
         if unsafe { libc::poll(&mut poll, 1, 0) } > 0 {
@@ -407,17 +469,8 @@ fn the_terminal_composer_restores_a_worktree_without_writing_to_stderr() {
                 drawn.extend_from_slice(&chunk[..n]);
             }
         }
-        String::from_utf8_lossy(&drawn).contains("message the thread")
+        String::from_utf8_lossy(&drawn).contains(text)
     });
-    terminal.write_all(b"@gus hello\r").unwrap();
-    wait_for_restored_session(&home, &restored);
-
-    let _ = child.kill();
-    child.wait().unwrap();
-    let session = home.sessions().pop().unwrap();
-    home.ok(&["session", "stop", &session.id], &[]);
-    assert_eq!(axel_config::git::head(&restored), axel_config::git::head(&remote));
-    assert_eq!(std::fs::read_to_string(stderr).unwrap(), "");
 }
 
 fn synced_thread_with_unfetched_worktree(home: &Home) -> (String, PathBuf, PathBuf) {

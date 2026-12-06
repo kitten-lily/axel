@@ -329,6 +329,9 @@ pub struct Job {
     pub workspace: Option<JobWorkspace>,
     #[serde(default)]
     pub attachments: Vec<FileBlob>,
+    /// Skill identities selected in the composer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<socket::SkillRef>,
     /// Resume this conversation instead of starting one (a moved session).
     #[serde(default)]
     pub resume: Option<Transcript>,
@@ -1206,12 +1209,12 @@ pub fn is_here(ctx: &Ctx, label: &str) -> Result<bool> {
 }
 
 /// Start `agent_name` on `thread_id` on host `host_label`, with `prompt`
-/// and `files` attached.  Called where a local summon would be: same policy
+/// and its selected skills and files. Called where a local summon would be: same policy
 /// checks, then the thread, the agent's delegation and the code go to the
 /// host.
-pub fn launch_remote(ctx: &Ctx, host_label: &str, thread_id: &str, agent_name: &str, prompt: &str, files: &[PathBuf]) -> Result<String> {
+pub fn launch_remote(ctx: &Ctx, host_label: &str, thread_id: &str, agent_name: &str, prompt: &str, files: &[PathBuf], skills: Vec<socket::SkillRef>) -> Result<String> {
     let host = ctx.store.host(host_label)?.with_context(|| t!("no host named {quoted}; add it with `axel host add {label}`", quoted = format!("{host_label:?}"), label = host_label))?;
-    start_remote(ctx, &host, thread_id, agent_name, prompt, files, None)
+    start_remote(ctx, &host, thread_id, agent_name, prompt, (files, skills), None)
 }
 
 /// The agents a job's agent may reach, and the reach to record on the host.
@@ -1242,7 +1245,7 @@ struct Carry {
     work_dir: Option<PathBuf>,
 }
 
-fn start_remote(ctx: &Ctx, host: &Environment, thread_id: &str, agent_name: &str, prompt: &str, files: &[PathBuf], carry: Option<Carry>) -> Result<String> {
+fn start_remote(ctx: &Ctx, host: &Environment, thread_id: &str, agent_name: &str, prompt: &str, (files, skills): (&[PathBuf], Vec<socket::SkillRef>), carry: Option<Carry>) -> Result<String> {
     let thread = ctx.store.get_thread(thread_id)?.with_context(|| t!("no thread {id}", id = thread_id))?;
     let agent = ctx.store.agent_by_name(agent_name)?.with_context(|| t!("no agent named {name}", name = format!("{agent_name:?}")))?;
     let (parent, _) = super::policy::check_summon(ctx, &agent.pubkey, axel_store::SummonDestination::Existing(thread_id))
@@ -1291,6 +1294,7 @@ fn start_remote(ctx: &Ctx, host: &Environment, thread_id: &str, agent_name: &str
         from,
         workspace,
         attachments,
+        skills,
         resume: carry.map(|c| c.transcript),
         reach,
         budget: policy.budget,
@@ -1373,7 +1377,7 @@ fn send_workspace(ctx: &Ctx, host: &Environment, thread: &axel_store::Thread, ag
 /// projects are recorded here, then the job goes out.
 pub fn new_thread_remote(ctx: &Ctx, host: &str, title: &str, projects: &[PathBuf], agent: &str, files: &[PathBuf]) -> Result<(String, String)> {
     let thread = super::thread::record_thread(ctx, title, projects)?;
-    let session = launch_remote(ctx, host, &thread.id, agent, &thread.intent, files)?;
+    let session = launch_remote(ctx, host, &thread.id, agent, &thread.intent, files, vec![])?;
     Ok((thread.id, session))
 }
 
@@ -1432,7 +1436,7 @@ fn move_to_host(ctx: &Ctx, s: &axel_store::Session, agent: &axel_store::Agent, n
     ctx.store.end_session(&ctx.owner()?, &s.id, Some(&format!("moved to {}", dest.label)))?;
     let transcript = wait_for_transcript(native, s.transcript_path.as_deref())?;
     let work_dir = transcript_cwd(&transcript.jsonl);
-    let id = start_remote(ctx, &dest, &s.thread_id, &agent.name, MOVED_THERE, &[], Some(Carry { transcript, work_dir }))?;
+    let id = start_remote(ctx, &dest, &s.thread_id, &agent.name, MOVED_THERE, (&[], vec![]), Some(Carry { transcript, work_dir }))?;
     Ok((id, dest.label))
 }
 
@@ -1869,7 +1873,7 @@ fn start_job(ctx: &Ctx, job: &Job) -> Result<String> {
         runtime: Some(axel_store::SessionRuntime::Managed),
         prompt: Some(job.prompt.clone()),
         attachments,
-        skills: vec![],
+        skills: job.skills.clone(),
         work_dir: Some(work_dir.clone()),
         resume,
     };
@@ -2077,7 +2081,7 @@ mod tests {
             resumed_from: None,
         }).unwrap();
         let _caller = super::super::policy::act_as(&pubkey, Some(&parent.id));
-        let error = start_remote(&ctx, &environment, &destination.id, &agent.name, "new task", &[], None).unwrap_err();
+        let error = start_remote(&ctx, &environment, &destination.id, &agent.name, "new task", (&[], vec![]), None).unwrap_err();
         assert!(error.to_string().contains("launch locally to keep its ancestry"), "{error:#}");
     }
 
@@ -2311,6 +2315,7 @@ mod tests {
             from: None,
             workspace: None,
             attachments: vec![],
+            skills: vec![],
             resume: None,
             reach: axel_store::Reach::default(),
             budget: axel_store::Budget::default(),
@@ -2376,6 +2381,7 @@ mod tests {
                 from: None,
                 workspace: None,
                 attachments: vec![],
+                skills: vec![],
                 resume: None,
                 reach: axel_store::Reach::default(),
                 budget: axel_store::Budget::default(),
@@ -2416,6 +2422,7 @@ mod tests {
                 from: None,
                 workspace: None,
                 attachments: vec![],
+                skills: vec![],
                 resume: None,
                 reach: axel_store::Reach::default(),
                 budget: axel_store::Budget::default(),

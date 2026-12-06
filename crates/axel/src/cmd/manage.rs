@@ -166,7 +166,7 @@ fn short_session(id: &str) -> &str {
 fn reset(ctx: &Ctx, thread_id: &str, agent: &str) -> Result<Option<String>> {
     let text = recap(ctx, thread_id)?;
     let stopped = super::thread::stop_thread(ctx, thread_id)?;
-    let session = super::ui::summon_with(ctx, thread_id, agent, &text, &[], true)?;
+    let session = super::ui::summon_with(ctx, thread_id, agent, &text, &[], vec![], true)?;
     // The thread's own panes come back on the installed binary too;
     // docking closes this pane, so nothing is left to report in it.
     if super::ui::relaunch_thread_panes(ctx, thread_id)? {
@@ -197,7 +197,7 @@ fn move_agent(ctx: &Ctx, thread_id: &str, agent: &str, host: &str) -> Result<Str
         _ => {
             let text = recap(ctx, thread_id)?;
             super::thread::stop_thread(ctx, thread_id)?;
-            let session = super::host::launch_remote(ctx, host, thread_id, agent, &text, &[])?;
+            let session = super::host::launch_remote(ctx, host, thread_id, agent, &text, &[], vec![])?;
             t!("{agent} starts on {host} with a recap ({session})", agent = agent, host = host, session = short_session(&session))
         }
     })

@@ -618,10 +618,10 @@ impl<'a> App<'a> {
                 self.refresh(true);
                 None
             }
-            ThreadAction::Summon { thread_id, agent, text, attachments } => {
+            ThreadAction::Summon { thread_id, agent, text, attachments, skills } => {
                 let mention = if text.is_empty() { format!("@{agent}") } else { text.clone() };
                 let _ = glue::expand_mentioned(self.deps.store, &thread_id, &mention);
-                let reply = (self.deps.summon)(&thread_id, &agent, &text, &attachments).map_err(|e| format!("{e:#}"));
+                let reply = (self.deps.summon)(&thread_id, &agent, &text, &attachments, skills).map_err(|e| format!("{e:#}"));
                 if let Some(t) = self.thread.as_mut() {
                     match reply {
                         Ok(_session_id) => t.on_reply(Ok(crate::thread::SendReply::Ok)),
@@ -726,7 +726,7 @@ mod prompt_fit_tests {
         let keystore = axel_identity::Keystore::open_at(Default::default(), false).unwrap();
         let deps = Deps {
             store: &store, keystore: &keystore, cwd: Default::default(), harnesses: vec![],
-            send: &|_, _| unreachable!(), summon: &|_, _, _, _| unreachable!(),
+            send: &|_, _| unreachable!(), summon: &|_, _, _, _, _| unreachable!(),
             runtime_label: &|_| unreachable!(), open_thread: None, focus_peer: None,
             fit_prompt: None, manage_thread: None, open_controls: None, open_terminal: None,
             start_swarm: None, open_directory: None,
