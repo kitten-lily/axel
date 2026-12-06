@@ -36,6 +36,12 @@ while IFS= read -r line; do
     *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id" ;;
     *'"method":"session/new"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native-1","_meta":{"axel":{"availableCommands":[{"name":"test-notes","description":"Test notes","_meta":{"axel":{"kind":"skill","path":"/project/test-notes/SKILL.md"}}},{"name":"test-notes","description":"Test notes","_meta":{"axel":{"kind":"skill","path":"/personal/test-notes/SKILL.md"}}}]}}}}\n' "$id" ;;
+    *'"method":"session/load"'*)
+      if [ -f "$HOME/agent.reject-load" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"test rejected session/load"}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      fi ;;
     *'"method":"session/prompt"'*'hold for schema'*)
       while [ ! -f "$HOME/agent.release" ]; do sleep 0.05; done
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
@@ -617,6 +623,17 @@ fn a_restart_that_cannot_find_the_host_starts_nothing() {
 #[cfg(target_os = "linux")]
 #[test]
 fn schema_restart_keeps_the_pending_queue_and_loads_the_exact_conversation() {
+    schema_restart(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn schema_restart_records_failed_load_and_cancels_the_pending_queue() {
+    schema_restart(true);
+}
+
+#[cfg(target_os = "linux")]
+fn schema_restart(reject_load: bool) {
     use axel_acp::socket::{self, Command as SocketCommand, Reply};
 
     let mut home = Home::new();
@@ -634,7 +651,8 @@ if [ "$2" = schema-version ]; then
     printf '%s\n' "$NEXT_SCHEMA"
     exit 0
 fi
-printf '%s\n' "$5" > "$HOME/host.handoff"
+printf '%s\n' "$5" > "$HOME/host.handoff.tmp"
+mv "$HOME/host.handoff.tmp" "$HOME/host.handoff"
 while [ ! -f "$HOME/host.ready" ]; do sleep 0.05; done
 exec "$TEST_AXEL_BUILD" "$@"
 "#).unwrap();
@@ -691,8 +709,29 @@ exec "$TEST_AXEL_BUILD" "$@"
     assert!(!home.received().contains("waiting prompt"));
     assert!(home.path().join("agent.flushed").exists(), "old harness flushed before handoff");
 
+    let output = std::fs::read_to_string(home.path().join(".axel/logs").join(format!("{}.host.log", first.id))).unwrap();
+    assert!(output.contains("restarting host after schema migration"), "{output}");
+    assert!(!output.contains("axel session restart") && !output.contains("state=error"), "{output}");
+
     store.connection().pragma_update(None, "user_version", current_schema).unwrap();
+    if reject_load {
+        std::fs::write(home.path().join("agent.reject-load"), "").unwrap();
+    }
     std::fs::write(home.path().join("host.ready"), "").unwrap();
+    if reject_load {
+        // Read the store directly so reconciliation cannot end the session for us.
+        wait_until("the replacement to end the session", || home.session(&first.id).state == SessionState::Ended);
+        for id in &pending {
+            assert_eq!(store.item(id).unwrap().unwrap().status, Some(axel_store::ItemStatus::Cancelled));
+        }
+        let items = store.items(&first.id, 0, 100).unwrap();
+        assert!(items.iter().any(|item| item.kind == axel_store::ItemKind::Error
+            && item.status == Some(axel_store::ItemStatus::Failed)
+            && item.content["message"].as_str().is_some_and(|msg| msg.contains("test rejected session/load"))), "{items:?}");
+        assert!(!home.received().contains("waiting prompt"));
+        assert_ne!(home.session(&newer.id).state, SessionState::Ended);
+        return;
+    }
     wait_until("the queued prompts to complete", || {
         matches!(socket::send(&sock, &SocketCommand::Status), Ok(Reply::Status { queued: 0, turn: 3, state: SessionState::Idle, .. }))
     });

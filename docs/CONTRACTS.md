@@ -597,6 +597,9 @@ pub async fn run_host(cfg: HostConfig, store: axel_store::Store, signer: axel_id
 //   - at an idle boundary after migration, asks the caller for a compatible executable;
 //     if supplied, stops the adapter and returns Restart without ending the session or cancelling its queue
 //   - bounded single-turn workers and callers without a compatible executable keep the manual recovery path
+//     and report the stale host once automatic restart is unavailable
+//   - a replacement that fails to resume records an Error and cancels its pending handoff items;
+//     it ends the session if it still owns the conversation
 //   - spawns adapter, initialize (clientCapabilities fs read/write = true, terminal = false), session/new {cwd, mcpServers: []} (or session/load when resume_native_id and agent supports loadSession)
 //   - stores native session id via store.update_session(harness_session_id)
 //   - serves socket commands; `prompt` sends session/prompt and streams updates into store items; `cancel` → session/cancel
@@ -1037,9 +1040,9 @@ axel-store) and starts no turns. What it shows, and how it is restarted:
 // nothing, and is retried after the next event); that
 // write (checked under the store's lock) refusing with SchemaUpgraded refuses the turn: Prompt and
 // Steer reply Error { message } naming `axel session restart SESSION`, and a queued prompt stays
-// queued and pending. Mid-turn, Prompt and Steer are refused the same way. The first SchemaUpgraded
-// prints one pane line; from then on every OSC 7501 report is `error` with that message, until the
-// host clears it as it exits. Later store failures are not printed.
+// queued and pending. Mid-turn, Prompt and Steer are refused the same way. If automatic restart
+// is unavailable, the host prints one pane line and reports OSC 7501 `error` with that message
+// until it clears the record on exit. Repeated schema write failures are not printed.
 // cli: SessionCommand::Restart { session: String }   // `axel session restart SESSION` (id or unique prefix)
 //   refuses an ended, pane, remote, or not-yet-started (no harness_session_id) session; lists the host's
 //   process tree (host, adapter, harness: process_control::HostTree; the host is the process whose

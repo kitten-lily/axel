@@ -1442,7 +1442,24 @@ mod tests {
 
         let _owner = super::super::policy::act_as_owner();
         let temp = tempfile::tempdir().unwrap();
-        let ctx = Ctx {
+        struct HermesWindow;
+        impl axel_rex::Runner for HermesWindow {
+            fn run(&self, args: &[String]) -> Result<String, axel_rex::Error> {
+                if args.get(2).is_some_and(|arg| arg == "server.status") {
+                    return Ok("{}".into());
+                }
+                assert_eq!(args[4], "session.new_window");
+                let payload: serde_json::Value = serde_json::from_str(&args[5]).unwrap();
+                let command = payload["layout"]["block"]["options"]["command"].as_array().unwrap();
+                let (program, flags) = command.split_at(command.len() - 5);
+                let program = program.last().unwrap().as_str().unwrap();
+                assert!(std::path::Path::new(program).ends_with("hermes"), "{program}");
+                assert_eq!(flags, ["--reasoning", "high", "--yolo", "chat", "--query=Check the logs"]);
+                Ok(r#"{"window_id":"hermes-window","block_ids":["hermes-block"]}"#.into())
+            }
+        }
+
+        let mut ctx = Ctx {
             store: Store::open_memory().unwrap(),
             keystore: Keystore::open_at(temp.path().join("keys.json"), false).unwrap(),
             rex: None,
@@ -1501,6 +1518,29 @@ mod tests {
             assert_eq!(spec.args, expected);
             assert_eq!(spec.env_var("AXEL_CWD"), work_dir.to_str());
         }
+
+        ctx.rex = Some(axel_rex::Rex::with_runner(
+            axel_rex::RexEnv { server: None, session: "test-session".into(), block: "test-block".into() },
+            Box::new(HermesWindow),
+        ));
+        let req = axel_tui::LaunchRequest {
+            title: "Hermes pane".into(),
+            projects: vec![],
+            agent_pubkey,
+            workspace: WorkspaceKind::InPlace,
+            branch: None,
+            thread_id: None,
+            attachments: vec![],
+        };
+        let opts = LaunchOptions {
+            runtime: Some(SessionRuntime::Pane),
+            work_dir: Some(work_dir),
+            resume: Some(String::new()),
+            prompt: Some("Check the logs".into()),
+            ..Default::default()
+        };
+        assert!(matches!(super::launch(&ctx, req, opts).unwrap(),
+            Launched::RexWindow { window_id, .. } if window_id == "hermes-window"));
     }
 
     #[test]

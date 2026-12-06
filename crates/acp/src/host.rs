@@ -349,35 +349,6 @@ pub async fn run_host(
             && timeout <= std::time::Duration::from_secs(3600)),
             "single-turn hosts require a positive deadline of at most one hour");
     }
-    let mut queue = VecDeque::new();
-    if let Some(handoff) = &cfg.restart {
-        anyhow::ensure!(!cfg.single_turn && handoff.pending.len() <= QUEUED_MAX, "invalid restart queue");
-        for id in &handoff.pending {
-            let item = store.item(id)?.filter(|item| item.session_id == cfg.session_id
-                && item.kind == ItemKind::UserMessage
-                && item.status == Some(ItemStatus::Pending)
-                && item.content["queued"] == true)
-                .with_context(|| format!("pending prompt {id} is missing from session {}", cfg.session_id))?;
-            let from = match item.content["from"].as_str() {
-                Some(pubkey) => {
-                    let name = store.agent_by_pubkey(pubkey)?.map_or_else(|| pubkey.to_owned(), |agent| agent.name);
-                    Some(Sender { pubkey: pubkey.to_owned(), name, reply: item.content["from_reply"] == true })
-                }
-                None => None,
-            };
-            let prompt = Prompt {
-                text: serde_json::from_value(item.content["text"].clone())?,
-                files: serde_json::from_value(item.content["attachments"].clone())?,
-                skills: item.content.get("skills").cloned().map(serde_json::from_value).transpose()?.unwrap_or_default(),
-                from,
-            };
-            queue.push_back(Queued { item_id: id.clone(), prompt });
-        }
-    }
-    let log = Arc::new(
-        FrameLog::open(&cfg.log_path)
-            .with_context(|| format!("opening frame log {}", cfg.log_path.display()))?,
-    );
     // Unbounded on purpose: the ACP connection's handlers must never wait on
     // the loop (it may be awaiting them), and what goes in is bounded by its
     // sources: one adapter's frames, socket commands (at most
@@ -385,38 +356,52 @@ pub async fn run_host(
     // every `AGY_USAGE_EVERY`) and the pane's EOF.
     let (tx, rx) = mpsc::unbounded_channel::<Event>();
 
-    // Adapter.
     let cmd = adapter_command(&cfg.harness);
+    let mut host = Host::new(cfg, store, signer, out, cmd, tx.clone());
+    let outcome = run_host_inner(&mut host, rx, &tx, &mut restart).await;
+    if let Err(error) = &outcome
+        && host.cfg.restart.is_some()
+    {
+        host.fail_restart(error);
+    }
+    outcome
+}
+
+async fn run_host_inner(
+    host: &mut Host<impl Write + Send>,
+    rx: mpsc::UnboundedReceiver<Event>,
+    tx: &mpsc::UnboundedSender<Event>,
+    restart: &mut impl AsyncFnMut(i64) -> Option<PathBuf>,
+) -> Result<HostOutcome> {
+    host.restore_handoff().context("restoring the schema restart handoff")?;
+    let log = Arc::new(FrameLog::open(&host.cfg.log_path)
+        .with_context(|| format!("opening frame log {}", host.cfg.log_path.display()))?);
     let (stderr_tx, stderr_rx) = mpsc::unbounded_channel::<String>();
-    let (mut child, transport_) = transport::spawn(&cmd, &cfg.cwd, &cfg.env, log.clone(), stderr_tx)?;
+    let (mut child, transport_) = transport::spawn(&host.adapter, &host.cfg.cwd, &host.cfg.env, log, stderr_tx)?;
     forward_stderr(stderr_rx, tx.clone());
 
-    let listener = bind_socket(&cfg.socket_path)?;
+    let socket_path = host.cfg.socket_path.clone();
+    let listener = bind_socket(&socket_path)?;
     let socket_task = tokio::spawn(serve_socket(listener, tx.clone()));
     // The pane closing shows up as EOF on our stdin — only meaningful when stdin is a terminal.
     if std::io::stdin().is_terminal() {
         watch_pane(tx.clone());
     }
 
-    let socket_path = cfg.socket_path.clone();
-    let mut host = Host::new(cfg, store, signer, out, cmd, tx.clone());
-    host.queue = queue;
-    if let Some(handoff) = &host.cfg.restart {
-        host.turn = handoff.turn;
-    }
     host.line(CYAN, "●", &t!("adapter: {command}", command = host.adapter.join(" ")));
     let reason = if let Some(timeout) = host.cfg.session_timeout {
-        match tokio::time::timeout(timeout, serve_agent(&mut host, transport_, rx, &tx, &mut restart)).await {
+        match tokio::time::timeout(timeout, serve_agent(host, transport_, rx, tx, restart)).await {
             Ok(reason) => reason,
             Err(_) => "session deadline reached".into(),
         }
     } else {
-        serve_agent(&mut host, transport_, rx, &tx, &mut restart).await
+        serve_agent(host, transport_, rx, tx, restart).await
     };
 
     socket_task.abort();
     let outcome = match reason {
         HostExit::Stop(reason) => {
+            host.report_stale_host();
             host.finish(&reason);
             Ok(HostOutcome::Stopped)
         }
@@ -920,9 +905,10 @@ struct Host<W: Write> {
     events: mpsc::UnboundedSender<Event>,
     /// When Antigravity's quota was last read (or a read started).
     agy_usage_read: Option<Instant>,
-    /// The newer schema a migration took the database to, once this host
-    /// has seen (and said) it: from then on its program status stays `error`.
+    /// The newer schema a migration took the database to, once detected.
     schema_upgraded_to: Option<i64>,
+    /// Once the host needs manual restart, keep its program status at error.
+    schema_restart_unavailable: bool,
 }
 
 impl<W: Write> Host<W> {
@@ -979,6 +965,73 @@ impl<W: Write> Host<W> {
             events,
             agy_usage_read: None,
             schema_upgraded_to: None,
+            schema_restart_unavailable: false,
+        }
+    }
+
+    fn pending_handoff_item(&self, id: &str) -> std::result::Result<Option<axel_store::ConversationItem>, axel_store::Error> {
+        Ok(self.store.item(id)?.filter(|item| item.session_id == self.cfg.session_id
+            && item.kind == ItemKind::UserMessage
+            && item.status == Some(ItemStatus::Pending)
+            && item.content["queued"] == true))
+    }
+
+    fn restore_handoff(&mut self) -> Result<()> {
+        let Some(handoff) = &self.cfg.restart else { return Ok(()) };
+        let session = self.store.get_session(&self.cfg.session_id)?.context("the restart session vanished")?;
+        anyhow::ensure!(session.state != SessionState::Ended
+            && session.harness_session_id.as_ref() == Some(&handoff.native_id)
+            && self.cfg.resume_native_id.as_ref() == Some(&handoff.native_id),
+            "session {} no longer hosts the restart conversation", self.cfg.session_id);
+        anyhow::ensure!(!self.cfg.single_turn && handoff.pending.len() <= QUEUED_MAX, "invalid restart queue");
+        self.turn = handoff.turn;
+        for id in &handoff.pending {
+            let item = self.pending_handoff_item(id)?
+                .with_context(|| format!("pending prompt {id} is missing from session {}", self.cfg.session_id))?;
+            let from = match item.content["from"].as_str() {
+                Some(pubkey) => {
+                    let name = self.store.agent_by_pubkey(pubkey)?.map_or_else(|| pubkey.to_owned(), |agent| agent.name);
+                    Some(Sender { pubkey: pubkey.to_owned(), name, reply: item.content["from_reply"] == true })
+                }
+                None => None,
+            };
+            let prompt = Prompt {
+                text: serde_json::from_value(item.content["text"].clone())?,
+                files: serde_json::from_value(item.content["attachments"].clone())?,
+                skills: item.content.get("skills").cloned().map(serde_json::from_value).transpose()?.unwrap_or_default(),
+                from,
+            };
+            self.queue.push_back(Queued { item_id: id.clone(), prompt });
+        }
+        Ok(())
+    }
+
+    fn fail_restart(&mut self, error: &anyhow::Error) {
+        let handoff = self.cfg.restart.take().expect("a replacement host");
+        self.turn = handoff.turn;
+        let reason = format!("schema restart failed: {error:#}");
+        self.record_error(&reason);
+        // Restore may have failed partway. Cancel every still-pending item
+        // from this session, including those we never decoded.
+        self.queue.clear();
+        for id in handoff.pending {
+            match self.pending_handoff_item(&id) {
+                Ok(Some(_)) => {
+                    if let Err(e) = self.store.update_item(&id, Some(ItemStatus::Cancelled), None) {
+                        self.store_failed(&e);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => self.store_failed(&e),
+            }
+        }
+        // A rejected handoff must not end a different conversation or end
+        // the same session twice.
+        match self.store.get_session(&self.cfg.session_id) {
+            Ok(Some(session)) if session.state != SessionState::Ended
+                && session.harness_session_id.as_ref() == Some(&handoff.native_id) => self.finish(&reason),
+            Ok(_) => {}
+            Err(e) => self.store_failed(&e),
         }
     }
 
@@ -999,7 +1052,7 @@ impl<W: Write> Host<W> {
 
     /// A store write that failed: said in the pane, the session goes on.
     /// Once a newer axel has migrated the database every write fails the
-    /// same way, so that is said once ([`Host::schema_upgraded`]) instead.
+    /// same way. Report that once if automatic restart is unavailable.
     fn store_failed(&mut self, error: &dyn std::fmt::Display) {
         if self.schema_upgraded() {
             return;
@@ -1009,22 +1062,25 @@ impl<W: Write> Host<W> {
 
     /// Whether a newer axel has migrated the database since this host opened
     /// it.  The store then refuses every write (its SQL is for the old
-    /// schema), and the host starts no more turns.  The first time, it says
-    /// so in its pane and to the terminal (OSC 7501 `error`): it can't put
-    /// that on the thread.  `axel session ls` and the dashboards see it from
-    /// the schema this host recorded when it started.
+    /// schema), and the host starts no more turns.
     fn schema_upgraded(&mut self) -> bool {
         let found = match self.store.check_schema() {
             Err(axel_store::Error::SchemaUpgraded { found, .. }) => found,
             _ => return false,
         };
-        if self.schema_upgraded_to.is_none() {
-            self.schema_upgraded_to = Some(found);
+        self.schema_upgraded_to = Some(found);
+        true
+    }
+
+    fn report_stale_host(&mut self) {
+        if let Some(found) = self.schema_upgraded_to
+            && !self.schema_restart_unavailable
+        {
+            self.schema_restart_unavailable = true;
             let message = self.schema_upgraded_message(found);
             self.line(RED, "✖", &message);
             self.program_status(axel_rex::osc::State::Error, None, &message);
         }
-        true
     }
 
     fn schema_upgraded_message(&self, found: i64) -> String {
@@ -1061,12 +1117,12 @@ impl<W: Write> Host<W> {
     /// OSC 7501 Program Status record (revision 0.4).  Each report replaces the
     /// record whole, so `app` and `title` (the agent's name) go in every one.
     ///
-    /// A stale host ([`Host::schema_upgraded`]) reports `error` with its
+    /// A stale host awaiting manual restart reports `error` with its
     /// restart command whatever else happens (a turn ending, say), until it
     /// clears the record as it exits.
     fn program_status(&mut self, state: axel_rex::osc::State, kind: Option<axel_rex::osc::Kind>, msg: &str) {
         let stale = match self.schema_upgraded_to {
-            Some(found) if state != axel_rex::osc::State::Clear => Some(self.schema_upgraded_message(found)),
+            Some(found) if self.schema_restart_unavailable && state != axel_rex::osc::State::Clear => Some(self.schema_upgraded_message(found)),
             _ => None,
         };
         let (state, kind, msg) = match &stale {
@@ -1133,14 +1189,15 @@ impl<W: Write> Host<W> {
                 return HostExit::Stop(format!("setup failed: {error}"));
             }
         }
+        // A successful load has consumed the handoff. Retain it through
+        // setup failures so run_host can settle its pending items.
+        self.cfg.restart = None;
         self.refresh_agy_limits();
-        let mut restart_checked = false;
         let mut check_idle = tokio::time::interval(Duration::from_secs(1));
         check_idle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             if in_flight.is_none() {
-                if !restart_checked && self.schema_upgraded() {
-                    restart_checked = true;
+                if !self.schema_restart_unavailable && self.schema_upgraded() {
                     if !self.cfg.single_turn
                         && let (Some(schema), Some(native)) = (self.schema_upgraded_to, &self.native_session_id)
                         && let Some(executable) = restart(schema).await
@@ -1153,11 +1210,12 @@ impl<W: Write> Host<W> {
                         self.line(CYAN, "●", "restarting host after schema migration");
                         return HostExit::Restart { executable, handoff };
                     }
+                    self.report_stale_host();
                 }
                 self.start_queued(cx, &mut in_flight);
             }
             tokio::select! {
-                _ = check_idle.tick(), if in_flight.is_none() && !restart_checked && !self.cfg.single_turn => {}
+                _ = check_idle.tick(), if in_flight.is_none() && !self.schema_restart_unavailable && !self.cfg.single_turn => {}
                 ev = rx.recv() => {
                     let Some(ev) = ev else { return "host channel closed".into() };
                     let action = self.handle_event(cx, ev, in_flight.is_some());
