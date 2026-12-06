@@ -1118,6 +1118,22 @@ fn running_turn(sock: &Path, turn: i64) {
     });
 }
 
+fn wait_for_claude_work(f: &Fixture, turn: i64) {
+    wait_until("Claude to start its work tool", Duration::from_secs(20), || {
+        f.store.items(&f.session_id, 0, 1000).unwrap().iter().any(|item| {
+            item.turn == turn && item.kind == ItemKind::ToolCall
+                && item.ref_id.as_deref() == Some("toolu_w")
+        })
+    });
+}
+
+fn wait_for_codex_turn_id(f: &Fixture) {
+    // The adapter relays this delta only after it has installed the Codex turn ID.
+    wait_until("Codex turn ID", Duration::from_secs(5), || {
+        std::fs::read_to_string(&f.cfg.log_path).is_ok_and(|log| log.contains("Fake Codex is ready to steer."))
+    });
+}
+
 #[test]
 fn a_message_sent_mid_turn_goes_into_it_and_can_be_edited_until_read() {
     let (f, claude_log) = claude_fixture(Some("work"));
@@ -1125,15 +1141,7 @@ fn a_message_sent_mid_turn_goes_into_it_and_can_be_edited_until_read() {
     let sock = f.cfg.socket_path.clone();
     // The host can report Running before Claude has received the prompt.
     // Wait for the fake's tool call, which it sends from inside that turn.
-    let wait_for_work = |turn| {
-        wait_until("Claude to start its work tool", Duration::from_secs(20), || {
-            f.store.items(&f.session_id, 0, 1000).unwrap().iter().any(|item| {
-                item.turn == turn && item.kind == ItemKind::ToolCall
-                    && item.ref_id.as_deref() == Some("toolu_w")
-            })
-        });
-    };
-    wait_for_work(1);
+    wait_for_claude_work(&f, 1);
     let prompt = |text: &str| socket::send(&sock, &Command::Prompt { text: text.into(), attachments: vec![], steer: false, from: None, skills: vec![] }).unwrap();
 
     // Into the running turn, not after it: pending until the agent reads it.
@@ -1166,7 +1174,7 @@ fn a_message_sent_mid_turn_goes_into_it_and_can_be_edited_until_read() {
 
     // Withdrawn before it's read: gone.
     let Reply::Ok = prompt("work") else { panic!("a new turn") };
-    wait_for_work(2);
+    wait_for_claude_work(&f, 2);
     let Reply::Steering { item_id: oops } = prompt("oops") else { panic!("expected steering") };
     send_ok(&sock, Command::Dequeue { item_id: oops.clone() });
     assert!(item_of(&f, &oops).is_none());
@@ -1182,7 +1190,7 @@ fn a_message_sent_mid_turn_goes_into_it_and_can_be_edited_until_read() {
 
     // Another agent's message mid-turn still waits for its own turn, so its answer goes back to it.
     let Reply::Ok = prompt("work") else { panic!("a new turn") };
-    wait_for_work(4);
+    wait_for_claude_work(&f, 4);
     let from = axel_acp::socket::Sender::new("PKnova", "nova");
     let reply = socket::send(&sock, &Command::Prompt { text: "from nova".into(), attachments: vec![], steer: false, from: Some(from), skills: vec![] }).unwrap();
     assert!(matches!(reply, Reply::Queued { .. }), "{reply:?}");
@@ -1638,7 +1646,7 @@ fn slash_commands_wait_and_keep_unseen_context_for_the_next_prompt() {
     for harness in [Harness::Claude, Harness::Codex] {
         let is_codex = harness == Harness::Codex;
         let (f, adapter_log) = if is_codex {
-            let mut f = fixture(RuntimeMode::Autopilot, harness.clone(), Some("sleep"));
+            let mut f = fixture(RuntimeMode::Autopilot, harness.clone(), Some("sleep-ready"));
             let log = f._dir.path().join("codex.jsonl");
             f.cfg.env = vec![
                 ("CODEX_EXECUTABLE".into(), env!("CARGO_BIN_EXE_fake_codex").into()),
@@ -1659,6 +1667,12 @@ fn slash_commands_wait_and_keep_unseen_context_for_the_next_prompt() {
         let host = spawn_host(&f);
         let sock = &f.cfg.socket_path;
         running_turn(sock, 1);
+        // Running is published before the adapter starts the native turn.
+        if is_codex {
+            wait_for_codex_turn_id(&f);
+        } else {
+            wait_for_claude_work(&f, 1);
+        }
         let (name, command) = if is_codex {
             ("review", "@Atlas /review focus on parsing")
         } else {
@@ -1739,11 +1753,7 @@ fn codex_queue_edits_and_steering_keep_the_selected_skill_path() {
     let host = spawn_host(&f);
     let sock = &f.cfg.socket_path;
     running_turn(sock, 1);
-    // The host can report Running before the adapter installs its Codex turn ID.
-    // The adapter relays this delta only after that ID is ready for steering.
-    wait_until("Codex ready to steer", Duration::from_secs(5), || {
-        std::fs::read_to_string(&f.cfg.log_path).is_ok_and(|log| log.contains("Fake Codex is ready to steer."))
-    });
+    wait_for_codex_turn_id(&f);
     let project_skill = socket::SkillRef {
         name: "format-notes".into(),
         path: "/project/format-notes/SKILL.md".into(),

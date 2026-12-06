@@ -360,9 +360,9 @@ pub async fn run_host(
     let mut host = Host::new(cfg, store, signer, out, cmd, tx.clone());
     let outcome = run_host_inner(&mut host, rx, &tx, &mut restart).await;
     if let Err(error) = &outcome
-        && host.cfg.restart.is_some()
+        && let Some(handoff) = host.cfg.restart.take()
     {
-        host.fail_restart(error);
+        host.fail_restart(&handoff, error);
     }
     outcome
 }
@@ -418,9 +418,14 @@ async fn run_host_inner(
     } else {
         end_process_group(&child);
     }
-    if matches!(outcome, Ok(HostOutcome::Restart { .. })) {
-        tokio::time::timeout(Duration::from_secs(10), child.wait())
-            .await.context("adapter shutdown timed out before restarting")??;
+    if let Ok(HostOutcome::Restart { handoff, .. }) = &outcome {
+        let shutdown = tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await.context("adapter shutdown timed out before restarting")
+            .and_then(|result| result.context("waiting for adapter shutdown before restarting"));
+        if let Err(error) = shutdown {
+            host.fail_restart(handoff, &error);
+            return Err(error);
+        }
     }
     drop(child); // kill_on_drop
     outcome
@@ -978,6 +983,7 @@ impl<W: Write> Host<W> {
 
     fn restore_handoff(&mut self) -> Result<()> {
         let Some(handoff) = &self.cfg.restart else { return Ok(()) };
+        anyhow::ensure!(self.cfg.session_timeout.is_none(), "a schema restart cannot have a session deadline");
         let session = self.store.get_session(&self.cfg.session_id)?.context("the restart session vanished")?;
         anyhow::ensure!(session.state != SessionState::Ended
             && session.harness_session_id.as_ref() == Some(&handoff.native_id)
@@ -1006,18 +1012,17 @@ impl<W: Write> Host<W> {
         Ok(())
     }
 
-    fn fail_restart(&mut self, error: &anyhow::Error) {
-        let handoff = self.cfg.restart.take().expect("a replacement host");
+    fn fail_restart(&mut self, handoff: &HostRestart, error: &anyhow::Error) {
         self.turn = handoff.turn;
         let reason = format!("schema restart failed: {error:#}");
         self.record_error(&reason);
         // Restore may have failed partway. Cancel every still-pending item
         // from this session, including those we never decoded.
         self.queue.clear();
-        for id in handoff.pending {
-            match self.pending_handoff_item(&id) {
+        for id in &handoff.pending {
+            match self.pending_handoff_item(id) {
                 Ok(Some(_)) => {
-                    if let Err(e) = self.store.update_item(&id, Some(ItemStatus::Cancelled), None) {
+                    if let Err(e) = self.store.update_item(id, Some(ItemStatus::Cancelled), None) {
                         self.store_failed(&e);
                     }
                 }
