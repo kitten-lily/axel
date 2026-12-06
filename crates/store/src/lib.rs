@@ -69,7 +69,7 @@ pub use policy::{
 pub use guard::{SCHEMA_BACKUPS_KEPT_MAX, schema_backup_path};
 pub use schema::SCHEMA_VERSION;
 pub use types::{
-    Agent, AgentColor, AgentProfile, Appended, Declutter, NewTeam, Team, TeamEdit, TeamMember, TeamReach, Device, DeviceOp, PairingRoute, BlockedKind, ConversationItem, Effort, Environment, Harness, HostSchema, ItemKind, parse_harness_model,
+    AttachmentUse, Agent, AgentColor, AgentProfile, Appended, Declutter, NewTeam, Team, TeamEdit, TeamMember, TeamReach, Device, DeviceOp, PairingRoute, BlockedKind, ConversationItem, Effort, Environment, Harness, HostSchema, ItemKind, parse_harness_model,
     ItemStatus, NewAgent, NewItem, NewSession, Participant, ParticipantRole, Project, Relationship,
     RuntimeMode, Session, SessionFilter, SessionRuntime, SessionState, SessionUpdate, Status,
     StatusReport, StatusState, Thread, ThreadFilter, ThreadProject, ThreadState, ThreadSummary,

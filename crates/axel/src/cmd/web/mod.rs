@@ -203,6 +203,8 @@ struct ThreadBackend {
     /// one thread), so they never wait behind a poll.
     reader: Mutex<axel_store::Store>,
     updates: Option<Mutex<UpdateState>>,
+    /// The staged images the page's draft may hold, kept alive for `axel gc`.
+    held: Mutex<attachments::DraftHold>,
 }
 
 struct UpdateState {
@@ -269,7 +271,7 @@ impl ThreadBackend {
         let owner_pk = ctx.owner()?.public().to_base58();
         let reader = axel_store::Store::open_default().context(t!("opening ~/.axel/axel.db"))?;
         let updates = (view == Pane::Composer).then(|| Mutex::new(UpdateState { receiver: axel_tui::start_update_check(), hint: None }));
-        Ok(ThreadBackend { thread_id: thread.id, view, owner_pk, reader: Mutex::new(reader), updates })
+        Ok(ThreadBackend { thread_id: thread.id, view, owner_pk, reader: Mutex::new(reader), updates, held: Mutex::default() })
     }
 
     fn send(&self, ctx: &Ctx, body: &Value) -> Result<Value> {
@@ -283,8 +285,13 @@ impl ThreadBackend {
             bail!("{}", t!("that message is longer than {max} bytes", max = MESSAGE_BYTES_MAX));
         }
         let steer = body["steer"].as_bool().unwrap_or(false);
+        attachments::deliver(&self.held, &files, || self.dispatch(ctx, text, &files, steer, body.get("target")))
+    }
+
+    fn dispatch(&self, ctx: &Ctx, text: &str, files: &[PathBuf], steer: bool, target: Option<&Value>) -> Result<Value> {
+        let files = files.to_vec();
         let data = axel_tui::load_thread_data(&ctx.store, &self.owner_pk, &self.thread_id)?;
-        match message_dispatch(&ctx.store, &data, text, body.get("target"))? {
+        match message_dispatch(&ctx.store, &data, text, target)? {
             Dispatch::Prompt { session_id, text } => {
                 let reply = super::ui::send_to_session(ctx, &session_id, SendCommand::Prompt { text, attachments: files, steer, skills: vec![] })?;
                 reply_json(reply)
@@ -377,11 +384,34 @@ impl server::Backend for ThreadBackend {
         self.reader.lock().ok().and_then(|store| store.change_marker().ok())
     }
 
+    fn tick(&self) {
+        if let Ok(mut held) = self.held.lock() {
+            held.refresh(&attachments::staging_dir());
+        }
+    }
+
     fn act(&self, action: Action, body: &Value) -> Result<Value> {
         let ctx = Ctx::open()?;
         match action {
             Action::Send => self.send(&ctx, body),
-            Action::Attach => attachments::attach(body),
+            Action::Attach => {
+                let reply = attachments::attach(body)?;
+                if let Ok(mut held) = self.held.lock() {
+                    held.attached(&reply);
+                }
+                Ok(reply)
+            }
+            Action::Draft => {
+                let mut held = self.held.lock().map_err(|_| anyhow::anyhow!("the draft lease is poisoned"))?;
+                // Without a generation: a page load asking for its own.
+                let Some(generation) = body.get("generation") else {
+                    return Ok(json!({ "generation": held.new_page() }));
+                };
+                let generation = generation.as_u64().context("which page load?")?;
+                let seq = body["seq"].as_u64().context("which report?")?;
+                held.draft(generation, seq, attachments::from_message(body)?);
+                Ok(json!({}))
+            }
             Action::CycleMode => self.cycle_mode(&ctx, body),
             Action::Answer => {
                 let session_id = self.own_session(&ctx, body)?;

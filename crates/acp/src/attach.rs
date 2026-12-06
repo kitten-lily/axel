@@ -8,6 +8,62 @@ use base64::Engine;
 /// Inline images larger than this are sent as links instead.
 pub const MAX_INLINE_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 
+/// The name prefix of an image [`stage_image`] saved.
+pub const STAGED_PREFIX: &str = "image-";
+
+/// The extension for an image's bytes, by magic number: PNG, JPEG, GIF or WebP.
+pub fn image_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return Some(".png") }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) { return Some(".jpg") }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") { return Some(".gif") }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") { return Some(".webp") }
+    None
+}
+
+/// Save an image's bytes in `dir` under a generated name (`image-…` plus the
+/// extension its bytes say), refusing more than `limit` bytes or an unknown format.
+pub fn stage_image(bytes: &[u8], dir: &Path, limit: u64) -> anyhow::Result<PathBuf> {
+    use anyhow::Context;
+    use std::io::Write;
+    let len = bytes.len() as u64;
+    anyhow::ensure!(len <= limit, "{}", axel_i18n::t!("the image is {size} bytes; the limit is {limit}", size = len, limit = limit));
+    let extension = image_extension(bytes).context(axel_i18n::t!("use a PNG, JPEG, GIF or WebP image"))?;
+    std::fs::create_dir_all(dir).context(axel_i18n::t!("creating the attachment directory"))?;
+    // A generated name: nothing a client sends can name a file outside `dir`.
+    let mut file = tempfile::Builder::new().prefix(STAGED_PREFIX).suffix(extension).tempfile_in(dir)?;
+    file.write_all(bytes).context(axel_i18n::t!("saving the image"))?;
+    let path = file.into_temp_path().keep().context(axel_i18n::t!("keeping the image"))?;
+    anyhow::ensure!(path.metadata()?.len() == len, "{}", axel_i18n::t!("the image was not saved completely"));
+    debug_assert!(is_staged(&path, dir));
+    Ok(path)
+}
+
+/// Whether `path` is a file [`stage_image`] made directly in `dir`.
+pub fn is_staged(path: &Path, dir: &Path) -> bool {
+    let named = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(STAGED_PREFIX) && image_extension_of_name(n));
+    if !named {
+        return false;
+    }
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let parent = path.parent().map(canon);
+    parent.is_some_and(|p| p == canon(dir)) && path.symlink_metadata().is_ok_and(|m| m.is_file())
+}
+
+fn image_extension_of_name(name: &str) -> bool {
+    [".png", ".jpg", ".gif", ".webp"].iter().any(|e| name.ends_with(e))
+}
+
+/// Refresh the mtime of the staged images among `paths`: the lease a draft
+/// holds so `axel gc` leaves them alone.  Other files are never touched.
+pub fn hold_staged(paths: &[PathBuf], dir: &Path) {
+    let now = std::time::SystemTime::now();
+    for path in paths.iter().filter(|p| is_staged(p, dir)) {
+        if let Ok(file) = std::fs::File::options().append(true).open(path) {
+            let _ = file.set_modified(now);
+        }
+    }
+}
+
 /// What the agent said it accepts in `session/prompt` (from `initialize`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PromptCaps {
@@ -288,6 +344,57 @@ mod tests {
         assert_eq!(link.mime_type.as_deref(), Some("application/pdf"));
         assert_eq!(link.size, None);
         assert_eq!(warns, vec!["attachment not found: /definitely/missing.pdf"]);
+    }
+
+    #[test]
+    fn staged_images_take_generated_names_up_to_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = |len: usize| {
+            let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+            b.resize(len, 0);
+            b
+        };
+        // Exactly the ACP inline limit is staged; one byte more is refused.
+        let at = png(MAX_INLINE_IMAGE_BYTES as usize);
+        let path = stage_image(&at, dir.path(), MAX_INLINE_IMAGE_BYTES).unwrap();
+        assert_eq!(path.parent(), Some(dir.path()));
+        assert!(path.file_name().unwrap().to_str().unwrap().starts_with(STAGED_PREFIX));
+        assert_eq!(path.extension().unwrap(), "png");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), MAX_INLINE_IMAGE_BYTES);
+        assert!(is_staged(&path, dir.path()));
+        let over = png(MAX_INLINE_IMAGE_BYTES as usize + 1);
+        let e = stage_image(&over, dir.path(), MAX_INLINE_IMAGE_BYTES).unwrap_err();
+        assert!(e.to_string().contains("limit"), "{e}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "a refused image leaves no file");
+        // The staged image at the limit is delivered inline, not as a link.
+        let caps = PromptCaps { image: true, embedded_context: false };
+        let b = build_prompt_blocks("", std::slice::from_ref(&path), caps, &mut |_| {});
+        assert_eq!(kinds(&b), ["image", "text"]);
+        assert!(stage_image(b"hello", dir.path(), 100).is_err());
+        assert_eq!(image_extension(b"GIF89a"), Some(".gif"));
+        assert_eq!(image_extension(b"RIFF1234WEBP"), Some(".webp"));
+        assert_eq!(image_extension(&[0xff, 0xd8, 0xff]), Some(".jpg"));
+        assert_eq!(image_extension(b"\x89PNG"), None);
+    }
+
+    #[test]
+    fn only_staged_images_are_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = stage_image(b"GIF89a", dir.path(), 100).unwrap();
+        let mine = dir.path().join("image-mine.txt");
+        std::fs::write(&mine, b"x").unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let outside = stage_image(b"GIF89a", elsewhere.path(), 100).unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        for p in [&staged, &mine, &outside] {
+            std::fs::File::options().append(true).open(p).unwrap().set_modified(old).unwrap();
+        }
+        assert!(!is_staged(&mine, dir.path()) && !is_staged(&outside, dir.path()));
+        hold_staged(&[staged.clone(), mine.clone(), outside.clone()], dir.path());
+        let mtime = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap();
+        assert!(mtime(&staged) > old);
+        assert_eq!(mtime(&mine), old);
+        assert_eq!(mtime(&outside), old);
     }
 
     #[test]

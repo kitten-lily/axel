@@ -880,6 +880,25 @@ listing in flight. A host from before `Workspace` turns the search off for its s
 says to restart it. Remote recipients have no file search yet: that needs a host-side lookup
 (a follow-up, like the web composer's picker).
 
+**Images from the clipboard.** Ctrl+V in the terminal composer reads the system clipboard,
+since a bracketed paste carries only text. It uses the platform's own tool, so Axel takes no
+new dependency: `wl-paste` on Wayland, `xclip` on X11, each with a 2-second timeout. An image
+(PNG, JPEG, GIF or WebP, by its bytes) is staged as `~/.axel/attachments/image-*`, the web
+pane's directory and code (`axel_acp::attach::stage_image`), and becomes a chip like a dropped
+file. The terminal accepts at most 5 MiB, the ACP inline limit, so a pasted image always reaches
+the agent as an image block rather than a link; the web upload keeps its 10 MiB. Text on the
+clipboard is pasted as a bracketed paste would be, so copied file paths still become chips. A
+missing tool, an empty clipboard or an oversized image is a status line. macOS is left out for
+now: reading «class PNGf» through `osascript` has not been shown to yield real PNG bytes, and
+Ctrl+V there says to drop the file in or pick it with Ctrl+G. Linked devices are a follow-up:
+`Command::Prompt` would have to carry the bytes, not a path.
+
+Staged images are removed by `axel gc` after 7 days unless something may still send them: a
+queued or failed message, a turn still running in a live session, or a turn that failed, on a
+thread that is not archived. Drafts are not in the store, so the terminal composer, and the web
+composer's server for the chips its page reports, refresh their mtime every hour; removing a chip never deletes
+the file, since the same path may be queued or in flight.
+
 **So is Codex's** (`axel codex-acp`, `axel-acp/src/codex/`). Zed's `codex-acp` compiles
 OpenAI's engine in (codex-core, pinned to one Codex release), so it lags the `codex` you
 have installed: it can't use models newer than its pin. Axel's drives your `codex` over
@@ -1258,7 +1277,8 @@ outside a repository, the turn simply has no checkpoint.
   same SSH connection the handoff uses. Undo runs where the checkout is.
 - **Pruning** (`axel gc`, also after `axel thread archive`): checkpoints of archived or
   deleted threads go after 7 days; on live threads, after 30 days only each session's
-  latest 20 turns stay. Git's own gc reclaims the objects.
+  latest 20 turns stay. Git's own gc reclaims the objects. The same command removes old
+  staged images (see "Images from the clipboard").
 - **Not yet**: Codex pane sessions (no turn-start hook), and settings for the retention
   numbers. Why turns and not commits, and what to borrow from Entire's commit-time
   design: `adr/0001-turn-checkpoints-not-commit-checkpoints.md`.

@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 mod app;
 pub mod attach;
+mod clipboard;
 mod compose;
 mod completion;
 mod files;

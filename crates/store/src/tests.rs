@@ -3654,3 +3654,32 @@ fn series_allow_a_little_clock_skew_and_no_more() {
     assert_eq!(s.usage_series(None, None, now, 60, 3).unwrap(), vec![0, 0, 18], "just ahead of now: the last bucket");
     assert_eq!(s.session_usage_series(&session.id, now, 60, 3).unwrap(), vec![0, 0, 18], "days ahead: left out");
 }
+
+#[test]
+fn attachment_uses_carry_item_turn_session_and_thread_state() {
+    let s = store();
+    let owner = Keypair::generate();
+    let t = s.create_thread(&owner, "t", "i", None).unwrap();
+    let s1 = s.start_session(&owner, &new_session(&t.id, &owner, "mac")).unwrap();
+    let dir = "/home/me/.axel/attachments";
+    let msg = |turn: i64, status: Option<ItemStatus>, path: &str| {
+        s.push_item(&item(&s1, turn, ItemKind::UserMessage, status, None, serde_json::json!({ "text": "x", "attachments": [path, "/elsewhere/notes.md"] }))).unwrap();
+    };
+    msg(1, Some(ItemStatus::Completed), &format!("{dir}/image-a.png"));
+    s.push_item(&item(&s1, 1, ItemKind::TurnEnd, Some(ItemStatus::Failed), None, serde_json::json!({}))).unwrap();
+    msg(2, Some(ItemStatus::Completed), &format!("{dir}/image-b.png"));
+    msg(3, Some(ItemStatus::Pending), &format!("{dir}/image-c.png"));
+    // Text that only mentions the directory is no reference.
+    s.push_item(&item(&s1, 4, ItemKind::UserMessage, None, None, serde_json::json!({ "text": dir }))).unwrap();
+    let uses = s.attachment_uses(dir).unwrap();
+    let by = |name: &str| uses.iter().find(|u| u.path.ends_with(name)).unwrap().clone();
+    assert_eq!(uses.len(), 3, "{uses:?}");
+    assert_eq!(by("image-a.png").turn_end, Some(ItemStatus::Failed));
+    assert_eq!(by("image-b.png").turn_end, None);
+    assert_eq!(by("image-c.png").item_status, Some(ItemStatus::Pending));
+    assert!(uses.iter().all(|u| !u.session_ended && u.thread_state == Some(ThreadState::Open)));
+    s.end_session(&owner, &s1.id, None).unwrap();
+    s.update_thread(&owner, &t.id, None, Some(ThreadState::Archived)).unwrap();
+    let uses = s.attachment_uses(dir).unwrap();
+    assert!(uses.iter().all(|u| u.session_ended && u.thread_state == Some(ThreadState::Archived)), "{uses:?}");
+}

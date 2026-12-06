@@ -1173,6 +1173,19 @@ mod tests {
     }
 
     #[test]
+    fn a_staged_png_reaches_codex_as_an_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        let path = crate::attach::stage_image(png, dir.path(), crate::attach::MAX_INLINE_IMAGE_BYTES).unwrap();
+        let caps = crate::attach::PromptCaps { image: true, embedded_context: true };
+        let blocks = crate::attach::build_prompt_blocks("what is this", &[path], caps, &mut |w| panic!("{w}"));
+        let input = prompt_input(&json!({ "prompt": blocks }));
+        use base64::Engine;
+        let data = base64::prelude::BASE64_STANDARD.encode(png);
+        assert_eq!(input[1], json!({ "type": "image", "url": format!("data:image/png;base64,{data}") }));
+    }
+
+    #[test]
     fn prompts_and_slash_commands() {
         let input = prompt_input(&json!({ "prompt": [
             { "type": "text", "text": "hi" },

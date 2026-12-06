@@ -298,6 +298,21 @@ function renderAttachments() {
   $("attachments").innerHTML = attachments.map((a, i) => `<span class="attachment"><span title="${esc(a.path)}">▧ ${esc(a.name)}</span><button type="button" data-remove="${i}" aria-label="Remove ${esc(a.name)}">×</button></span>`).join("");
 }
 
+// The server keeps the draft's staged images alive for `axel gc`: tell it what the draft holds.
+// Reports are not awaited, so each carries the generation the server gave this page load and a
+// number; the server ignores one from an older page load or older than one it has.
+let draftGeneration = null;
+let draftSeq = 0;
+function draftPage() {
+  draftGeneration ??= post("draft", {}).then((r) => r.generation).catch((e) => { draftGeneration = null; throw e; });
+  return draftGeneration;
+}
+function reportDraft() {
+  draftSeq += 1;
+  const report = { seq: draftSeq, attachments: attachments.map((a) => a.path) };
+  draftPage().then((generation) => post("draft", { generation, ...report })).catch(() => {});
+}
+
 function addReceivedAttachments(reply) {
   const combined = [...new Map([...attachments, ...reply.attachments].map((a) => [a.path, a])).values()];
   if (combined.length > ATTACHMENTS_MAX) throw new Error(`at most ${ATTACHMENTS_MAX} attachments`);
@@ -339,6 +354,7 @@ async function receiveAttachments(files, text, paste = false) {
     setStatus(e.message, true);
   } finally {
     attaching = false;
+    reportDraft();
     updateDraftPin();
     if (thread) renderComposer();
     input.focus();
@@ -350,6 +366,8 @@ function looksLikePaths(text) {
 }
 
 function setupAttachments() {
+  // A new page load supersedes the last one's reports at once.
+  draftPage().catch(() => {});
   const composer = $("composer");
   composer.addEventListener("dragover", (e) => { e.preventDefault(); composer.classList.add("dragging"); });
   composer.addEventListener("dragleave", () => composer.classList.remove("dragging"));
@@ -371,6 +389,7 @@ function setupAttachments() {
     const button = e.target.closest("[data-remove]");
     if (!button || busy || attaching) return;
     attachments.splice(Number(button.dataset.remove), 1);
+    reportDraft();
     updateDraftPin();
     renderAttachments();
     if (thread) renderComposer();

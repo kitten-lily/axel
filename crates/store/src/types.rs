@@ -871,6 +871,20 @@ pub struct ConversationItem {
     pub content: serde_json::Value,
 }
 
+/// A UserMessage item's reference to an attached file, with what `axel gc`
+/// needs to tell whether the file may still be needed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentUse {
+    /// The path as the item stores it.
+    pub path: String,
+    pub item_status: Option<ItemStatus>,
+    /// The status of its turn's `TurnEnd` item; `None` while the turn has not ended.
+    pub turn_end: Option<ItemStatus>,
+    pub session_ended: bool,
+    /// `None`: a thread this store doesn't know.
+    pub thread_state: Option<ThreadState>,
+}
+
 /// Input for [`crate::Store::push_item`].
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NewItem {
