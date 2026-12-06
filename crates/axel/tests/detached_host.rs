@@ -36,6 +36,9 @@ while IFS= read -r line; do
     *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id" ;;
     *'"method":"session/new"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native-1","_meta":{"axel":{"availableCommands":[{"name":"test-notes","description":"Test notes","_meta":{"axel":{"kind":"skill","path":"/project/test-notes/SKILL.md"}}},{"name":"test-notes","description":"Test notes","_meta":{"axel":{"kind":"skill","path":"/personal/test-notes/SKILL.md"}}}]}}}}\n' "$id" ;;
+    *'"method":"session/prompt"'*'hold for schema'*)
+      while [ ! -f "$HOME/agent.release" ]; do sleep 0.05; done
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
     *'"method":"session/prompt"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
     *'"method":'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
   esac
@@ -609,4 +612,101 @@ fn a_restart_that_cannot_find_the_host_starts_nothing() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("can't find the host process"), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(home.sessions().len(), 1, "nothing was started");
     assert_ne!(home.session(&first.id).state, SessionState::Ended, "nor ended");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn schema_restart_keeps_the_pending_queue_and_loads_the_exact_conversation() {
+    use axel_acp::socket::{self, Command as SocketCommand, Reply};
+
+    let mut home = Home::new();
+    let build = home.exe.clone();
+    let install = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    home.exe = install.path().join("axel");
+    std::fs::hard_link(&build, &home.exe).unwrap();
+
+    // Simulate installing the next build. The launcher implements its schema
+    // probe and holds the handoff so the test can inspect the database before
+    // resetting the synthetic user_version bump for the real replacement.
+    let next = install.path().join("axel-next");
+    std::fs::write(&next, r#"#!/bin/sh
+if [ "$2" = schema-version ]; then
+    printf '%s\n' "$NEXT_SCHEMA"
+    exit 0
+fi
+printf '%s\n' "$5" > "$HOME/host.handoff"
+while [ ! -f "$HOME/host.ready" ]; do sleep 0.05; done
+exec "$TEST_AXEL_BUILD" "$@"
+"#).unwrap();
+    std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let current_schema = axel_store::SCHEMA_VERSION;
+    let next_schema = (current_schema + 1).to_string();
+    home.ok(&["thread", "new", "hold for schema", "--agent", "gus", "--scratch", "--runtime", "managed"], &[
+        ("TEST_AXEL_BUILD", build.to_str().unwrap()),
+        ("NEXT_SCHEMA", &next_schema),
+    ]);
+    let first = home.sessions().pop().unwrap();
+    let sock = home.socket(&first.id);
+    wait_until("the first native turn", || home.received().contains("hold for schema"));
+    let store = home.store();
+    let keys = axel_identity::Keystore::open_at(home.path().join(".axel/secrets.json"), false).unwrap();
+    let key = keys.agent(&first.agent_pubkey.parse().unwrap()).unwrap().unwrap();
+    let newer = store.start_session(&key, &axel_store::NewSession {
+        thread_id: first.thread_id.clone(),
+        agent_pubkey: first.agent_pubkey.clone(),
+        environment_id: first.environment_id.clone(),
+        environment_label: first.environment_label.clone(),
+        project_repo_key: None,
+        harness: first.harness.clone(),
+        runtime_mode: first.runtime_mode,
+        resumed_from: None,
+        runtime: first.runtime,
+    }).unwrap();
+    store.update_session(&key, &newer.id, &SessionUpdate {
+        harness_session_id: Some("different-native".into()),
+        ..Default::default()
+    }).unwrap();
+
+    let mut pending = Vec::new();
+    for text in ["first waiting prompt", "second waiting prompt"] {
+        let reply = socket::send(&sock, &SocketCommand::Prompt {
+            text: text.into(), attachments: vec![], steer: false, from: None, skills: vec![],
+        }).unwrap();
+        let Reply::Queued { item_id } = reply else { panic!("expected queued, got {reply:?}") };
+        pending.push(item_id);
+    }
+    std::fs::rename(next, &home.exe).unwrap();
+    store.connection().pragma_update(None, "user_version", current_schema + 1).unwrap();
+    assert!(matches!(socket::send(&sock, &SocketCommand::Status), Ok(Reply::Status { queued: 2, turn: 1, .. })));
+    std::fs::write(home.path().join("agent.release"), "").unwrap();
+
+    let handoff_path = home.path().join("host.handoff");
+    wait_until("the replacement handoff", || handoff_path.exists());
+    let handoff: axel_acp::HostRestart = serde_json::from_slice(&std::fs::read(handoff_path).unwrap()).unwrap();
+    assert_eq!(handoff.native_id, "native-1");
+    assert_eq!(handoff.pending, pending);
+    for id in &pending {
+        assert_eq!(store.item(id).unwrap().unwrap().status, Some(axel_store::ItemStatus::Pending));
+    }
+    assert!(!home.received().contains("waiting prompt"));
+    assert!(home.path().join("agent.flushed").exists(), "old harness flushed before handoff");
+
+    store.connection().pragma_update(None, "user_version", current_schema).unwrap();
+    std::fs::write(home.path().join("host.ready"), "").unwrap();
+    wait_until("the queued prompts to complete", || {
+        matches!(socket::send(&sock, &SocketCommand::Status), Ok(Reply::Status { queued: 0, turn: 3, state: SessionState::Idle, .. }))
+    });
+    let requests: Vec<serde_json::Value> = home.received().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let names: Vec<_> = requests.iter().filter(|v| v["method"] == "session/load").collect();
+    assert_eq!(names.len(), 1);
+    assert_eq!(names[0]["params"]["sessionId"], "native-1");
+    let prompts: Vec<_> = requests.iter().filter(|v| v["method"] == "session/prompt").collect();
+    assert_eq!(prompts.len(), 3);
+    assert!(prompts[1].to_string().contains("first waiting prompt"));
+    assert!(prompts[2].to_string().contains("second waiting prompt"));
+    assert_eq!(home.session(&first.id).harness_session_id.as_deref(), Some("native-1"));
+    assert_eq!(home.sessions().len(), 2);
+    for id in &pending {
+        assert!(store.item(id).unwrap().is_none(), "pending prompt was admitted exactly once");
+    }
 }

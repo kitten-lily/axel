@@ -38,6 +38,8 @@ use crate::transport;
 pub struct HostConfig {
     /// A bounded supervisor asks for one turn, with no queued follow-up work.
     pub single_turn: bool,
+    /// A schema restart of this exact session, including its waiting prompts.
+    pub restart: Option<HostRestart>,
     /// An independent wall deadline survives loss of the supervisor.
     pub session_timeout: Option<std::time::Duration>,
     pub session_id: String,
@@ -307,6 +309,32 @@ async fn read_agy_usage(program: &str, args: &[&str], env: &[(String, String)], 
     }
 }
 
+/// The conversation and queue to continue after replacing a stale host.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct HostRestart {
+    pub native_id: String,
+    pub turn: i64,
+    pub pending: Vec<String>,
+}
+
+#[derive(Debug)]
+pub enum HostOutcome {
+    Stopped,
+    Restart { executable: PathBuf, handoff: HostRestart },
+}
+
+enum HostExit {
+    Stop(String),
+    Failed(anyhow::Error),
+    Restart { executable: PathBuf, handoff: HostRestart },
+}
+
+impl From<&str> for HostExit {
+    fn from(reason: &str) -> Self {
+        Self::Stop(reason.into())
+    }
+}
+
 /// Host one managed session until it is stopped, the adapter exits, or the
 /// host's stdin (the pane) closes.  See the crate docs for what it does.
 pub async fn run_host(
@@ -314,11 +342,37 @@ pub async fn run_host(
     store: Store,
     signer: Keypair,
     out: impl Write + Send,
-) -> Result<()> {
+    mut restart: impl AsyncFnMut(i64) -> Option<PathBuf>,
+) -> Result<HostOutcome> {
     if cfg.single_turn {
         anyhow::ensure!(cfg.session_timeout.is_some_and(|timeout| !timeout.is_zero()
             && timeout <= std::time::Duration::from_secs(3600)),
             "single-turn hosts require a positive deadline of at most one hour");
+    }
+    let mut queue = VecDeque::new();
+    if let Some(handoff) = &cfg.restart {
+        anyhow::ensure!(!cfg.single_turn && handoff.pending.len() <= QUEUED_MAX, "invalid restart queue");
+        for id in &handoff.pending {
+            let item = store.item(id)?.filter(|item| item.session_id == cfg.session_id
+                && item.kind == ItemKind::UserMessage
+                && item.status == Some(ItemStatus::Pending)
+                && item.content["queued"] == true)
+                .with_context(|| format!("pending prompt {id} is missing from session {}", cfg.session_id))?;
+            let from = match item.content["from"].as_str() {
+                Some(pubkey) => {
+                    let name = store.agent_by_pubkey(pubkey)?.map_or_else(|| pubkey.to_owned(), |agent| agent.name);
+                    Some(Sender { pubkey: pubkey.to_owned(), name, reply: item.content["from_reply"] == true })
+                }
+                None => None,
+            };
+            let prompt = Prompt {
+                text: serde_json::from_value(item.content["text"].clone())?,
+                files: serde_json::from_value(item.content["attachments"].clone())?,
+                skills: item.content.get("skills").cloned().map(serde_json::from_value).transpose()?.unwrap_or_default(),
+                from,
+            };
+            queue.push_back(Queued { item_id: id.clone(), prompt });
+        }
     }
     let log = Arc::new(
         FrameLog::open(&cfg.log_path)
@@ -346,18 +400,29 @@ pub async fn run_host(
 
     let socket_path = cfg.socket_path.clone();
     let mut host = Host::new(cfg, store, signer, out, cmd, tx.clone());
+    host.queue = queue;
+    if let Some(handoff) = &host.cfg.restart {
+        host.turn = handoff.turn;
+    }
     host.line(CYAN, "●", &t!("adapter: {command}", command = host.adapter.join(" ")));
     let reason = if let Some(timeout) = host.cfg.session_timeout {
-        match tokio::time::timeout(timeout, serve_agent(&mut host, transport_, rx, &tx)).await {
+        match tokio::time::timeout(timeout, serve_agent(&mut host, transport_, rx, &tx, &mut restart)).await {
             Ok(reason) => reason,
             Err(_) => "session deadline reached".into(),
         }
     } else {
-        serve_agent(&mut host, transport_, rx, &tx).await
+        serve_agent(&mut host, transport_, rx, &tx, &mut restart).await
     };
 
     socket_task.abort();
-    host.finish(&reason);
+    let outcome = match reason {
+        HostExit::Stop(reason) => {
+            host.finish(&reason);
+            Ok(HostOutcome::Stopped)
+        }
+        HostExit::Failed(error) => Err(error),
+        HostExit::Restart { executable, handoff } => Ok(HostOutcome::Restart { executable, handoff }),
+    };
     if let Err(e) = std::fs::remove_file(&socket_path)
         && e.kind() != std::io::ErrorKind::NotFound
     {
@@ -368,8 +433,12 @@ pub async fn run_host(
     } else {
         end_process_group(&child);
     }
+    if matches!(outcome, Ok(HostOutcome::Restart { .. })) {
+        tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await.context("adapter shutdown timed out before restarting")??;
+    }
     drop(child); // kill_on_drop
-    Ok(())
+    outcome
 }
 
 /// Success lets a supervisor release its worker reservation.
@@ -407,7 +476,8 @@ async fn serve_agent<W: Write + Send>(
     transport: impl ConnectTo<Client> + 'static,
     rx: mpsc::UnboundedReceiver<Event>,
     tx: &mpsc::UnboundedSender<Event>,
-) -> String {
+    restart: &mut impl AsyncFnMut(i64) -> Option<PathBuf>,
+) -> HostExit {
     let (tx_notif, tx_ext, tx_perm) = (tx.clone(), tx.clone(), tx.clone());
     let cwd = host.cfg.cwd.clone();
     let cwd2 = cwd.clone();
@@ -466,13 +536,13 @@ async fn serve_agent<W: Write + Send>(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(transport, async |cx: ConnectionTo<Agent>| {
-            let reason = host.run(&cx, rx).await;
-            Ok::<String, acp::Error>(reason)
+            let reason = host.run(&cx, rx, restart).await;
+            Ok::<HostExit, acp::Error>(reason)
         })
         .await;
     match connected {
         Ok(reason) => reason,
-        Err(e) => format!("connection error: {e}"),
+        Err(e) => HostExit::Stop(format!("connection error: {e}")),
     }
 }
 
@@ -638,6 +708,9 @@ impl Prompt {
         let mut content = json!({ "text": self.text, "attachments": attach::attachment_paths(&self.files) });
         if let Some(from) = &self.from {
             content["from"] = json!(from.pubkey);
+            if from.reply {
+                content["from_reply"] = json!(true);
+            }
         }
         if !self.skills.is_empty() {
             content["skills"] = json!(self.skills);
@@ -1030,7 +1103,8 @@ impl<W: Write> Host<W> {
         &mut self,
         cx: &ConnectionTo<Agent>,
         mut rx: mpsc::UnboundedReceiver<Event>,
-    ) -> String {
+        restart: &mut impl AsyncFnMut(i64) -> Option<PathBuf>,
+    ) -> HostExit {
         let mut in_flight: Option<PromptFuture> = None;
         match self.setup(cx).await {
             Ok(Some((text, files))) => {
@@ -1047,25 +1121,49 @@ impl<W: Write> Host<W> {
             }
             Ok(None) => {}
             Err(e) => {
+                if self.cfg.restart.is_some() {
+                    return HostExit::Failed(e.context("resuming the session after schema restart"));
+                }
                 let error = format!("{e:#}");
                 self.line(RED, "✖", &t!("setup failed: {error}", error = error));
                 // On the thread too: otherwise the agent just shows as done.
                 let msg = setup_failure_message(&self.cfg.harness, &error);
                 self.record_error(&msg);
                 // The session's stored end reason: kept in English, like the others.
-                return format!("setup failed: {error}");
+                return HostExit::Stop(format!("setup failed: {error}"));
             }
         }
         self.refresh_agy_limits();
+        let mut restart_checked = false;
+        let mut check_idle = tokio::time::interval(Duration::from_secs(1));
+        check_idle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            if in_flight.is_none() {
+                if !restart_checked && self.schema_upgraded() {
+                    restart_checked = true;
+                    if !self.cfg.single_turn
+                        && let (Some(schema), Some(native)) = (self.schema_upgraded_to, &self.native_session_id)
+                        && let Some(executable) = restart(schema).await
+                    {
+                        let handoff = HostRestart {
+                            native_id: native.to_string(),
+                            turn: self.turn,
+                            pending: self.queue.iter().map(|prompt| prompt.item_id.clone()).collect(),
+                        };
+                        self.line(CYAN, "●", "restarting host after schema migration");
+                        return HostExit::Restart { executable, handoff };
+                    }
+                }
+                self.start_queued(cx, &mut in_flight);
+            }
             tokio::select! {
+                _ = check_idle.tick(), if in_flight.is_none() && !restart_checked && !self.cfg.single_turn => {}
                 ev = rx.recv() => {
                     let Some(ev) = ev else { return "host channel closed".into() };
                     let action = self.handle_event(cx, ev, in_flight.is_some());
                     if let Some(reason) = self.act(cx, action, &mut in_flight).await {
-                        return reason;
+                        return HostExit::Stop(reason);
                     }
-                    self.start_queued(cx, &mut in_flight);
                 }
                 res = async { in_flight.as_mut().expect("polled only while a prompt is in flight").await }, if in_flight.is_some() => {
                     in_flight = None;
@@ -1077,10 +1175,9 @@ impl<W: Write> Host<W> {
                     for ev in deferred {
                         let action = self.handle_event(cx, ev, in_flight.is_some());
                         if let Some(reason) = self.act(cx, action, &mut in_flight).await {
-                            return reason;
+                            return HostExit::Stop(reason);
                         }
                     }
-                    self.start_queued(cx, &mut in_flight);
                 }
                 _ = cx.incoming_closed() => {
                     if in_flight.is_some() {
@@ -1223,6 +1320,10 @@ impl<W: Write> Host<W> {
     /// the agent can; else `session/new`.  The session id, its modes, and
     /// the raw reply (the typed one drops fields adapters add).
     async fn open_session(&mut self, cx: &ConnectionTo<Agent>, can_load: bool) -> Result<(acp::SessionId, Option<acp::SessionModeState>, Value)> {
+        if let Some(handoff) = &self.cfg.restart {
+            anyhow::ensure!(can_load && self.cfg.resume_native_id.as_ref() == Some(&handoff.native_id),
+                "adapter cannot load the restart conversation {}", handoff.native_id);
+        }
         let session_meta = self.session_meta();
         let mcp_servers: Vec<acp::McpServer> = self.cfg.mcp_servers.iter().map(McpStdio::to_acp).collect();
         match (self.cfg.resume_native_id.clone(), can_load) {

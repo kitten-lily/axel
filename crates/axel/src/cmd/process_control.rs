@@ -16,20 +16,20 @@ use super::Ctx;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Identity { pid: i32, started: String }
 
-struct Process { identity: Identity, parent: i32, command: Vec<String> }
+struct Process { identity: Identity, parent: i32, command: Vec<String>, zombie: bool }
 
 #[derive(Serialize, Deserialize)]
 struct Suspension { session_id: String, previous: SessionState, processes: Vec<Identity> }
 
 fn processes() -> Result<HashMap<i32, Process>> {
-    let output = Command::new("ps").args(["-axo", "pid=,ppid=,lstart=,command="]).output().context(t!("listing session processes"))?;
+    let output = Command::new("ps").args(["-axo", "pid=,ppid=,lstart=,state=,command="]).output().context(t!("listing session processes"))?;
     if !output.status.success() { bail!("{}", t!("could not list session processes")) }
     let mut out = HashMap::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
-        if fields.len() < 8 { continue }
+        if fields.len() < 9 { continue }
         let (Ok(pid), Ok(parent)) = (fields[0].parse(), fields[1].parse()) else { continue };
-        out.insert(pid, Process { identity: Identity { pid, started: fields[2..7].join(" ") }, parent, command: fields[7..].iter().map(|s| s.to_string()).collect() });
+        out.insert(pid, Process { identity: Identity { pid, started: fields[2..7].join(" ") }, parent, zombie: fields[7].starts_with('Z'), command: fields[8..].iter().map(|s| s.to_string()).collect() });
     }
     Ok(out)
 }
@@ -107,7 +107,20 @@ impl HostTree {
     /// `axel session host SESSION` and its descendants, now.
     pub(super) fn of(session_id: &str) -> Result<HostTree> {
         let all = processes()?;
-        let mut tree: Vec<Identity> = all.values().filter(|p| is_host_of(p, session_id)).map(|p| p.identity.clone()).collect();
+        let roots = all.values().filter(|p| is_host_of(p, session_id)).map(|p| p.identity.clone()).collect();
+        Ok(Self::with_descendants(&all, roots))
+    }
+
+    pub(super) fn children_of_current() -> Result<Self> {
+        let all = processes()?;
+        let pid = i32::try_from(std::process::id())?;
+        let root = all.get(&pid).context("current host is missing from the process table")?;
+        let mut tree = Self::with_descendants(&all, vec![root.identity.clone()]);
+        tree.0.remove(0);
+        Ok(tree)
+    }
+
+    fn with_descendants(all: &HashMap<i32, Process>, mut tree: Vec<Identity>) -> Self {
         let mut known: HashSet<i32> = tree.iter().map(|i| i.pid).collect();
         for _ in 0..SUSPEND_ROUNDS_MAX {
             let children: Vec<&Process> = all.values().filter(|p| known.contains(&p.parent) && !known.contains(&p.identity.pid)).collect();
@@ -117,7 +130,7 @@ impl HostTree {
                 tree.push(child.identity.clone());
             }
         }
-        Ok(HostTree(tree))
+        HostTree(tree)
     }
 
     /// Whether the host was found at all.
@@ -128,7 +141,7 @@ impl HostTree {
     /// Whether any of them still runs (a reused pid doesn't count).
     pub(super) fn running(&self) -> Result<bool> {
         let now = processes()?;
-        Ok(self.0.iter().any(|i| now.get(&i.pid).is_some_and(|p| p.identity.started == i.started)))
+        Ok(self.0.iter().any(|i| now.get(&i.pid).is_some_and(|p| !p.zombie && p.identity.started == i.started)))
     }
 }
 
@@ -224,7 +237,7 @@ mod tests {
 
     #[test]
     fn a_host_is_known_by_its_arguments_whatever_its_binary_is_called() {
-        let p = |command: &[&str]| Process { identity: Identity { pid: 1, started: String::new() }, parent: 0, command: command.iter().map(|s| s.to_string()).collect() };
+        let p = |command: &[&str]| Process { identity: Identity { pid: 1, started: String::new() }, parent: 0, zombie: false, command: command.iter().map(|s| s.to_string()).collect() };
         let id = "01JABCDEFGHJKMNPQRSTVWXYZ0";
         assert!(is_host_of(&p(&["/usr/bin/axel", "session", "host", id]), id));
         assert!(is_host_of(&p(&["/opt/axel-next", "session", "host", id, "--single-turn"]), id));

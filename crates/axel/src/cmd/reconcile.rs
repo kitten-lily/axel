@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use anyhow::Result;
-use axel_store::{Session, SessionFilter, SessionRuntime, SessionState};
+use axel_store::{HostSchema, Session, SessionFilter, SessionRuntime, SessionState};
 
 use super::Ctx;
 
@@ -19,7 +19,19 @@ pub fn run(ctx: &Ctx) -> Result<usize> {
     let local = ctx.store.local_environment()?.id;
     let ours: Vec<Session> = live.into_iter().filter(|s| s.environment_id == local).collect();
     let mut ended = 0;
-    let gone_hosts: Vec<&Session> = ours.iter().filter(|s| host_is_gone(s, now())).collect();
+    let database = ctx.store.schema_version()?;
+    let gone_hosts: Vec<&Session> = ours.iter().filter(|s| {
+        if !host_is_gone(s, now()) {
+            return false;
+        }
+        // A stale host can be between closing its old socket and binding the
+        // new one. It keeps the same process and session id across exec.
+        if matches!(s.host_schema_state(database), Some(HostSchema::Stale { .. })) {
+            return super::process_control::HostTree::of(&s.id)
+                .is_ok_and(|tree| tree.is_empty()) && host_is_gone(s, now());
+        }
+        true
+    }).collect();
     if !gone_hosts.is_empty() {
         let owner = ctx.owner()?;
         for s in gone_hosts {

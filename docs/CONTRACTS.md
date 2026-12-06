@@ -588,8 +588,15 @@ its start.
 pub fn adapter_command(harness: &axel_store::Harness) -> Vec<String>;  // claude → [axel, "claude-acp"], codex → [axel, "codex-acp"], custom "goose" → ["goose","acp"], Custom(cmd) → split(cmd)
 
 pub struct HostConfig { pub session_id: String, pub thread_id: String, pub agent_pubkey: String, pub cwd: PathBuf, pub harness: Harness, pub runtime_mode: RuntimeMode, pub disallowed_tools: Vec<String>, pub log_path: PathBuf, pub socket_path: PathBuf, pub env: Vec<(String,String)>, pub initial_prompt: Option<String>, pub resume_native_id: Option<String>, pub effort: Option<axel_store::Effort>, pub plan_account: String /* plan limits' account, see Plan limits */ }
+pub struct HostRestart { pub native_id: String, pub turn: i64, pub pending: Vec<String> }
+pub enum HostOutcome { Stopped, Restart { executable: PathBuf, handoff: HostRestart } }
 pub fn self_exe() -> std::io::Result<PathBuf>;   // this binary, to start again: `<path> (deleted)` after a reinstall reads as `<path>` (the new build), else `axel`; every self-launch uses it
-pub async fn run_host(cfg: HostConfig, store: axel_store::Store, signer: axel_identity::Keypair, out: impl std::io::Write + Send) -> anyhow::Result<()>;
+pub async fn run_host(cfg: HostConfig, store: axel_store::Store, signer: axel_identity::Keypair, out: impl std::io::Write + Send, restart: impl AsyncFnMut(i64) -> Option<PathBuf>) -> anyhow::Result<HostOutcome>;
+// HostConfig::restart: Option<HostRestart> continues the same managed session row,
+// requires session/load of the specified native id, and restores the pending item ids in queue order.
+//   - at an idle boundary after migration, asks the caller for a compatible executable;
+//     if supplied, stops the adapter and returns Restart without ending the session or cancelling its queue
+//   - bounded single-turn workers and callers without a compatible executable keep the manual recovery path
 //   - spawns adapter, initialize (clientCapabilities fs read/write = true, terminal = false), session/new {cwd, mcpServers: []} (or session/load when resume_native_id and agent supports loadSession)
 //   - stores native session id via store.update_session(harness_session_id)
 //   - serves socket commands; `prompt` sends session/prompt and streams updates into store items; `cancel` → session/cancel
@@ -1019,7 +1026,7 @@ start time, `process_control::paused_host_alive`) no longer runs. The socket is 
 reused by another process. A row younger than `HOST_READY_SECS_MAX` that has
 not yet recorded its socket is left alone. `axel session ls` reconciles first.
 
-## axel (bin) additions: stale session hosts (issue #26, phase 1)
+## axel (bin) additions: stale session hosts (issue #26)
 
 A host built before the database's schema writes nothing (`Store::check_schema`, see
 axel-store) and starts no turns. What it shows, and how it is restarted:
@@ -1042,7 +1049,13 @@ axel-store) and starts no turns. What it shows, and how it is restarted:
 //   ends it ("restarted"), then
 //   launches a managed session on the same thread and agent with resume = its harness_session_id and
 //   mode_cap = its runtime_mode, hosted as `thread spawn` would (detached outside Rex). Queued prompts
-//   in the old host are not carried over (phase 2).
+//   in the old host are not carried over by the manual command.
+// Automatic restart probes the installed executable with the internal `session schema-version`
+// command. A compatible build receives `session host SESSION --schema-handoff JSON` after the
+// adapter and its descendants exit. The handoff identifies the exact native conversation, the
+// last turn ordinal and the ordered pending item ids. The replacement opens the current store
+// and verifies the session still points to that native id before loading it. It keeps the same
+// session id, workspace and mode. An incompatible or missing build leaves the restart hint.
 // `axel session ls`: a local session's line ends with `stale host (schema H < D)` or `host schema unknown`;
 //   any stale ones add a hint on stderr.
 // axel-tui: LiveSession gains pub host_schema: Option<HostSchema>; manage::SessionRow gains

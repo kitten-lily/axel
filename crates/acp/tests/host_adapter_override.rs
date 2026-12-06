@@ -66,6 +66,7 @@ fn host(harness: Harness, effort: Effort, agent_env: &[(&str, &str)]) -> Hosted 
     let cwd = dir.path().join("ws");
     std::fs::create_dir_all(&cwd).unwrap();
     let cfg = HostConfig {
+        restart: None,
         single_turn: false,
         session_timeout: None,
         session_id: session.id.clone(),
@@ -97,7 +98,7 @@ fn host(harness: Harness, effort: Effort, agent_env: &[(&str, &str)]) -> Hosted 
         let signer = Keypair::from_secret_bytes(&owner.secret_bytes());
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            rt.block_on(run_host(cfg, store, signer, pane))
+            rt.block_on(run_host(cfg, store, signer, pane, async |_| None)).map(|_| ())
         })
     };
     let start = Instant::now();
