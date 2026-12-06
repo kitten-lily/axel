@@ -102,6 +102,11 @@ pub fn pane(thread_id: &str, view: Pane) -> Result<()> {
     // The composer closes the whole thread view, as the terminal one does.
     // Every view ends its Ladybird when the pane goes.
     let undock = (view == Pane::Composer).then(Undock::find).flatten();
+    // A web composer is the thread's view as much as a terminal one: it
+    // registers as axel:<window>, so activation finds it (issue #21).
+    if view == Pane::Composer {
+        super::rex_link::spawn(thread_id.to_string());
+    }
     let on_close = undock.clone();
     super::ui::on_hangup(move || {
         terminal::end_running();
