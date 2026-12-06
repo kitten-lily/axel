@@ -12,6 +12,7 @@
 //! cost and the fullest plan window when it fits.
 
 use axel_i18n::t;
+use axel_store::LimitWindow;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -285,7 +286,11 @@ fn plans(out: &mut Vec<Line<'static>>, plans: &[PlanRow], width: usize, left: us
         }
         let longest = plans.iter().map(|p| text_width(&p.harness)).max().unwrap_or(0);
         let name_w = longest.max(name_w).min(width.saturating_sub(9));
-        out.extend(plans.iter().map(|p| plan_line(p, width, name_w)));
+        if let Some(lines) = aligned_plan_lines(plans, width, name_w) {
+            out.extend(lines);
+        } else {
+            out.extend(plans.iter().map(|p| plan_line(p, width, name_w)));
+        }
     } else if left == 1 {
         out.extend(limits_strip(plans, width));
     } else {
@@ -404,10 +409,49 @@ fn compact_window(w: &LimitRow, reset: bool) -> Vec<Span<'static>> {
     spans
 }
 
+/// Use the same detail and window positions for every plan in the block.
+fn aligned_plan_lines(plans: &[PlanRow], width: usize, name_w: usize) -> Option<Vec<Line<'static>>> {
+    let columns = [LimitWindow::FiveHour, LimitWindow::Week, LimitWindow::Month];
+    for detail in [Detail::Bar, Detail::Reset, Detail::Share] {
+        let rows: Vec<_> = plans.iter().map(|plan| {
+            columns.map(|column| plan.windows.iter().find(|w| w.window == column)
+                .map(|w| Line::from(window_spans(w, detail))))
+        }).collect();
+        let widths: [usize; 3] = std::array::from_fn(|i| {
+            rows.iter().filter_map(|row| row[i].as_ref()).map(Line::width).max()
+                .map_or(0, |used| {
+                    // Allow for a full reading even if the whole column is new.
+                    let reading = 4 + if detail == Detail::Bar { BAR_CELLS + 1 } else { 0 };
+                    used.max(3 + text_width(columns[i].short()) + reading)
+                })
+        });
+        let lines: Vec<_> = plans.iter().zip(rows).map(|(plan, row)| {
+            let mut spans = vec![plan_name(plan, name_w)];
+            let end = row.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+            for (i, cell) in row.into_iter().take(end).enumerate() {
+                let used = cell.as_ref().map_or(0, Line::width);
+                spans.extend(cell.into_iter().flat_map(|line| line.spans));
+                if i + 1 < end && used < widths[i] {
+                    spans.push(Span::raw(" ".repeat(widths[i] - used)));
+                }
+            }
+            Line::from(spans)
+        }).collect();
+        if lines.iter().all(|line| line.width() <= width) {
+            return Some(lines);
+        }
+    }
+    None
+}
+
+fn plan_name(p: &PlanRow, name_w: usize) -> Span<'static> {
+    Span::styled(pad_end(&ellipsize(&p.harness, name_w), name_w), theme::dim())
+}
+
 /// One harness's windows, as much of each as fits: a bar, the share used
 /// and the time to the reset, then without the bar, then the share alone.
 fn plan_line(p: &PlanRow, width: usize, name_w: usize) -> Line<'static> {
-    let name = Span::styled(pad_end(&ellipsize(&p.harness, name_w), name_w), theme::dim());
+    let name = plan_name(p, name_w);
     for detail in [Detail::Bar, Detail::Reset, Detail::Share] {
         let mut spans = vec![name.clone()];
         for w in &p.windows {
@@ -436,6 +480,8 @@ enum Detail {
     Share,
 }
 
+const BAR_CELLS: usize = 5;
+
 fn window_spans(w: &LimitRow, detail: Detail) -> Vec<Span<'static>> {
     let mut spans = vec![Span::styled(format!("  {} ", w.window.short()), theme::dim())];
     let Some(pct) = w.used_pct else {
@@ -444,10 +490,9 @@ fn window_spans(w: &LimitRow, detail: Detail) -> Vec<Span<'static>> {
         return spans;
     };
     if detail == Detail::Bar {
-        const CELLS: usize = 5;
-        let full = ((pct / 100.0 * CELLS as f64).round() as usize).min(CELLS);
+        let full = ((pct / 100.0 * BAR_CELLS as f64).round() as usize).min(BAR_CELLS);
         spans.push(Span::styled("▰".repeat(full), pct_style(pct)));
-        spans.push(Span::styled(format!("{} ", "▱".repeat(CELLS - full)), theme::dim()));
+        spans.push(Span::styled(format!("{} ", "▱".repeat(BAR_CELLS - full)), theme::dim()));
     }
     spans.push(Span::styled(format!("{:>3.0}%", pct), pct_style(pct)));
     // A window used up stops every agent on that plan: when it comes back is
@@ -725,6 +770,22 @@ mod tests {
     }
 
     #[test]
+    fn weekly_limits_align_after_new_and_resetless_windows() {
+        let mut d = with_accounts(data());
+        d.limits[2].windows[0].resets_in = None;
+        d.limits[2].windows[1].used_pct = Some(80.0);
+        for width in [65, 48, 34] {
+            let s = screen(width, 12, &d);
+            let at = s.iter().position(|row| row.contains("plan limits")).unwrap();
+            let plans = &s[at + 1..at + 4];
+            let weekly_column = |row: &str| text_width(row.split_once("wk").unwrap().0);
+            for row in plans {
+                assert_eq!(weekly_column(row), weekly_column(&plans[0]), "{plans:?}");
+            }
+        }
+    }
+
+    #[test]
     fn compact_limits_keep_the_fullest_accounts_name_and_reset() {
         let d = with_accounts(data());
         let single = screen(31, 4, &d);
@@ -766,7 +827,10 @@ mod tests {
         let row = |l: &str| l.trim_start_matches(['│', ' ']).to_string();
         let at = s.iter().position(|l| l.contains("plan limits")).expect("limits section");
         assert!(row(&s[at + 1]).starts_with("agy claude/gpt  5h"), "{s:?}");
-        assert!(row(&s[at + 2]).starts_with("agy gemini      wk ▰▰▰▰▰ 100%"), "{s:?}");
+        let (first, second) = (&s[at + 1], &s[at + 2]);
+        assert!(row(second).starts_with("agy gemini") && second.contains("wk ▰▰▰▰▰ 100%"), "{s:?}");
+        let weekly_column = |row: &str| text_width(row.split_once("wk").unwrap().0);
+        assert_eq!(weekly_column(first), weekly_column(second), "{s:?}");
         assert!(row(&s[at + 3]).starts_with("claude          5h ▰▰▰▰▱  84%"), "{s:?}");
         assert!(row(&s[at + 4]).starts_with("codex           5h  new"), "{s:?}");
         assert!(s.iter().any(|l| row(l).starts_with("TERRA        310k")), "the agents' names keep their own width: {s:?}");
