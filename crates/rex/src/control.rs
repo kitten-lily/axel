@@ -275,11 +275,26 @@ fn socket_path(server: Option<&str>) -> Result<PathBuf, Error> {
                 .ok_or_else(|| Error::Invalid(format!("the control connection needs a unix:// server, not {address}")))?;
             Ok(PathBuf::from(percent_decode(path)?))
         }
-        None => {
-            let home = std::env::var_os("HOME").ok_or_else(|| Error::Invalid("HOME is not set".into()))?;
-            Ok(PathBuf::from(home).join("Library/Application Support/rex/server.sock"))
-        }
+        None => default_socket(std::env::var_os("HOME"), std::env::var_os("XDG_RUNTIME_DIR"), current_uid()),
     }
+}
+
+/// Where the account's own server listens when no address is given: under
+/// Application Support on macOS; elsewhere in `$XDG_RUNTIME_DIR/rex`, and
+/// without that variable in `/run/user/<uid>/rex`, as the `rex` CLI does.
+fn default_socket(home: Option<std::ffi::OsString>, runtime_dir: Option<std::ffi::OsString>, uid: u32) -> Result<PathBuf, Error> {
+    if cfg!(target_os = "macos") {
+        let home = home.ok_or_else(|| Error::Invalid("HOME is not set".into()))?;
+        return Ok(PathBuf::from(home).join("Library/Application Support/rex/server.sock"));
+    }
+    let runtime_dir = runtime_dir.filter(|d| !d.is_empty()).map_or_else(|| PathBuf::from(format!("/run/user/{uid}")), PathBuf::from);
+    Ok(runtime_dir.join("rex/server.sock"))
+}
+
+/// This process's real user id.
+fn current_uid() -> u32 {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    unsafe { libc::getuid() }
 }
 
 /// Undo a URL path's percent-encoding (`%20` for a space, as Rex writes it).
@@ -311,6 +326,20 @@ mod tests {
         assert!(socket_path(Some("https://rex.example.ts.net")).is_err());
         assert!(socket_path(Some("unix:///bad%2")).is_err());
         assert!(socket_path(Some("unix:///bad%zz")).is_err());
+    }
+
+    #[test]
+    fn without_an_address_the_accounts_own_server() {
+        let found = default_socket(Some("/Users/me".into()), Some("/run/user/501".into()), 501).unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(found, PathBuf::from("/Users/me/Library/Application Support/rex/server.sock"));
+        } else {
+            assert_eq!(found, PathBuf::from("/run/user/501/rex/server.sock"));
+            assert_eq!(default_socket(Some("/home/me".into()), Some("/tmp/rt".into()), 1000).unwrap(), PathBuf::from("/tmp/rt/rex/server.sock"));
+            // Without XDG_RUNTIME_DIR, the per-user directory, as `rex` finds it.
+            assert_eq!(default_socket(Some("/home/me".into()), None, 1000).unwrap(), PathBuf::from("/run/user/1000/rex/server.sock"));
+            assert_eq!(default_socket(None, Some("".into()), 1000).unwrap(), PathBuf::from("/run/user/1000/rex/server.sock"));
+        }
     }
 
     #[test]
