@@ -2084,6 +2084,12 @@
   zh-Hans: "文件搜索需要本机上运行中的智能体会话"
 "this agent's host predates file search; restart its session":
   zh-Hans: "此智能体的主机版本过旧，不支持文件搜索；请重启其会话"
+"the draft goes to another agent now; look the file up again":
+  zh-Hans: "草稿现在发给另一个智能体；请重新查找文件"
+"{file} is no longer a file in the workspace":
+  zh-Hans: "{file} 已不再是工作区中的文件"
+"{name} is over 5 MiB: it goes as a link, not inline":
+  zh-Hans: "{name} 超过 5 MiB：将以链接发送，而非内嵌"
 
 # --- clipboard images (issue #4) ---
 "1 staged image removed":

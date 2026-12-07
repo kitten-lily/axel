@@ -396,6 +396,231 @@ function setupAttachments() {
   });
 }
 
+// ---------------------------------------------------------------- workspace files
+
+// The terminal composer's file picker (issue #47): Ctrl+G looks files up by
+// name for the word at the caret, Tab on a path-shaped word completes it
+// (picking at once when one file fits). ↑↓ or Ctrl+P/N move, Tab or Enter
+// attach, Esc hides. The server lists the workspace of the session a send
+// would reach and binds a pick to it; a recipient change closes the list.
+// `rowsFor` is the draft and caret the rows were looked up for (`draftKey`): they are only picked
+// from while that is still the draft and caret. `asked` is the same for the newest lookup.
+const fileList = { open: false, at: 0, rows: [], rowsFor: null, asked: null, selected: 0, session: null, estimate: null, seq: 0, state: "searching" };
+
+// The whitespace-delimited word around the caret, as `TextInput::word_at_cursor`:
+// where it starts and ends, and the part before the caret.
+function wordAtCaret() {
+  const value = input.value;
+  const caret = input.selectionStart ?? value.length;
+  let start = caret;
+  while (start > 0 && !/\s/.test(value[start - 1])) start -= 1;
+  let end = caret;
+  while (end < value.length && !/\s/.test(value[end])) end += 1;
+  return { start, end, word: value.slice(start, caret) };
+}
+
+// `./`, `../` or `~/` first, or a `/` after the first character (a leading `/` alone is a slash command).
+function pathShaped(word) {
+  return /^(\.\/|\.\.\/|~\/)/.test(word) || word.indexOf("/", 1) > 0;
+}
+
+function fileSearchable(word) {
+  return !/^[@$]/.test(word) && !(word.startsWith("/") && !pathShaped(word));
+}
+
+// The target a send would carry now: what the server resolves the recipient from.
+function fileTarget() {
+  return draftPin || thread?.implicit_target || undefined;
+}
+
+function recipientEstimate() {
+  return thread ? target(input.value)?.session?.id ?? null : null;
+}
+
+// The draft and the caret in it: what a lookup's word comes from.
+function draftKey() {
+  return `${input.selectionStart ?? input.value.length}:${input.value}`;
+}
+
+// Whether the rows on screen were looked up for the draft and caret as they are now.
+function filesCurrent() {
+  return fileList.rowsFor !== null && fileList.rowsFor === draftKey();
+}
+
+function closeFiles() {
+  fileList.open = false;
+  fileList.seq += 1;
+  fileList.rows = [];
+  fileList.rowsFor = null;
+  fileList.asked = null;
+  renderFiles();
+}
+
+function renderFiles() {
+  const box = $("files");
+  box.hidden = !fileList.open;
+  if (!fileList.open) { box.innerHTML = ""; return; }
+  if (!fileList.rows.length) {
+    box.innerHTML = `<div class="muted">${fileList.state === "searching" ? "searching files…" : "no matching files"}</div>`;
+    return;
+  }
+  box.innerHTML = fileList.rows.map((f, i) => `<div class="${i === fileList.selected ? "on" : ""}" data-file="${i}">▧ ${esc(f)}</div>`).join("");
+  const on = box.querySelector?.(".on");
+  if (on && on.scrollIntoView) on.scrollIntoView({ block: "nearest" });
+}
+
+function openFiles(tab) {
+  fileList.open = true;
+  fileList.at = wordAtCaret().start;
+  fileList.selected = 0;
+  fileList.rows = [];
+  fileList.rowsFor = null;
+  fileList.session = null;
+  fileList.estimate = recipientEstimate();
+  fileList.state = "searching";
+  renderFiles();
+  return queryFiles(tab);
+}
+
+// Look the word up; with `tab`, a single match is attached at once. A reply
+// for an older query, another word or another recipient is dropped.
+async function queryFiles(tab = false) {
+  const seq = ++fileList.seq;
+  const { start, word } = wordAtCaret();
+  const asked = draftKey();
+  fileList.asked = asked;
+  updateDraftPin();
+  let reply;
+  try {
+    reply = await post("files", { word, text: input.value, target: fileTarget() });
+  } catch (e) {
+    if (seq === fileList.seq) { closeFiles(); setStatus(e.message, true); }
+    return;
+  }
+  if (seq !== fileList.seq || !fileList.open || wordAtCaret().start !== start || draftKey() !== asked) return;
+  if (reply.state !== "ok") {
+    closeFiles();
+    setStatus(reply.error || "file search is off here", true);
+    return;
+  }
+  const picked = fileList.session === reply.session_id ? fileList.rows[fileList.selected] : undefined;
+  fileList.session = reply.session_id;
+  fileList.rows = reply.files || [];
+  fileList.rowsFor = asked;
+  fileList.state = "listed";
+  fileList.selected = Math.max(0, fileList.rows.indexOf(picked));
+  renderFiles();
+  if (!tab) return;
+  if (fileList.rows.length === 1) await pickFile(0);
+  else if (!fileList.rows.length) closeFiles();
+}
+
+// Attach row `i`: the typed word stays until the server took the pick, and
+// the draft can't change meanwhile.
+async function pickFile(i) {
+  const file = fileList.rows[i];
+  if (file === undefined) return;
+  if (busy || attaching) { setStatus("wait for the current send or attachment", true); return; }
+  // Rows from a lookup for an older draft wait for the current one.
+  if (!filesCurrent()) return;
+  const { start, end } = wordAtCaret();
+  if (start !== fileList.at) { closeFiles(); return; }
+  const before = input.value;
+  const session = fileList.session;
+  closeFiles();
+  attaching = true;
+  input.readOnly = true;
+  updateDraftPin();
+  try {
+    const reply = await post("attach", { file, session_id: session, text: before, target: fileTarget() });
+    if (input.value === before) {
+      let value = before.slice(0, start) + before.slice(end);
+      // One space the word leaves doubled goes with it, as in the terminal.
+      if (value[start] === " " && (start === 0 || /\s/.test(value[start - 1]))) value = value.slice(0, start) + value.slice(start + 1);
+      input.value = value;
+      input.selectionStart = input.selectionEnd = start;
+    }
+    addReceivedAttachments(reply);
+    setStatus(reply.note || `${attachments.length} attached`);
+  } catch (e) {
+    setStatus(e.message, true);
+  } finally {
+    attaching = false;
+    input.readOnly = false;
+    reportDraft();
+    updateDraftPin();
+    if (thread) renderComposer();
+    input.focus();
+  }
+}
+
+function moveFile(step) {
+  if (!fileList.rows.length) return;
+  fileList.selected = (fileList.selected + step + fileList.rows.length) % fileList.rows.length;
+  renderFiles();
+}
+
+// A key for the file list; true when it took the key.
+function fileKey(e) {
+  const plain = !e.ctrlKey && !e.metaKey && !e.altKey;
+  if (e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "g" || e.key === "G")) {
+    e.preventDefault();
+    if (fileList.open) { closeFiles(); return true; }
+    if (busy || attaching || input.readOnly) return true;
+    if (!fileSearchable(wordAtCaret().word)) return true;
+    openFiles(false);
+    return true;
+  }
+  if (!fileList.open) {
+    const { word } = wordAtCaret();
+    if (e.key === "Tab" && plain && !e.shiftKey && pathShaped(word) && fileSearchable(word) && !busy && !attaching) {
+      e.preventDefault();
+      openFiles(true);
+      return true;
+    }
+    return false;
+  }
+  const ctrl = e.ctrlKey && !e.metaKey && !e.altKey;
+  if (e.key === "Escape") { e.preventDefault(); closeFiles(); return true; }
+  if (e.key === "ArrowDown" || (ctrl && (e.key === "n" || e.key === "N"))) { e.preventDefault(); moveFile(1); return true; }
+  if (e.key === "ArrowUp" || (ctrl && (e.key === "p" || e.key === "P"))) { e.preventDefault(); moveFile(-1); return true; }
+  if (e.key === "Tab" && plain && !e.shiftKey) {
+    e.preventDefault();
+    pickFile(fileList.selected);
+    return true;
+  }
+  // Enter is the list's while it is open: it picks only rows looked up for the
+  // current draft, and never sends what is being looked up.
+  if (e.key === "Enter" && plain && !e.shiftKey) {
+    e.preventDefault();
+    pickFile(fileList.selected);
+    return true;
+  }
+  return false;
+}
+
+// After the draft or caret changed: follow the word, or close the list when
+// the caret left it or the draft now goes to someone else.
+function followFiles(edited) {
+  if (!fileList.open) return;
+  const { start, word } = wordAtCaret();
+  if (start !== fileList.at || !fileSearchable(word) || recipientEstimate() !== fileList.estimate) { closeFiles(); return; }
+  // An edit, or the caret moved within the word: look the new prefix up.
+  if (edited || draftKey() !== fileList.asked) queryFiles(false);
+}
+
+function setupFiles() {
+  $("files").addEventListener("mousedown", (e) => {
+    const row = e.target.closest("[data-file]");
+    if (!row) return;
+    e.preventDefault();
+    fileList.selected = Number(row.dataset.file);
+    pickFile(fileList.selected);
+  });
+  input.addEventListener("keyup", (e) => { if (!["ArrowUp", "ArrowDown"].includes(e.key)) followFiles(false); });
+  input.addEventListener("click", () => followFiles(false));
+}
+
 // Match dispatch_pinned: a leading mention wins, then prefer the pinned
 // session or a replacement for the same agent.
 function target(text) {
@@ -439,6 +664,7 @@ async function send(steer) {
   if ((!text && !attachments.length) || busy) return;
   if (attaching) { setStatus("wait for the attachment to finish", true); return; }
   updateDraftPin();
+  if (fileList.open) closeFiles();
   busy = true;
   input.readOnly = true;
   $("send").disabled = true;
@@ -521,6 +747,7 @@ function moveSuggestion(step) {
 
 function setupComposer() {
   setupAttachments();
+  setupFiles();
   input.addEventListener("input", (e) => {
     // Ladybird terminal mode inserts bracketed pastes as composition text,
     // without a ClipboardEvent. Remove only the inserted path, keeping drafts.
@@ -535,8 +762,11 @@ function setupComposer() {
     }
     suggest();
     if (thread) renderComposer();
+    followFiles(true);
   });
   input.addEventListener("keydown", (e) => {
+    // A visible mention list keeps its keys.
+    if ($("suggest").hidden && fileKey(e)) return;
     const box = $("suggest");
     if (!box.hidden) {
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {

@@ -85,6 +85,8 @@ pub enum Action {
     /// The staged images the page's draft holds now.
     Draft,
     CycleMode,
+    /// Workspace files for the word at the composer's cursor (issue #47).
+    Files,
 }
 
 impl Action {
@@ -92,6 +94,7 @@ impl Action {
         match path {
             "/api/cycle_mode" => Some(Action::CycleMode),
             "/api/attach" => Some(Action::Attach),
+            "/api/files" => Some(Action::Files),
             "/api/draft" => Some(Action::Draft),
             "/api/send" => Some(Action::Send),
             "/api/answer" => Some(Action::Answer),
@@ -609,9 +612,14 @@ mod tests {
         assert!(reply.contains("no agent here"), "{reply}");
         assert_eq!(post(port, "/api/answer", &secret, &origin, "not json").0, 400);
         assert_eq!(post(port, "/api/nope", &secret, &origin, "{}").0, 404);
+        // Workspace files are an action like the others: the cookie and our Origin.
+        assert_eq!(post(port, "/api/files", &secret, "", r#"{"word":"ma"}"#).0, 403);
+        assert_eq!(post(port, "/api/files", "wrong", &origin, r#"{"word":"ma"}"#).0, 403);
+        assert_eq!(post(port, "/api/files", &secret, &origin, r#"{"word":"ma"}"#).0, 200);
         let acted = backend.acted.lock().unwrap();
-        assert_eq!(acted.len(), 2);
+        assert_eq!(acted.len(), 3);
         assert_eq!(acted[0].0, Action::Send);
+        assert_eq!(acted[2], (Action::Files, json!({ "word": "ma" })));
     }
 
     #[test]
