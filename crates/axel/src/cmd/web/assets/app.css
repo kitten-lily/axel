@@ -188,6 +188,9 @@ textarea::placeholder { color: var(--dim); }
 }
 .suggest div { padding: .1em 1ch; border-radius: 4px; cursor: pointer; }
 .suggest div.on, .suggest div:hover { background: var(--hover); }
+.suggest.files { max-width: calc(100% - 2ch); max-height: calc(8 * 1.6em); overflow-y: auto; }
+.suggest.files div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.suggest.files div.muted, .suggest.files div.muted:hover { color: var(--dim); background: none; cursor: default; }
 
 .attachments { flex: none; display: flex; flex-wrap: wrap; gap: .5ch; padding: 0 1ch; max-height: 3em; overflow-y: auto; }
 .attachments:empty { display: none; }

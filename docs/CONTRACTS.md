@@ -735,6 +735,17 @@ pub fn dispatch_pinned(text: &str, data: &ThreadData, pin: Option<&ComposerTarge
 // axel-tui: pub fn start_update_check() -> Receiver<Option<String>>; background cached release checks.
 // POST /api/attach {paths: String} -> {attachments: [{path, name}]} resolves terminal drops;
 // POST /api/attach {name: String, data: String} stores one base64 image, same response.
+// POST /api/files {word: String ≤ 4 KiB, text: String, target?} (issue #47) → 200
+//   {state: "ok", session_id, files: [String /* root-relative, ≤ 200, best first */], more: bool}
+//   | {state: "unavailable", session_id: null, error} | {state: "needs_restart", session_id, error}.
+//   The recipient is what /api/send would reach with `text` and `target`; only a live managed
+//   session with no remote host is searched, in its launch directory (socket Workspace). The
+//   composer backend reuses one listing for 5 s and replaces it when the recipient changes.
+// POST /api/attach {file: String /* root-relative */, session_id: String /* from /api/files */, text, target?}
+//   attaches a workspace pick, same response plus note?: String when it is an image over
+//   MAX_INLINE_IMAGE_BYTES (sent as a link). Refused (409) when the recipient resolved again is not
+//   `session_id`, or `file` is not a listed file that still resolves to a regular file under the
+//   root. A body with `file` and `paths` or `data` is refused.
 // Up to 8 attachments, 10 MiB each; upload body at most 14 MiB. Images: PNG, JPEG, GIF, WebP.
 // POST (JSON, Origin of this server) /api/send {text, steer, attachments?: [String], target?: {agent?: String, session_id?: String}}
 //   · A leading mention takes precedence. Otherwise a target requires an agent
@@ -764,7 +775,7 @@ pub fn dispatch_pinned(text: &str, data: &ThreadData, pin: Option<&ComposerTarge
 // its descendant processes; Resume restores the previous state in place.
 // Store::thread_agents(thread_id: &str) -> Result<Vec<String>, Error> derives
 // the roster from session starts and applied participant add/remove events.
-// Composer file search (crate-private, no Deps change): `files::FileMenu` lists the
+// Composer file search (no Deps change): the crate-private `files::FileMenu` lists the
 // files of the composer recipient's launch directory (socket `Workspace`) on a worker
 // thread: `git ls-files -co --exclude-standard -z`, or a capped walk outside git;
 // deleted tracked paths and paths that resolve outside the root are dropped; at most
@@ -777,6 +788,22 @@ pub fn dispatch_pinned(text: &str, data: &ThreadData, pin: Option<&ComposerTarge
 // word and adds the canonical absolute path to `ThreadView::attachments`.
 // `completion::{nav, Nav}` is the shared ↑↓/Tab/Enter/Esc handling of the slash,
 // mention and file menus.
+// The lister is public for the web composer (issue #47):
+pub mod files {
+    pub const CAP: usize = 50_000;      // paths read per listing
+    pub const MAX_SHOWN: usize = 200;   // matches kept
+    #[derive(Debug, Default)] pub struct Listing { /* canonical root, root-relative files */ }
+    impl Listing {
+        pub fn of(dir: &Path) -> Listing;                    // list dir (resolved); empty when it can't be
+        pub fn root(&self) -> &Path; pub fn len(&self) -> usize; pub fn is_empty(&self) -> bool;
+        pub fn matches(&self, word: &str) -> Vec<&str>;      // the Ctrl+G / Tab ranking, ≤ MAX_SHOWN
+        pub fn resolve(&self, rel: &str) -> Option<PathBuf>; // a listed file, canonical, still a regular file under root
+    }
+    pub enum Lookup { Listed(Listing), Unsupported /* host replies Error to Workspace */, Unreachable }
+    pub fn workspace_socket(store: &Store, session_id: &str) -> Option<PathBuf>;  // live, managed, unpaused session's socket
+    pub fn list_workspace(socket: &Path) -> Lookup;                              // blocking: socket Workspace, then list
+    pub fn path_shaped(word: &str) -> bool;
+}
 pub enum ItemBody { …, Changes { files: usize, authored: usize, added: i64, removed: i64, between_turns: bool } }   // a TurnEnd that changed files
 pub enum Row { …, Changes(usize) }   // the change line under a turn: "↗ 3 files  +42 −7"
 pub struct util::DiffLink { pub thread: String, pub session_id: String, pub turn: i64, pub rex_session: String, pub server: Option<String> }   // axel-links://diff?…

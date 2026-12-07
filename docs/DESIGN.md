@@ -895,8 +895,11 @@ paths, and only regular files that stay under the root after resolving symlinks 
 list is read on a worker thread and reused for five seconds. A new listing goes on screen only at
 the next draw, keeping the picked file picked, so a key always acts on the rows the owner saw. A change of recipient drops the list and any
 listing in flight. A host from before `Workspace` turns the search off for its session, and Ctrl+G
-says to restart it. Remote recipients have no file search yet: that needs a host-side lookup
-(a follow-up, like the web composer's picker).
+says to restart it. Remote recipients have no file search yet: that needs a host-side lookup.
+The web composer has the same picker, with the same keys (issue #47). Its server looks files up
+for the session a send would reach (a leading `@name`, else the pinned recipient) and binds each
+pick to that session: a pick is refused once the draft goes to another session, and the typed word
+stays in the draft until the attachment is taken.
 
 **Images from the clipboard.** Ctrl+V in the terminal composer reads the system clipboard,
 since a bracketed paste carries only text. It uses the platform's own tool, so Axel takes no

@@ -31,18 +31,87 @@ use crate::mention::MAX_ROWS;
 use crate::util::fuzzy_score;
 
 /// The most paths read from one listing.
-pub(crate) const CAP: usize = 50_000;
+pub const CAP: usize = 50_000;
 /// How long a listing is reused before it is read again.
 const REFRESH: Duration = Duration::from_secs(5);
 /// The most matches kept for the list.
-const MAX_SHOWN: usize = 200;
+pub const MAX_SHOWN: usize = 200;
 
 /// The files under one root, relative to it.
 #[derive(Debug, Default)]
-struct Listing {
+pub struct Listing {
     root: PathBuf,
     files: Vec<String>,
     lower: Vec<String>,
+}
+
+impl Listing {
+    /// The files under `dir` (resolved first), listed as for a recipient's
+    /// launch directory; empty when `dir` can't be resolved.
+    pub fn of(dir: &Path) -> Listing {
+        list(dir).unwrap_or_default()
+    }
+
+    /// The canonical directory the files are listed under.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// How many files were listed.
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// Root-relative files matching `word`, best first, at most [`MAX_SHOWN`]:
+    /// the ranking of Ctrl+G and of Tab on a path-shaped word.
+    pub fn matches(&self, word: &str) -> Vec<&str> {
+        matches(self, word).into_iter().map(|i| self.files[i].as_str()).collect()
+    }
+
+    /// The canonical absolute path of the listed file `rel`, when it is still
+    /// a regular file under the root once symlinks are resolved.
+    pub fn resolve(&self, rel: &str) -> Option<PathBuf> {
+        if !self.files.iter().any(|f| f == rel) {
+            return None;
+        }
+        resolve(&self.root, rel)
+    }
+}
+
+/// What asking a recipient's host for its files found.
+#[derive(Debug)]
+pub enum Lookup {
+    Listed(Listing),
+    /// The host does not answer `Workspace` (built before it).
+    Unsupported,
+    /// The host did not answer: try again later.
+    Unreachable,
+}
+
+/// The socket of `session_id`'s host, when it is a live, managed, unpaused
+/// session whose files can be asked for. Whether it runs on this machine is
+/// the caller's to check (`LiveSession::host`).
+pub fn workspace_socket(store: &Store, session_id: &str) -> Option<PathBuf> {
+    store
+        .get_session(session_id)
+        .ok()
+        .flatten()
+        .filter(|s| s.ended_at.is_none() && s.runtime == SessionRuntime::Managed && s.state != SessionState::Paused)
+        .and_then(|s| s.socket_path)
+}
+
+/// Ask the host at `socket` for its launch directory and list the files
+/// under it. Blocks: run it off any UI thread.
+pub fn list_workspace(socket: &Path) -> Lookup {
+    match socket::send(socket, &socket::Command::Workspace) {
+        Ok(Reply::Workspace { cwd }) => Lookup::Listed(list(&cwd).unwrap_or_default()),
+        Err(_) => Lookup::Unreachable,
+        Ok(_) => Lookup::Unsupported,
+    }
 }
 
 /// What a listing worker found.
@@ -142,24 +211,18 @@ impl FileMenu {
             return;
         }
         self.refresh_after = Some(now + REFRESH);
-        let Some(path) = store
-            .get_session(id)
-            .ok()
-            .flatten()
-            .filter(|s| s.ended_at.is_none() && s.runtime == SessionRuntime::Managed && s.state != SessionState::Paused)
-            .and_then(|s| s.socket_path)
-        else {
+        let Some(path) = workspace_socket(store, id) else {
             self.take_listing(Arc::default());
             return;
         };
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         std::thread::spawn(move || {
-            let found = match socket::send(&path, &socket::Command::Workspace) {
-                Ok(Reply::Workspace { cwd }) => Found::Listed(list(&cwd).unwrap_or_default()),
+            let found = match list_workspace(&path) {
+                Lookup::Listed(listing) => Found::Listed(listing),
                 // Unreachable for now: try again later.
-                Err(_) => Found::Listed(Listing::default()),
-                Ok(_) => Found::Unsupported,
+                Lookup::Unreachable => Found::Listed(Listing::default()),
+                Lookup::Unsupported => Found::Unsupported,
             };
             let _ = tx.send(found);
         });
@@ -336,7 +399,7 @@ impl FileMenu {
 
 /// A word that looks like a path: `./`, `../` or `~/` first, or a `/` after
 /// its first character (a leading `/` alone is a slash command).
-fn path_shaped(word: &str) -> bool {
+pub fn path_shaped(word: &str) -> bool {
     word.starts_with("./") || word.starts_with("../") || word.starts_with("~/") || word.char_indices().any(|(i, c)| c == '/' && i > 0)
 }
 

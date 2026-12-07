@@ -15,6 +15,7 @@
 mod assets;
 mod attachments;
 mod controls;
+mod files;
 mod guard;
 mod server;
 mod terminal;
@@ -210,6 +211,8 @@ struct ThreadBackend {
     updates: Option<Mutex<UpdateState>>,
     /// The staged images the page's draft may hold, kept alive for `axel gc`.
     held: Mutex<attachments::DraftHold>,
+    /// The draft recipient's workspace listing, reused for a few seconds.
+    files: files::Files,
 }
 
 struct UpdateState {
@@ -276,7 +279,7 @@ impl ThreadBackend {
         let owner_pk = ctx.owner()?.public().to_base58();
         let reader = axel_store::Store::open_default().context(t!("opening ~/.axel/axel.db"))?;
         let updates = (view == Pane::Composer).then(|| Mutex::new(UpdateState { receiver: axel_tui::start_update_check(), hint: None }));
-        Ok(ThreadBackend { thread_id: thread.id, view, owner_pk, reader: Mutex::new(reader), updates, held: Mutex::default() })
+        Ok(ThreadBackend { thread_id: thread.id, view, owner_pk, reader: Mutex::new(reader), updates, held: Mutex::default(), files: files::Files::default() })
     }
 
     fn send(&self, ctx: &Ctx, body: &Value) -> Result<Value> {
@@ -347,6 +350,48 @@ impl ThreadBackend {
         Ok(json!({ "mode": mode.as_str() }))
     }
 
+    /// Whose workspace the draft in `body` (`text`, `target`, as `/api/send`
+    /// gets them) searches: the session a send would reach, when it is a live
+    /// managed one on this machine.
+    fn file_recipient(&self, ctx: &Ctx, body: &Value) -> Result<files::Recipient> {
+        let data = axel_tui::load_thread_data(&ctx.store, &self.owner_pk, &self.thread_id)?;
+        let text = body["text"].as_str().map(str::trim).unwrap_or_default();
+        let dispatch = message_dispatch(&ctx.store, &data, text, body.get("target"))?;
+        Ok(files::recipient(&dispatch, &data))
+    }
+
+    fn listing(&self, ctx: &Ctx, recipient: &files::Recipient) -> Option<files::Found> {
+        let files::Recipient::Local(id) = recipient else { return None };
+        let socket = axel_tui::files::workspace_socket(&ctx.store, id);
+        Some(self.files.listing(id, socket, axel_tui::files::list_workspace))
+    }
+
+    /// `/api/files`: the recipient's files matching the word at the cursor.
+    fn find_files(&self, ctx: &Ctx, body: &Value) -> Result<Value> {
+        let word = files::word(body)?;
+        let recipient = self.file_recipient(ctx, body)?;
+        let found = self.listing(ctx, &recipient);
+        Ok(files::reply(&recipient, found, word))
+    }
+
+    /// `/api/attach {file, session_id, text, target}`: a picked workspace
+    /// file, while the session whose listing offered it still receives the draft.
+    fn attach_pick(&self, ctx: &Ctx, body: &Value, file: &str, offered_by: &str) -> Result<Value> {
+        let recipient = self.file_recipient(ctx, body)?;
+        let listing = match self.listing(ctx, &recipient) {
+            Some(files::Found::Listed(listing)) => listing,
+            Some(files::Found::NeedsRestart) => bail!("{}", t!("this agent's host predates file search; restart its session")),
+            None => Arc::default(),
+        };
+        let path = files::resolve_pick(&recipient, offered_by, &listing, file)?;
+        let note = files::inline_note(&path);
+        let mut reply = attachments::attach_found(path)?;
+        if let Some(note) = note {
+            reply["note"] = json!(note);
+        }
+        Ok(reply)
+    }
+
     /// A session of this thread named by the page, which may not reach others.
     fn own_session(&self, ctx: &Ctx, body: &Value) -> Result<String> {
         let id = body["session_id"].as_str().context(t!("which session?"))?;
@@ -399,8 +444,12 @@ impl server::Backend for ThreadBackend {
         let ctx = Ctx::open()?;
         match action {
             Action::Send => self.send(&ctx, body),
+            Action::Files => self.find_files(&ctx, body),
             Action::Attach => {
-                let reply = attachments::attach(body)?;
+                let reply = match files::pick(body)? {
+                    Some((file, session_id)) => self.attach_pick(&ctx, body, file, session_id)?,
+                    None => attachments::attach(body)?,
+                };
                 if let Ok(mut held) = self.held.lock() {
                     held.attached(&reply);
                 }

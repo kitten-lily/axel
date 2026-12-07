@@ -14,7 +14,7 @@ pub mod attach;
 mod clipboard;
 mod compose;
 mod completion;
-mod files;
+pub mod files;
 mod slash;
 mod stream;
 mod updates;

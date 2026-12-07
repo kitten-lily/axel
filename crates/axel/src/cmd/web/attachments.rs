@@ -22,9 +22,19 @@ pub fn attach(body: &Value) -> Result<Value> {
     } else {
         vec![upload(body)?]
     };
-    Ok(json!({ "attachments": paths.iter().map(|p| json!({
+    Ok(reply(&paths))
+}
+
+/// Attach a file the server found itself (a workspace pick): checked as a
+/// dropped path is.
+pub fn attach_found(path: PathBuf) -> Result<Value> {
+    Ok(reply(&validate(vec![path])?))
+}
+
+fn reply(paths: &[PathBuf]) -> Value {
+    json!({ "attachments": paths.iter().map(|p| json!({
         "path": p, "name": p.file_name().map(|n| n.to_string_lossy()),
-    })).collect::<Vec<_>>() }))
+    })).collect::<Vec<_>>() })
 }
 
 pub fn from_message(body: &Value) -> Result<Vec<PathBuf>> {
