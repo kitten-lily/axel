@@ -403,7 +403,8 @@ function setupAttachments() {
 // (picking at once when one file fits). ↑↓ or Ctrl+P/N move, Tab or Enter
 // attach, Esc hides. The server lists the workspace of the session a send
 // would reach and binds a pick to it; a recipient change closes the list.
-const fileList = { open: false, at: 0, rows: [], selected: 0, session: null, estimate: null, seq: 0, state: "searching" };
+// `rowsFor` is the draft the rows were looked up for: they are only picked from while it is the draft.
+const fileList = { open: false, at: 0, rows: [], rowsFor: null, selected: 0, session: null, estimate: null, seq: 0, state: "searching" };
 
 // The whitespace-delimited word around the caret, as `TextInput::word_at_cursor`:
 // where it starts and ends, and the part before the caret.
@@ -435,10 +436,16 @@ function recipientEstimate() {
   return thread ? target(input.value)?.session?.id ?? null : null;
 }
 
+// Whether the rows on screen were looked up for the draft as it is now.
+function filesCurrent() {
+  return fileList.rowsFor !== null && fileList.rowsFor === input.value;
+}
+
 function closeFiles() {
   fileList.open = false;
   fileList.seq += 1;
   fileList.rows = [];
+  fileList.rowsFor = null;
   renderFiles();
 }
 
@@ -460,6 +467,7 @@ function openFiles(tab) {
   fileList.at = wordAtCaret().start;
   fileList.selected = 0;
   fileList.rows = [];
+  fileList.rowsFor = null;
   fileList.session = null;
   fileList.estimate = recipientEstimate();
   fileList.state = "searching";
@@ -481,7 +489,7 @@ async function queryFiles(tab = false) {
     if (seq === fileList.seq) { closeFiles(); setStatus(e.message, true); }
     return;
   }
-  if (seq !== fileList.seq || !fileList.open || wordAtCaret().start !== start) return;
+  if (seq !== fileList.seq || !fileList.open || wordAtCaret().start !== start || input.value !== asked) return;
   if (reply.state !== "ok") {
     closeFiles();
     setStatus(reply.error || "file search is off here", true);
@@ -490,12 +498,11 @@ async function queryFiles(tab = false) {
   const picked = fileList.session === reply.session_id ? fileList.rows[fileList.selected] : undefined;
   fileList.session = reply.session_id;
   fileList.rows = reply.files || [];
+  fileList.rowsFor = asked;
   fileList.state = "listed";
   fileList.selected = Math.max(0, fileList.rows.indexOf(picked));
   renderFiles();
   if (!tab) return;
-  // Only when the draft is still what was asked about.
-  if (input.value !== asked || wordAtCaret().word !== word) return;
   if (fileList.rows.length === 1) await pickFile(0);
   else if (!fileList.rows.length) closeFiles();
 }
@@ -506,6 +513,8 @@ async function pickFile(i) {
   const file = fileList.rows[i];
   if (file === undefined) return;
   if (busy || attaching) { setStatus("wait for the current send or attachment", true); return; }
+  // Rows from a lookup for an older draft wait for the current one.
+  if (!filesCurrent()) return;
   const { start, end } = wordAtCaret();
   if (start !== fileList.at) { closeFiles(); return; }
   const before = input.value;
@@ -572,6 +581,7 @@ function fileKey(e) {
     pickFile(fileList.selected);
     return true;
   }
+  // While a lookup for the current draft is out, Enter waits rather than send or pick an old row.
   if (e.key === "Enter" && plain && !e.shiftKey && fileList.rows.length) {
     e.preventDefault();
     pickFile(fileList.selected);
@@ -584,7 +594,8 @@ function fileKey(e) {
 // the caret left it or the draft now goes to someone else.
 function followFiles(edited) {
   if (!fileList.open) return;
-  if (wordAtCaret().start !== fileList.at || recipientEstimate() !== fileList.estimate) { closeFiles(); return; }
+  const { start, word } = wordAtCaret();
+  if (start !== fileList.at || !fileSearchable(word) || recipientEstimate() !== fileList.estimate) { closeFiles(); return; }
   if (edited) queryFiles(false);
 }
 
@@ -744,7 +755,8 @@ function setupComposer() {
     followFiles(true);
   });
   input.addEventListener("keydown", (e) => {
-    if (fileKey(e)) return;
+    // A visible mention list keeps its keys.
+    if ($("suggest").hidden && fileKey(e)) return;
     const box = $("suggest");
     if (!box.hidden) {
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {

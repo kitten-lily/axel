@@ -129,7 +129,11 @@ test("the file picker looks files up, binds a pick to its session and keeps the 
         classList: { toggle() {}, add() {}, remove() {} },
         handlers: {},
         addEventListener(event, handler) { this.handlers[event] = handler; },
-        querySelector() { return null; },
+        // The mention list's highlighted row, for Enter to complete.
+        querySelector(selector) {
+          const name = /class="on[^"]*" data-name="([^"]*)"/.exec(this.innerHTML);
+          return selector === ".on" && name ? { dataset: { name: name[1] } } : null;
+        },
         focus() {},
       });
     }
@@ -145,7 +149,7 @@ test("the file picker looks files up, binds a pick to its session and keeps the 
     EventSource: class {},
     async fetch(url, options) {
       if (url === "/api/thread") {
-        return reply({ implicit_target: atlas, agents: [], known_agents: [], live: [{ agent: "Atlas", id: "A", managed: true, mode: "plan" }] });
+        return reply({ implicit_target: atlas, agents: [], known_agents: [{ name: "Nova" }], live: [{ agent: "Atlas", id: "A", managed: true, mode: "plan" }] });
       }
       if (url === "/api/draft") return reply({ generation: 1 });
       const body = JSON.parse(options.body);
@@ -247,6 +251,35 @@ test("the file picker looks files up, binds a pick to its session and keeps the 
   key("Escape");
   assert.equal(files.hidden, true);
   assert.ok(!posted.some((p) => p.url === "/api/cancel"));
+  await answer({ state: "ok", session_id: "A", files: ["late.rs"], more: false });
+  assert.equal(files.hidden, true, "a reply after Esc stays hidden");
+  // Rows from before an edit can't be picked until the lookup for the edit answers.
+  type("main");
+  key("g", { ctrlKey: true });
+  await answer({ state: "ok", session_id: "A", files: ["main.rs"], more: false });
+  type("mainx");
+  const before = posted.filter((p) => p.url === "/api/attach").length;
+  assert.equal(key("Enter").prevented, true, "Enter neither sends nor picks");
+  assert.equal(key("Tab").prevented, true);
+  assert.equal(posted.filter((p) => p.url === "/api/attach").length, before);
+  assert.ok(!posted.some((p) => p.url === "/api/send"));
+  assert.equal(input.value, "mainx");
+  await answer({ state: "ok", session_id: "A", files: [], more: false });
+  assert.match(files.innerHTML, /no matching files/);
+  key("Escape");
+
+  // A word that turns into a mention closes the list; the mention list keeps its keys.
+  type("");
+  key("g", { ctrlKey: true });
+  await answer({ state: "ok", session_id: "A", files: ["notes.md"], more: false });
+  assert.equal(files.hidden, false);
+  type("@N");
+  assert.equal(files.hidden, true, "an @word is not looked up");
+  assert.equal(element("suggest").hidden, false);
+  key("Enter");
+  assert.equal(input.value, "@Nova ");
+  assert.equal(posted.filter((p) => p.url === "/api/attach").length, before);
+
   // `@names` and slash commands are not looked up.
   for (const word of ["@Nov", "/compact"]) {
     type(word);
