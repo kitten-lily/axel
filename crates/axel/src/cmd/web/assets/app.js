@@ -403,8 +403,9 @@ function setupAttachments() {
 // (picking at once when one file fits). ↑↓ or Ctrl+P/N move, Tab or Enter
 // attach, Esc hides. The server lists the workspace of the session a send
 // would reach and binds a pick to it; a recipient change closes the list.
-// `rowsFor` is the draft the rows were looked up for: they are only picked from while it is the draft.
-const fileList = { open: false, at: 0, rows: [], rowsFor: null, selected: 0, session: null, estimate: null, seq: 0, state: "searching" };
+// `rowsFor` is the draft and caret the rows were looked up for (`draftKey`): they are only picked
+// from while that is still the draft and caret. `asked` is the same for the newest lookup.
+const fileList = { open: false, at: 0, rows: [], rowsFor: null, asked: null, selected: 0, session: null, estimate: null, seq: 0, state: "searching" };
 
 // The whitespace-delimited word around the caret, as `TextInput::word_at_cursor`:
 // where it starts and ends, and the part before the caret.
@@ -436,9 +437,14 @@ function recipientEstimate() {
   return thread ? target(input.value)?.session?.id ?? null : null;
 }
 
-// Whether the rows on screen were looked up for the draft as it is now.
+// The draft and the caret in it: what a lookup's word comes from.
+function draftKey() {
+  return `${input.selectionStart ?? input.value.length}:${input.value}`;
+}
+
+// Whether the rows on screen were looked up for the draft and caret as they are now.
 function filesCurrent() {
-  return fileList.rowsFor !== null && fileList.rowsFor === input.value;
+  return fileList.rowsFor !== null && fileList.rowsFor === draftKey();
 }
 
 function closeFiles() {
@@ -446,6 +452,7 @@ function closeFiles() {
   fileList.seq += 1;
   fileList.rows = [];
   fileList.rowsFor = null;
+  fileList.asked = null;
   renderFiles();
 }
 
@@ -480,7 +487,8 @@ function openFiles(tab) {
 async function queryFiles(tab = false) {
   const seq = ++fileList.seq;
   const { start, word } = wordAtCaret();
-  const asked = input.value;
+  const asked = draftKey();
+  fileList.asked = asked;
   updateDraftPin();
   let reply;
   try {
@@ -489,7 +497,7 @@ async function queryFiles(tab = false) {
     if (seq === fileList.seq) { closeFiles(); setStatus(e.message, true); }
     return;
   }
-  if (seq !== fileList.seq || !fileList.open || wordAtCaret().start !== start || input.value !== asked) return;
+  if (seq !== fileList.seq || !fileList.open || wordAtCaret().start !== start || draftKey() !== asked) return;
   if (reply.state !== "ok") {
     closeFiles();
     setStatus(reply.error || "file search is off here", true);
@@ -581,8 +589,9 @@ function fileKey(e) {
     pickFile(fileList.selected);
     return true;
   }
-  // While a lookup for the current draft is out, Enter waits rather than send or pick an old row.
-  if (e.key === "Enter" && plain && !e.shiftKey && fileList.rows.length) {
+  // Enter is the list's while it is open: it picks only rows looked up for the
+  // current draft, and never sends what is being looked up.
+  if (e.key === "Enter" && plain && !e.shiftKey) {
     e.preventDefault();
     pickFile(fileList.selected);
     return true;
@@ -596,7 +605,8 @@ function followFiles(edited) {
   if (!fileList.open) return;
   const { start, word } = wordAtCaret();
   if (start !== fileList.at || !fileSearchable(word) || recipientEstimate() !== fileList.estimate) { closeFiles(); return; }
-  if (edited) queryFiles(false);
+  // An edit, or the caret moved within the word: look the new prefix up.
+  if (edited || draftKey() !== fileList.asked) queryFiles(false);
 }
 
 function setupFiles() {

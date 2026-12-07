@@ -268,6 +268,35 @@ test("the file picker looks files up, binds a pick to its session and keeps the 
   assert.match(files.innerHTML, /no matching files/);
   key("Escape");
 
+  // A caret moved within the word while a Tab lookup is out: the old single match is not
+  // picked, and the new prefix is looked up instead.
+  type("./src/ma");
+  key("Tab");
+  input.selectionStart = input.selectionEnd = "./src/m".length;
+  input.handlers.keyup({ key: "ArrowLeft" });
+  assert.equal(posted.at(-1).body.word, "./src/m", "the prefix at the caret is looked up again");
+  await answer({ state: "ok", session_id: "A", files: ["src/main.rs"], more: false });
+  await answer({ state: "ok", session_id: "A", files: ["src/main.rs", "src/mod.rs"], more: false });
+  assert.equal(posted.filter((p) => p.url === "/api/attach").length, before, "no pick for the prefix the caret left");
+  assert.equal(input.value, "./src/ma");
+  assert.match(files.innerHTML, /src\/mod\.rs/);
+  // The rows are for this caret; moving it again makes them wait.
+  input.selectionStart = input.selectionEnd = "./src/".length;
+  assert.equal(key("Enter").prevented, true);
+  assert.equal(posted.filter((p) => p.url === "/api/attach").length, before);
+  pending.splice(0);
+  key("Escape");
+
+  // Enter while the first lookup is out neither sends nor picks.
+  type("draft q");
+  key("g", { ctrlKey: true });
+  assert.match(files.innerHTML, /searching files/);
+  assert.equal(key("Enter").prevented, true);
+  assert.ok(!posted.some((p) => p.url === "/api/send"), "the unfinished draft is not sent");
+  await answer({ state: "ok", session_id: "A", files: ["q.rs"], more: false });
+  assert.equal(input.value, "draft q");
+  key("Escape");
+
   // A word that turns into a mention closes the list; the mention list keeps its keys.
   type("");
   key("g", { ctrlKey: true });
