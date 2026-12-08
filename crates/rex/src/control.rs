@@ -97,8 +97,8 @@ pub struct Control {
     events_dropped: u64,
     reconnect_token: Option<String>,
     client_id: Option<String>,
-    /// Requests sent without waiting, by id: their method, for errors.
-    sent: std::collections::HashMap<String, String>,
+    /// Requests sent without waiting and still awaited.
+    sent: Sent,
 }
 
 impl Control {
@@ -114,7 +114,7 @@ impl Control {
         request.headers_mut().insert("Sec-WebSocket-Protocol", protocol);
         let (socket, _) = tungstenite::client(request, stream).map_err(|e| connection(format!("handshake: {e}")))?;
         socket.get_ref().set_read_timeout(Some(READ_POLL)).map_err(|e| connection(e.to_string()))?;
-        let mut control = Control { socket, request_id_next: 1, events: VecDeque::new(), events_dropped: 0, reconnect_token: None, client_id: None, sent: std::collections::HashMap::new() };
+        let mut control = Control { socket, request_id_next: 1, events: VecDeque::new(), events_dropped: 0, reconnect_token: None, client_id: None, sent: Sent::default() };
         control.hello(info, reconnect_token)?;
         Ok(control)
     }
@@ -183,7 +183,7 @@ impl Control {
         let id = self.request_id_next.to_string();
         self.request_id_next += 1;
         self.send(json!({"type": "request", "id": id, "method": method, "payload": payload}).to_string())?;
-        self.sent.insert(id.clone(), method.to_string());
+        self.sent.track(&id, method);
         Ok(id)
     }
 
@@ -194,18 +194,26 @@ impl Control {
             return Ok(Some(Incoming::Event(parse_event(&message))));
         }
         let deadline = Instant::now() + wait;
-        let sent = self.sent.keys().cloned().collect::<std::collections::HashSet<_>>();
-        let found = self.read_until(deadline, |m| m["type"] == "event" || (m["type"] == "response" && m["id"].as_str().is_some_and(|id| sent.contains(id))));
-        match found {
-            Ok(message) if message["type"] == "event" => Ok(Some(Incoming::Event(parse_event(&message)))),
-            Ok(message) => {
-                let id = message["id"].as_str().unwrap_or_default().to_string();
-                let method = self.sent.remove(&id).unwrap_or_default();
-                Ok(Some(Incoming::Response { outcome: response_outcome(&method, &message), id }))
+        loop {
+            match self.read_until(deadline, |m| m["type"] == "event" || m["type"] == "response") {
+                Ok(message) if message["type"] == "event" => return Ok(Some(Incoming::Event(parse_event(&message)))),
+                Ok(message) => {
+                    let id = message["id"].as_str().unwrap_or_default().to_string();
+                    // An answer nobody awaits (abandoned, or another call's) is dropped.
+                    if let Some(method) = self.sent.answered(&id) {
+                        return Ok(Some(Incoming::Response { outcome: response_outcome(&method, &message), id }));
+                    }
+                }
+                Err(Error::Timeout) => return Ok(None),
+                Err(error) => return Err(error),
             }
-            Err(Error::Timeout) => Ok(None),
-            Err(error) => Err(error),
         }
+    }
+
+    /// Stop awaiting a [`Control::send_request`]: its answer, if it ever
+    /// comes, is dropped.
+    pub fn abandon(&mut self, id: &str) {
+        self.sent.abandon(id);
     }
 
     /// Offer `actions` to other clients, replacing any offered before.
@@ -257,7 +265,7 @@ impl Control {
                 && let Some(id) = message["id"].as_str()
             {
                 // A sent request's answer nobody waited for: forget it.
-                self.sent.remove(id);
+                self.sent.abandon(id);
             }
             if message["type"] == "event" {
                 if self.events.len() == EVENTS_QUEUED_MAX {
@@ -286,6 +294,29 @@ impl Control {
 
     fn send(&mut self, text: String) -> Result<(), Error> {
         self.socket.send(Message::text(text)).map_err(|e| connection(format!("send: {e}")))
+    }
+}
+
+/// Requests sent with [`Control::send_request`] and still awaited, by id:
+/// their method, for errors.
+#[derive(Debug, Default)]
+struct Sent(std::collections::HashMap<String, String>);
+
+impl Sent {
+    fn track(&mut self, id: &str, method: &str) {
+        self.0.insert(id.to_string(), method.to_string());
+    }
+    /// The method of an awaited request that was answered; `None` when it
+    /// wasn't awaited, so the answer is dropped.
+    fn answered(&mut self, id: &str) -> Option<String> {
+        self.0.remove(id)
+    }
+    fn abandon(&mut self, id: &str) {
+        self.0.remove(id);
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.len()
     }
 }
 
@@ -408,6 +439,21 @@ mod tests {
             assert_eq!(default_socket(Some("/home/me".into()), None, 1000).unwrap(), PathBuf::from("/run/user/1000/rex/server.sock"));
             assert_eq!(default_socket(None, Some("".into()), 1000).unwrap(), PathBuf::from("/run/user/1000/rex/server.sock"));
         }
+    }
+
+    #[test]
+    fn abandoned_requests_leave_nothing_awaited_and_late_answers_are_dropped() {
+        let mut sent = Sent::default();
+        for n in 0..1_000 {
+            let id = n.to_string();
+            sent.track(&id, "client.perform");
+            sent.abandon(&id); // Its wait timed out.
+        }
+        assert_eq!(sent.len(), 0, "repeated unanswered requests pile nothing up");
+        assert_eq!(sent.answered("7"), None, "a late answer is ignored");
+        sent.track("1001", "client.reply");
+        assert_eq!(sent.answered("1001").as_deref(), Some("client.reply"));
+        assert_eq!(sent.len(), 0);
     }
 
     #[test]

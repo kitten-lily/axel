@@ -311,6 +311,8 @@ pub trait Wire {
     fn client_id(&self) -> Option<String>;
     fn send_request(&mut self, method: &str, payload: Value) -> Result<String, axel_rex::Error>;
     fn next_message(&mut self, wait: Duration) -> Result<Option<Incoming>, axel_rex::Error>;
+    /// Stop awaiting a request's answer.
+    fn abandon(&mut self, id: &str);
 }
 
 impl Wire for Control {
@@ -322,6 +324,9 @@ impl Wire for Control {
     }
     fn next_message(&mut self, wait: Duration) -> Result<Option<Incoming>, axel_rex::Error> {
         Control::next_message(self, wait)
+    }
+    fn abandon(&mut self, id: &str) {
+        Control::abandon(self, id);
     }
 }
 
@@ -395,6 +400,16 @@ struct WireTransport<'a> {
 impl WireTransport<'_> {
     fn request(&mut self, method: &str, payload: Value) -> Result<Value, axel_rex::Error> {
         let id = self.wire.send_request(method, payload)?;
+        let answer = self.await_answer(&id);
+        if answer.is_err() {
+            // Given up on, or the connection failed: a late answer is dropped.
+            // (One answered with an error is no longer awaited anyway.)
+            self.wire.abandon(&id);
+        }
+        answer
+    }
+
+    fn await_answer(&mut self, id: &str) -> Result<Value, axel_rex::Error> {
         let deadline = Instant::now() + self.wait;
         loop {
             self.clicks.answer_ready(self.wire)?;
@@ -1067,6 +1082,7 @@ mod tests {
         sent: Vec<(String, Value)>,
         incoming: std::collections::VecDeque<Incoming>,
         clicked: bool,
+        abandoned: Vec<String>,
     }
 
     impl Wire for StalledWire {
@@ -1108,6 +1124,9 @@ mod tests {
             std::thread::sleep(wait);
             Ok(None)
         }
+        fn abandon(&mut self, id: &str) {
+            self.abandoned.push(id.to_string());
+        }
     }
 
     #[test]
@@ -1133,6 +1152,9 @@ mod tests {
         assert_eq!(replies.len(), 2, "{order:?}");
         assert_eq!(replies.iter().find(|(_, p)| p["call_id"] == "c1").unwrap().1["result"], target);
         assert_eq!(replies.iter().find(|(_, p)| p["call_id"] == "c2").unwrap().1["result"], Value::Null, "not shown");
+        // Every stalled put was given up on, so no answer stays awaited.
+        let puts: Vec<String> = wire.sent.iter().enumerate().filter(|(_, (m, _))| m == "client.perform").map(|(i, _)| (i + 1).to_string()).collect();
+        assert_eq!(wire.abandoned, puts);
         // Both answered during the first stalled put, before the second Rex Rune's.
         let second_put = order.iter().enumerate().filter(|(_, m)| *m == "client.perform").nth(1).unwrap().0;
         assert!(order.iter().position(|m| m == "reply c1").unwrap() < second_put, "{order:?}");

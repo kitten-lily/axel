@@ -1520,16 +1520,18 @@ impl Publisher {
 //   blocking the connection: while one waits (up to 5 s) for its answer, clicks that arrive start
 //   their worker at once and ready answers go out (client.reply, not waited on). So neither a slow
 //   Rex Rune nor a slow click holds the other up.
-pub trait Wire { fn client_id(&self) -> Option<String>; fn send_request(..) -> Result<String, Error>; fn next_message(&mut self, wait: Duration) -> Result<Option<Incoming>, Error>; }   // impl for Control
+pub trait Wire { fn client_id(&self) -> Option<String>; fn send_request(..) -> Result<String, Error>; fn next_message(&mut self, wait: Duration) -> Result<Option<Incoming>, Error>; fn abandon(&mut self, id: &str); }   // impl for Control
 // axel-rex control
 pub struct ActionSpec { pub name: &'static str, pub title: String, pub description: String, pub args: Option<Value> }   // args: a JSON schema Rex checks before the request arrives
 impl Control {
     pub fn client_id(&self) -> Option<&str>;        // welcome.client.client_id
     pub fn send_request(&mut self, method: &str, payload: Value) -> Result<String, Error>;   // the request id; no wait
     pub fn next_message(&mut self, wait: Duration) -> Result<Option<Incoming>, Error>;   // queued events first
+    pub fn abandon(&mut self, id: &str);   // stop awaiting a sent request; its late answer is dropped
 }
 pub enum Incoming { Event(Event), Response { id: String, outcome: Result<Value, Error> } }
-//   An answer to a sent request that arrives during call() is dropped (and forgotten).
+//   Only awaited requests are kept, so abandoned ones pile nothing up. An answer nobody awaits (abandoned,
+//   or one arriving during call()) is dropped. WireTransport abandons every request that timed out or failed.
 pub fn socket_path(server: Option<&str>) -> Result<PathBuf, Error>;   // now public: the lock key's endpoint
 ```
 
