@@ -81,6 +81,14 @@ pub struct PerformRequest {
     pub requester: String,
 }
 
+/// What [`Control::next_message`] read: an event, or the answer to a
+/// request sent with [`Control::send_request`].
+#[derive(Debug)]
+pub enum Incoming {
+    Event(Event),
+    Response { id: String, outcome: Result<Value, Error> },
+}
+
 /// One open control connection.
 pub struct Control {
     socket: WebSocket<UnixStream>,
@@ -89,6 +97,8 @@ pub struct Control {
     events_dropped: u64,
     reconnect_token: Option<String>,
     client_id: Option<String>,
+    /// Requests sent without waiting, by id: their method, for errors.
+    sent: std::collections::HashMap<String, String>,
 }
 
 impl Control {
@@ -104,7 +114,7 @@ impl Control {
         request.headers_mut().insert("Sec-WebSocket-Protocol", protocol);
         let (socket, _) = tungstenite::client(request, stream).map_err(|e| connection(format!("handshake: {e}")))?;
         socket.get_ref().set_read_timeout(Some(READ_POLL)).map_err(|e| connection(e.to_string()))?;
-        let mut control = Control { socket, request_id_next: 1, events: VecDeque::new(), events_dropped: 0, reconnect_token: None, client_id: None };
+        let mut control = Control { socket, request_id_next: 1, events: VecDeque::new(), events_dropped: 0, reconnect_token: None, client_id: None, sent: std::collections::HashMap::new() };
         control.hello(info, reconnect_token)?;
         Ok(control)
     }
@@ -163,12 +173,39 @@ impl Control {
         self.send(json!({"type": "request", "id": id, "method": method, "payload": payload}).to_string())?;
         let deadline = Instant::now() + CALL_TIMEOUT;
         let response = self.read_until(deadline, |m| m["type"] == "response" && m["id"] == id.as_str())?;
-        if let Some(error) = response.get("error").filter(|e| !e.is_null()) {
-            let message = error["message"].as_str().unwrap_or("unknown error");
-            let code = error["code"].as_str().unwrap_or("internal");
-            return Err(Error::Rex { method: method.to_string(), stderr: format!("{code}: {message}") });
+        response_outcome(method, &response)
+    }
+
+    /// Send a request without waiting for its answer, which comes back from
+    /// [`Control::next_message`] under the returned id.
+    pub fn send_request(&mut self, method: &str, payload: Value) -> Result<String, Error> {
+        assert!(payload.is_object(), "{method}: a payload is a JSON object");
+        let id = self.request_id_next.to_string();
+        self.request_id_next += 1;
+        self.send(json!({"type": "request", "id": id, "method": method, "payload": payload}).to_string())?;
+        self.sent.insert(id.clone(), method.to_string());
+        Ok(id)
+    }
+
+    /// The next event, or answer to a [`Control::send_request`], waiting up
+    /// to `wait` for one.
+    pub fn next_message(&mut self, wait: Duration) -> Result<Option<Incoming>, Error> {
+        if let Some(message) = self.events.pop_front() {
+            return Ok(Some(Incoming::Event(parse_event(&message))));
         }
-        Ok(response.get("payload").cloned().unwrap_or(Value::Null))
+        let deadline = Instant::now() + wait;
+        let sent = self.sent.keys().cloned().collect::<std::collections::HashSet<_>>();
+        let found = self.read_until(deadline, |m| m["type"] == "event" || (m["type"] == "response" && m["id"].as_str().is_some_and(|id| sent.contains(id))));
+        match found {
+            Ok(message) if message["type"] == "event" => Ok(Some(Incoming::Event(parse_event(&message)))),
+            Ok(message) => {
+                let id = message["id"].as_str().unwrap_or_default().to_string();
+                let method = self.sent.remove(&id).unwrap_or_default();
+                Ok(Some(Incoming::Response { outcome: response_outcome(&method, &message), id }))
+            }
+            Err(Error::Timeout) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Offer `actions` to other clients, replacing any offered before.
@@ -216,6 +253,12 @@ impl Control {
             if matches(&message) {
                 return Ok(message);
             }
+            if message["type"] == "response"
+                && let Some(id) = message["id"].as_str()
+            {
+                // A sent request's answer nobody waited for: forget it.
+                self.sent.remove(id);
+            }
             if message["type"] == "event" {
                 if self.events.len() == EVENTS_QUEUED_MAX {
                     self.events.pop_front();
@@ -244,6 +287,16 @@ impl Control {
     fn send(&mut self, text: String) -> Result<(), Error> {
         self.socket.send(Message::text(text)).map_err(|e| connection(format!("send: {e}")))
     }
+}
+
+/// A response's payload, or its error as `{code}: {message}`.
+fn response_outcome(method: &str, response: &Value) -> Result<Value, Error> {
+    if let Some(error) = response.get("error").filter(|e| !e.is_null()) {
+        let message = error["message"].as_str().unwrap_or("unknown error");
+        let code = error["code"].as_str().unwrap_or("internal");
+        return Err(Error::Rex { method: method.to_string(), stderr: format!("{code}: {message}") });
+    }
+    Ok(response.get("payload").cloned().unwrap_or(Value::Null))
 }
 
 fn connection(message: String) -> Error {

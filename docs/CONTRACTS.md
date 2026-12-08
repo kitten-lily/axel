@@ -1489,7 +1489,9 @@ impl Publisher {
     pub fn tick(&mut self, t: &mut dyn Transport, wanted: &[Entry], refresh: bool);
     //   Withdraws first (displaced or gone), then puts what changed. A put that failed, was refused or
     //   timed out isn't recorded, so the next tick tries it again. On refresh (every 60 s, and the first
-    //   tick) it finds Rex Runes again and puts everything to each: leases are ttl_s 180. NotFound drops
+    //   tick) it finds Rex Runes again and marks every entry due for renewal on each (ttl_s 180); an
+    //   entry stays due until that Rex Rune acknowledges it, so a renewal cut short by a failure carries
+    //   on at the next tick, not the next refresh. NotFound drops
     //   a Rex Rune; Refused (Activity from programs is off) waits for the next refresh. A changed
     //   client_id (a reconnect without the retained identity) forgets everything and puts it all again;
     //   the old identity's entries stay until their lease ends.
@@ -1514,12 +1516,20 @@ impl Publisher {
 //   Clicks: a provider other than "axel" or a thread not in the current set answers null (and
 //   withdraws that id). Otherwise a worker thread runs activate::locate in the clicked session_id
 //   (wait 0) and answers {"target": {session_id, window_id, block_id?}}: an open composer's window and
-//   block, a pending tab's window, or the new tab's window. Puts, leases and replies never wait on it.
+//   block, a pending tab's window, or the new tab's window. Publication sends its requests without
+//   blocking the connection: while one waits (up to 5 s) for its answer, clicks that arrive start
+//   their worker at once and ready answers go out (client.reply, not waited on). So neither a slow
+//   Rex Rune nor a slow click holds the other up.
+pub trait Wire { fn client_id(&self) -> Option<String>; fn send_request(..) -> Result<String, Error>; fn next_message(&mut self, wait: Duration) -> Result<Option<Incoming>, Error>; }   // impl for Control
 // axel-rex control
 pub struct ActionSpec { pub name: &'static str, pub title: String, pub description: String, pub args: Option<Value> }   // args: a JSON schema Rex checks before the request arrives
 impl Control {
     pub fn client_id(&self) -> Option<&str>;        // welcome.client.client_id
+    pub fn send_request(&mut self, method: &str, payload: Value) -> Result<String, Error>;   // the request id; no wait
+    pub fn next_message(&mut self, wait: Duration) -> Result<Option<Incoming>, Error>;   // queued events first
 }
+pub enum Incoming { Event(Event), Response { id: String, outcome: Result<Value, Error> } }
+//   An answer to a sent request that arrives during call() is dropped (and forgotten).
 pub fn socket_path(server: Option<&str>) -> Result<PathBuf, Error>;   // now public: the lock key's endpoint
 ```
 

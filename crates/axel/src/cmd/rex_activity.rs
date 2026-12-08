@@ -17,15 +17,15 @@
 //! Session hosts and the dashboard start it ([`ensure_running`]); it exits
 //! after five minutes with nothing to publish.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use axel_i18n::t;
-use axel_rex::control::{ActionSpec, ClientInfo, Control, Event, PerformRequest};
+use axel_rex::control::{ActionSpec, ClientInfo, Control, Event, Incoming, PerformRequest};
 use axel_rex::osc::State;
 use axel_tui::ThreadActivity;
 use serde_json::{Value, json};
@@ -54,6 +54,9 @@ const IDLE_EXIT: Duration = Duration::from_secs(300);
 /// How long one put or withdraw may take before the Rex Rune is skipped
 /// until the next tick.
 const PERFORM_TIMEOUT_MS: u64 = 2_000;
+/// How long the publisher waits for Rex to answer one request: a perform's
+/// timeout, and room for Rex to say so.
+const REQUEST_WAIT: Duration = Duration::from_millis(PERFORM_TIMEOUT_MS + 3_000);
 /// How long one wait for an event lasts before the loop goes round.
 const EVENT_WAIT: Duration = Duration::from_millis(200);
 /// Reconnects, as the composer's link does them.
@@ -184,6 +187,9 @@ pub trait Transport {
 #[derive(Clone, Debug, Default)]
 struct Rune {
     held: BTreeMap<String, Entry>,
+    /// Entries a refresh renews and this Rex Rune hasn't acknowledged since:
+    /// put again each tick until it does, changed or not.
+    renew: BTreeSet<String>,
     /// Activity from programs is off there; tried again at the next refresh.
     refused: bool,
 }
@@ -223,11 +229,12 @@ impl Publisher {
             let rune = self.runes.get_mut(&id).expect("a listed rune");
             if refresh {
                 rune.refused = false;
+                rune.renew = wanted.iter().map(|e| e.id.clone()).collect();
             }
             if rune.refused {
                 continue;
             }
-            if let Err(PerformError::NotFound) = sync(t, &id, rune, wanted, refresh) {
+            if let Err(PerformError::NotFound) = sync(t, &id, rune, wanted) {
                 self.runes.remove(&id);
             }
         }
@@ -250,19 +257,22 @@ impl Publisher {
 }
 
 /// One Rex Rune brought to `wanted`. Stops at the first failure: a slow one
-/// costs one timeout a tick, not one per entry.
-fn sync(t: &mut dyn Transport, id: &str, rune: &mut Rune, wanted: &[Entry], renew: bool) -> Result<(), PerformError> {
+/// costs one timeout a tick, not one per entry. What it didn't get to stays
+/// changed or due for renewal, so the next tick carries on.
+fn sync(t: &mut dyn Transport, id: &str, rune: &mut Rune, wanted: &[Entry]) -> Result<(), PerformError> {
+    rune.renew.retain(|due| wanted.iter().any(|e| &e.id == due));
     let gone: Vec<String> = rune.held.keys().filter(|held| !wanted.iter().any(|e| &e.id == *held)).cloned().collect();
     for entry_id in gone {
         outcome(rune, t.perform(id, "client.activity.withdraw", json!({ "provider": PROVIDER, "id": entry_id })))?;
         rune.held.remove(&entry_id);
     }
     for entry in wanted {
-        if !renew && rune.held.get(&entry.id) == Some(entry) {
+        if !rune.renew.contains(&entry.id) && rune.held.get(&entry.id) == Some(entry) {
             continue;
         }
         outcome(rune, t.perform(id, "client.activity.put", entry.put_args()))?;
         rune.held.insert(entry.id.clone(), entry.clone());
+        rune.renew.remove(&entry.id);
     }
     Ok(())
 }
@@ -271,6 +281,7 @@ fn outcome(rune: &mut Rune, result: Result<(), PerformError>) -> Result<(), Perf
     if let Err(PerformError::Refused) = &result {
         // Turning the switch off dropped this host's entries.
         rune.held.clear();
+        rune.renew.clear();
         rune.refused = true;
     }
     result
@@ -294,31 +305,119 @@ fn wanted(store: &axel_store::Store, owner_pk: &str, blocks: &HashMap<String, St
     Ok(select(entries))
 }
 
-/// [`Transport`] over the publisher's control connection. Before each call it
-/// sends the answers to clicks that are ready, so they don't wait on a tick.
-struct ControlTransport<'a> {
-    control: &'a mut Control,
-    answers: &'a mpsc::Receiver<(String, Value)>,
+/// The publisher's connection, message by message: requests go out without
+/// waiting, and their answers come back between events.
+pub trait Wire {
+    fn client_id(&self) -> Option<String>;
+    fn send_request(&mut self, method: &str, payload: Value) -> Result<String, axel_rex::Error>;
+    fn next_message(&mut self, wait: Duration) -> Result<Option<Incoming>, axel_rex::Error>;
 }
 
-impl ControlTransport<'_> {
-    fn answer_ready(&mut self) -> Result<(), axel_rex::Error> {
-        while let Ok((call_id, result)) = self.answers.try_recv() {
-            self.control.reply(&call_id, Ok(result))?;
+impl Wire for Control {
+    fn client_id(&self) -> Option<String> {
+        Control::client_id(self).map(String::from)
+    }
+    fn send_request(&mut self, method: &str, payload: Value) -> Result<String, axel_rex::Error> {
+        Control::send_request(self, method, payload)
+    }
+    fn next_message(&mut self, wait: Duration) -> Result<Option<Incoming>, axel_rex::Error> {
+        Control::next_message(self, wait)
+    }
+}
+
+/// Answers a click with the tab to show: (Rex Rune's session, thread).
+type Activator = Arc<dyn Fn(Option<String>, String) -> Value + Send + Sync>;
+
+/// Clicks, taken as they arrive whatever else the connection waits on: each
+/// runs on a worker thread, and its answer goes out as soon as it is ready.
+struct Clicks {
+    /// The threads shown now: clicks on anything else are answered `null`.
+    shown: Vec<String>,
+    /// Conversation panes that closed, for the main loop.
+    closed: Vec<String>,
+    answers_out: mpsc::Sender<(String, Value)>,
+    answers_in: mpsc::Receiver<(String, Value)>,
+    activate: Activator,
+}
+
+impl Clicks {
+    fn new(activate: Activator) -> Clicks {
+        let (answers_out, answers_in) = mpsc::channel();
+        Clicks { shown: Vec::new(), closed: Vec::new(), answers_out, answers_in, activate }
+    }
+
+    /// Act on one event: start a click's worker, or note a closed block.
+    fn on_event(&mut self, wire: &mut dyn Wire, event: Event) -> Result<(), axel_rex::Error> {
+        match event {
+            Event::PerformRequested(request) => match click_target(&request, &self.shown) {
+                Some(thread_id) => {
+                    let (activate, answers) = (self.activate.clone(), self.answers_out.clone());
+                    std::thread::spawn(move || {
+                        let result = activate(request.session_id, thread_id);
+                        // The loop has gone only when the process is exiting.
+                        let _ = answers.send((request.call_id, result));
+                    });
+                }
+                // Gone or never ours: nothing to show, and the next tick
+                // withdraws it if it is still held.
+                None => reply(wire, &request.call_id, Value::Null)?,
+            },
+            Event::BlockClosed { block_id, .. } => self.closed.push(block_id),
+            Event::Other(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Send the answers that are ready.
+    fn answer_ready(&mut self, wire: &mut dyn Wire) -> Result<(), axel_rex::Error> {
+        while let Ok((call_id, result)) = self.answers_in.try_recv() {
+            reply(wire, &call_id, result)?;
         }
         Ok(())
     }
 }
 
-impl Transport for ControlTransport<'_> {
+/// Answer a click; its own answer isn't waited for.
+fn reply(wire: &mut dyn Wire, call_id: &str, result: Value) -> Result<(), axel_rex::Error> {
+    wire.send_request("client.reply", json!({ "call_id": call_id, "result": result })).map(drop)
+}
+
+/// [`Transport`] over the publisher's connection. While a request waits for
+/// its answer, clicks that arrive start at once and ready answers go out, so
+/// a slow Rex Rune never holds a click up.
+struct WireTransport<'a> {
+    wire: &'a mut dyn Wire,
+    clicks: &'a mut Clicks,
+    /// How long a request may wait for its answer.
+    wait: Duration,
+}
+
+impl WireTransport<'_> {
+    fn request(&mut self, method: &str, payload: Value) -> Result<Value, axel_rex::Error> {
+        let id = self.wire.send_request(method, payload)?;
+        let deadline = Instant::now() + self.wait;
+        loop {
+            self.clicks.answer_ready(self.wire)?;
+            match self.wire.next_message(EVENT_WAIT.min(self.wait))? {
+                Some(Incoming::Response { id: answered, outcome }) if answered == id => return outcome,
+                Some(Incoming::Event(event)) => self.clicks.on_event(self.wire, event)?,
+                Some(Incoming::Response { .. }) | None => {}
+            }
+            if Instant::now() >= deadline {
+                return Err(axel_rex::Error::Timeout);
+            }
+        }
+    }
+}
+
+impl Transport for WireTransport<'_> {
     fn client_id(&self) -> Option<String> {
-        self.control.client_id().map(String::from)
+        self.wire.client_id()
     }
 
     fn runes(&mut self) -> Result<Vec<String>> {
-        self.answer_ready()?;
         let me = self.client_id();
-        let listed = self.control.call("client.list", json!({}))?;
+        let listed = self.request("client.list", json!({}))?;
         let mut found = Vec::new();
         for client in listed.get("clients").and_then(Value::as_array).into_iter().flatten() {
             let Some(id) = client.get("client_id").and_then(Value::as_str) else { continue };
@@ -326,7 +425,7 @@ impl Transport for ControlTransport<'_> {
                 continue;
             }
             // One that can't be inspected now is looked at next refresh.
-            let Ok(inspect) = self.control.call("client.inspect", json!({ "client_id": id })) else { continue };
+            let Ok(inspect) = self.request("client.inspect", json!({ "client_id": id })) else { continue };
             let actions = inspect.get("actions").and_then(Value::as_array).into_iter().flatten();
             if actions.into_iter().any(|a| a.get("name").and_then(Value::as_str) == Some("client.activity.put")) {
                 found.push(id.to_string());
@@ -336,9 +435,8 @@ impl Transport for ControlTransport<'_> {
     }
 
     fn perform(&mut self, rune: &str, action: &str, args: Value) -> Result<(), PerformError> {
-        self.answer_ready().map_err(|e| PerformError::Other(e.to_string()))?;
         let payload = json!({ "client_id": rune, "action": action, "args": args, "timeout_ms": PERFORM_TIMEOUT_MS });
-        self.control.call("client.perform", payload).map(drop).map_err(|e| PerformError::of(&e))
+        self.request("client.perform", payload).map(drop).map_err(|e| PerformError::of(&e))
     }
 }
 
@@ -377,26 +475,19 @@ fn target(session_id: &str, located: &Located, rex: &axel_rex::Rex) -> Value {
     json!({ "target": target })
 }
 
-/// Answer a click on a worker thread: show the thread's view in the session
-/// Rex Rune shows, opening a tab when it has none. The window comes back as
-/// soon as it exists; the lock and its record keep later clicks on that tab.
-fn spawn_activation(server: Option<String>, request: PerformRequest, thread_id: String, answers: mpsc::Sender<(String, Value)>) {
-    std::thread::spawn(move || {
-        let Some(session) = request.session_id.clone() else {
-            let _ = answers.send((request.call_id, Value::Null));
-            return;
-        };
-        let rex = axel_rex::Rex::new(axel_rex::RexEnv { server, session: session.clone(), block: String::new() });
-        let result = match activate::locate(&RexViews { rex: &rex }, &activate::lock_dir(), &thread_id, Duration::ZERO) {
-            Ok(located) => target(&session, &located, &rex),
-            Err(error) => {
-                eprintln!("axel rex activity: opening {thread_id}: {error:#}");
-                Value::Null
-            }
-        };
-        // The main loop has gone only when the process is exiting.
-        let _ = answers.send((request.call_id, result));
-    });
+/// Answer a click: show the thread's view in the session Rex Rune shows,
+/// opening a tab when it has none. The window comes back as soon as it
+/// exists; the lock and its record keep later clicks on that tab.
+fn activation(server: Option<String>, session: Option<String>, thread_id: String) -> Value {
+    let Some(session) = session else { return Value::Null };
+    let rex = axel_rex::Rex::new(axel_rex::RexEnv { server, session: session.clone(), block: String::new() });
+    match activate::locate(&RexViews { rex: &rex }, &activate::lock_dir(), &thread_id, Duration::ZERO) {
+        Ok(located) => target(&session, &located, &rex),
+        Err(error) => {
+            eprintln!("axel rex activity: opening {thread_id}: {error:#}");
+            Value::Null
+        }
+    }
 }
 
 /// Each thread's conversation pane, from the composers attached anywhere on
@@ -550,8 +641,7 @@ struct Run {
     publisher: Publisher,
     panes: HashMap<String, String>,
     panes_in: mpsc::Receiver<HashMap<String, String>>,
-    answers_out: mpsc::Sender<(String, Value)>,
-    answers_in: mpsc::Receiver<(String, Value)>,
+    clicks: Clicks,
     wanted_mark: PathBuf,
     /// When there was last something to publish, or a starter asked for us.
     busy_at: Instant,
@@ -568,7 +658,10 @@ pub fn run(server: Option<String>) -> Result<()> {
     let owner_pk = ctx.owner()?.public().to_string();
     let (panes_out, panes_in) = mpsc::channel();
     spawn_lookup(server.clone(), panes_out);
-    let (answers_out, answers_in) = mpsc::channel();
+    let clicks = {
+        let server = server.clone();
+        Clicks::new(Arc::new(move |session, thread| activation(server.clone(), session, thread)))
+    };
     let mut run = Run {
         server,
         owner_pk,
@@ -576,8 +669,7 @@ pub fn run(server: Option<String>) -> Result<()> {
         publisher: Publisher::default(),
         panes: HashMap::new(),
         panes_in,
-        answers_out,
-        answers_in,
+        clicks,
         mark_seen: modified(&wanted_mark),
         wanted_mark,
         busy_at: Instant::now(),
@@ -630,27 +722,16 @@ fn serve_connected(run: &mut Run, info: &ClientInfo, token: &mut Option<String>)
     let mut next_tick = Instant::now();
     let mut next_refresh = Instant::now();
     loop {
-        match control.next_event(EVENT_WAIT)? {
-            Some(Event::PerformRequested(request)) => {
-                let thread = click_target(&request, &wanted_now);
-                match thread {
-                    Some(thread_id) => spawn_activation(run.server.clone(), request, thread_id, run.answers_out.clone()),
-                    // Gone or never ours: nothing to show, and the next tick
-                    // withdraws it if it is still held.
-                    None => control.reply(&request.call_id, Ok(Value::Null))?,
-                }
-            }
-            Some(Event::BlockClosed { block_id, .. }) => {
-                let before = run.panes.len();
-                run.panes.retain(|_, b| *b != block_id);
-                if run.panes.len() != before {
-                    next_tick = Instant::now();
-                }
-            }
-            Some(Event::Other(_)) | None => {}
+        if let Some(Incoming::Event(event)) = control.next_message(EVENT_WAIT)? {
+            run.clicks.on_event(&mut control, event)?;
         }
-        while let Ok((call_id, result)) = run.answers_in.try_recv() {
-            control.reply(&call_id, Ok(result))?;
+        run.clicks.answer_ready(&mut control)?;
+        let before = run.panes.len();
+        for block_id in run.clicks.closed.drain(..) {
+            run.panes.retain(|_, b| *b != block_id);
+        }
+        if run.panes.len() != before {
+            next_tick = Instant::now();
         }
         while let Ok(panes) = run.panes_in.try_recv() {
             run.panes = panes;
@@ -663,12 +744,13 @@ fn serve_connected(run: &mut Run, info: &ClientInfo, token: &mut Option<String>)
         // A failed read keeps what is published; the next tick reads again.
         if let Ok(found) = wanted(&run.store, &run.owner_pk, &run.panes, now) {
             wanted_now = found;
+            run.clicks.shown = wanted_now.iter().map(|e| e.id.clone()).collect();
         }
         let refresh = Instant::now() >= next_refresh;
         if refresh {
             next_refresh = Instant::now() + REFRESH;
         }
-        let mut transport = ControlTransport { control: &mut control, answers: &run.answers_in };
+        let mut transport = WireTransport { wire: &mut control, clicks: &mut run.clicks, wait: REQUEST_WAIT };
         run.publisher.tick(&mut transport, &wanted_now, refresh);
         let mark = modified(&run.wanted_mark);
         if !wanted_now.is_empty() || mark != run.mark_seen {
@@ -683,12 +765,12 @@ fn serve_connected(run: &mut Run, info: &ClientInfo, token: &mut Option<String>)
 }
 
 /// The thread a click asks for, when it is one this publisher shows now.
-fn click_target(request: &PerformRequest, wanted: &[Entry]) -> Option<String> {
+fn click_target(request: &PerformRequest, shown: &[String]) -> Option<String> {
     if request.action != ACTIVATE || request.args.get("provider").and_then(Value::as_str) != Some(PROVIDER) {
         return None;
     }
     let id = request.args.get("id").and_then(Value::as_str)?;
-    wanted.iter().any(|e| e.id == id).then(|| id.to_string())
+    shown.iter().any(|e| e == id).then(|| id.to_string())
 }
 
 #[cfg(test)]
@@ -888,6 +970,24 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_renewal_is_retried_next_tick_with_the_entries_after_it() {
+        let mut fake = Fake::new(&["rune:a"]);
+        let mut p = Publisher::default();
+        let wanted = vec![entry("t1", State::Working), entry("t2", State::Working), entry("t3", State::Working)];
+        p.tick(&mut fake, &wanted, true);
+        fake.take();
+        // The renewal times out on its first entry; nothing changed since.
+        fake.failing.push("rune:a".into());
+        p.tick(&mut fake, &wanted, true);
+        assert_eq!(fake.take(), [call("rune:a", "put", Some("t1"))]);
+        fake.failing.clear();
+        p.tick(&mut fake, &wanted, false);
+        assert_eq!(fake.take(), [call("rune:a", "put", Some("t1")), call("rune:a", "put", Some("t2")), call("rune:a", "put", Some("t3"))], "renewed before the next refresh");
+        p.tick(&mut fake, &wanted, false);
+        assert!(fake.take().is_empty(), "renewed once");
+    }
+
+    #[test]
     fn displaced_rows_are_withdrawn_before_new_ones_are_put() {
         let mut fake = Fake::new(&["rune:a"]);
         let mut p = Publisher::default();
@@ -942,7 +1042,7 @@ mod tests {
             block_id: None,
             requester: String::new(),
         };
-        let shown = [entry("t1", State::Working)];
+        let shown = ["t1".to_string()];
         assert_eq!(click_target(&click("axel", "t1"), &shown).as_deref(), Some("t1"));
         assert_eq!(click_target(&click("axel", "t2"), &shown), None, "expired or deleted");
         assert_eq!(click_target(&click("demo", "t1"), &shown), None, "another provider");
@@ -958,6 +1058,84 @@ mod tests {
         assert_eq!(target("session:1", &view, &rex), json!({ "target": { "session_id": "session:1", "window_id": "window:w", "block_id": "block:c" } }));
         let opened = Located::Opened { window_id: "window:n".into() };
         assert_eq!(target("session:1", &opened, &rex), json!({ "target": { "session_id": "session:1", "window_id": "window:n" } }));
+    }
+
+    /// A connection whose Rex Runes never answer a perform, and on which a
+    /// click arrives as soon as the first put goes out.
+    #[derive(Default)]
+    struct StalledWire {
+        sent: Vec<(String, Value)>,
+        incoming: std::collections::VecDeque<Incoming>,
+        clicked: bool,
+    }
+
+    impl Wire for StalledWire {
+        fn client_id(&self) -> Option<String> {
+            Some("client:me".into())
+        }
+        fn send_request(&mut self, method: &str, payload: Value) -> Result<String, axel_rex::Error> {
+            self.sent.push((method.to_string(), payload));
+            let id = self.sent.len().to_string();
+            match method {
+                "client.list" => {
+                    let clients: Vec<Value> = (0..5).map(|i| json!({ "client_id": format!("rune:{i}") })).collect();
+                    self.incoming.push_back(Incoming::Response { id: id.clone(), outcome: Ok(json!({ "clients": clients })) });
+                }
+                "client.inspect" => {
+                    self.incoming.push_back(Incoming::Response { id: id.clone(), outcome: Ok(json!({ "actions": [{ "name": "client.activity.put" }] })) });
+                }
+                "client.perform" if !self.clicked => {
+                    self.clicked = true;
+                    for (call, thread) in [("c1", "t1"), ("c2", "gone")] {
+                        self.incoming.push_back(Incoming::Event(Event::PerformRequested(PerformRequest {
+                            call_id: call.into(),
+                            action: ACTIVATE.into(),
+                            args: json!({ "provider": PROVIDER, "id": thread }),
+                            session_id: Some("session:1".into()),
+                            block_id: None,
+                            requester: String::new(),
+                        })));
+                    }
+                }
+                _ => {}
+            }
+            Ok(id)
+        }
+        fn next_message(&mut self, wait: Duration) -> Result<Option<Incoming>, axel_rex::Error> {
+            if let Some(next) = self.incoming.pop_front() {
+                return Ok(Some(next));
+            }
+            std::thread::sleep(wait);
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn a_click_is_answered_while_every_rex_rune_stalls() {
+        let mut wire = StalledWire::default();
+        let target = json!({ "target": { "session_id": "session:1", "window_id": "window:t1" } });
+        let answer = target.clone();
+        let mut clicks = Clicks::new(Arc::new(move |session, thread| {
+            assert_eq!((session.as_deref(), thread.as_str()), (Some("session:1"), "t1"));
+            answer.clone()
+        }));
+        clicks.shown = vec!["t1".into()];
+        let mut p = Publisher::default();
+        let started = Instant::now();
+        let mut transport = WireTransport { wire: &mut wire, clicks: &mut clicks, wait: Duration::from_millis(600) };
+        p.tick(&mut transport, &[entry("t1", State::Working)], true);
+        assert!(started.elapsed() >= Duration::from_millis(5 * 600), "every Rex Rune timed out");
+        let order: Vec<String> = wire.sent.iter().map(|(method, payload)| match payload.get("call_id") {
+            Some(call) => format!("reply {}", call.as_str().unwrap_or_default()),
+            None => method.clone(),
+        }).collect();
+        let replies: Vec<&(String, Value)> = wire.sent.iter().filter(|(m, _)| m == "client.reply").collect();
+        assert_eq!(replies.len(), 2, "{order:?}");
+        assert_eq!(replies.iter().find(|(_, p)| p["call_id"] == "c1").unwrap().1["result"], target);
+        assert_eq!(replies.iter().find(|(_, p)| p["call_id"] == "c2").unwrap().1["result"], Value::Null, "not shown");
+        // Both answered during the first stalled put, before the second Rex Rune's.
+        let second_put = order.iter().enumerate().filter(|(_, m)| *m == "client.perform").nth(1).unwrap().0;
+        assert!(order.iter().position(|m| m == "reply c1").unwrap() < second_put, "{order:?}");
     }
 
     #[test]
