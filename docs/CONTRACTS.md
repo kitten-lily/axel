@@ -1510,7 +1510,11 @@ impl Publisher {
 //   {provider, id} (strict schema). Every 2 s it reads the store and puts what changed; every 60 s it
 //   renews everything. Entries: provider "axel", id = thread id, title, state, detail, activatable,
 //   ttl_s 180, block_id = stream_block_id of the first composer of the thread by (window_id,
-//   client_id), looked up every 5 s on a second connection. One block per entry is all the contract
+//   client_id) that names one, looked up every 5 s on a second connection.
+//   enum Pane { Stream(block_id), Legacy }: a composer whose describe has no stream_block_id key
+//   (an older Axel) is a Legacy view. With only Legacy views open (no known pane), the thread's entry
+//   is withdrawn, since that view may list its own row, and put again once they close. A current
+//   composer with stream_block_id null (no pane in its tab, or a web pane) hides nothing. One block per entry is all the contract
 //   takes: other open views of the thread still list their own pane rows beside the entry's
 //   suppressing view. A web conversation pane writes no OSC 7501, so there the entry stays listed.
 //   Clicks: a provider other than "axel" or a thread not in the current set answers null (and

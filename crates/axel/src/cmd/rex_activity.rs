@@ -289,17 +289,23 @@ fn outcome(rune: &mut Rune, result: Result<(), PerformError>) -> Result<(), Perf
 
 /// What should show now: every qualifying thread, its conversation pane
 /// from `blocks`, the first [`ENTRIES_MAX`] by urgency.
-fn wanted(store: &axel_store::Store, owner_pk: &str, blocks: &HashMap<String, String>, now: i64) -> Result<Vec<Entry>> {
+fn wanted(store: &axel_store::Store, owner_pk: &str, panes: &HashMap<String, Pane>, now: i64) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for id in store.activity_candidates(now - DONE_FOR)? {
         if !is_entry_id(&id) {
             continue;
         }
+        let block_id = match panes.get(&id) {
+            // An old view's own row stands for the thread while it is open.
+            Some(Pane::Legacy) => continue,
+            Some(Pane::Stream(block)) => Some(block.clone()),
+            None => None,
+        };
         let data = axel_tui::load_thread_data(store, owner_pk, &id)?;
         let activity = axel_tui::thread_activity(&axel_tui::agent_records(&data));
         let done_at = store.thread_done_at(&id)?;
         if let Some(state) = qualify(&activity, !data.live_sessions.is_empty(), done_at, now) {
-            entries.push(Entry { block_id: blocks.get(&id).cloned(), id, title: data.title, state, detail: activity.detail });
+            entries.push(Entry { block_id, id, title: data.title, state, detail: activity.detail });
         }
     }
     Ok(select(entries))
@@ -505,29 +511,54 @@ fn activation(server: Option<String>, session: Option<String>, thread_id: String
     }
 }
 
+/// What the open views of a thread say about its conversation pane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pane {
+    /// A view's conversation pane, verified in its tab: the entry names it,
+    /// and hides while it lists its own row.
+    Stream(String),
+    /// Only views from an Axel too old to name their pane: one may well list
+    /// its own row, so the entry is withdrawn while they are open, and put
+    /// again once they close.
+    Legacy,
+}
+
 /// Each thread's conversation pane, from the composers attached anywhere on
-/// the server. Of several views of one thread, the first by (window,
-/// client) wins: an entry takes one block, so the other views' pane rows
-/// list beside it.
-fn conversation_panes(described: Vec<(String, Value)>) -> HashMap<String, String> {
-    let mut views: Vec<(String, String, String, String)> = described
+/// the server. A known pane wins over a legacy view; of several, the first
+/// by (window, client): an entry takes one block, so the other views' pane
+/// rows list beside it. A current view with no pane in its tab (closed, or
+/// a web pane, which writes no OSC 7501) hides nothing.
+fn conversation_panes(described: Vec<(String, Value)>) -> HashMap<String, Pane> {
+    let mut views: Vec<(String, String, String, Option<Pane>)> = described
         .into_iter()
         .filter_map(|(client, reply)| {
-            let text = |key: &str| reply.pointer(&format!("/result/{key}")).and_then(Value::as_str).filter(|v| !v.is_empty()).map(String::from);
-            Some((text("thread_id")?, text("window_id").unwrap_or_default(), client, text("stream_block_id")?))
+            let result = reply.get("result")?;
+            let text = |key: &str| result.get(key).and_then(Value::as_str).filter(|v| !v.is_empty()).map(String::from);
+            // Current composers always send the key, null when there is no pane.
+            let pane = match result.get("stream_block_id") {
+                None => Some(Pane::Legacy),
+                Some(_) => text("stream_block_id").map(Pane::Stream),
+            };
+            Some((text("thread_id")?, text("window_id").unwrap_or_default(), client, pane))
         })
         .collect();
-    views.sort();
-    let mut panes = HashMap::new();
-    for (thread, _, _, block) in views {
-        panes.entry(thread).or_insert(block);
+    views.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+    let mut panes: HashMap<String, Pane> = HashMap::new();
+    for (thread, _, _, pane) in views {
+        match (panes.get(&thread), pane) {
+            (Some(Pane::Stream(_)), _) | (_, None) => {}
+            (Some(Pane::Legacy), Some(Pane::Legacy)) => {}
+            (_, Some(pane)) => {
+                panes.insert(thread, pane);
+            }
+        }
     }
     panes
 }
 
 /// Look up every [`LOOKUP_EVERY`] on a connection of its own, sending each
 /// result to the publisher.
-fn spawn_lookup(server: Option<String>, panes: mpsc::Sender<HashMap<String, String>>) {
+fn spawn_lookup(server: Option<String>, panes: mpsc::Sender<HashMap<String, Pane>>) {
     std::thread::spawn(move || {
         let info = ClientInfo { label: "axel-activity-lookup".into(), name: "axel".into(), version: env!("CARGO_PKG_VERSION").into() };
         let mut control: Option<Control> = None;
@@ -551,7 +582,7 @@ fn spawn_lookup(server: Option<String>, panes: mpsc::Sender<HashMap<String, Stri
     });
 }
 
-fn look_up(control: &mut Control) -> Result<HashMap<String, String>, axel_rex::Error> {
+fn look_up(control: &mut Control) -> Result<HashMap<String, Pane>, axel_rex::Error> {
     let listed = control.call("client.list", json!({}))?;
     let mut described = Vec::new();
     for client in activate::composer_clients(&listed, None) {
@@ -654,8 +685,8 @@ struct Run {
     owner_pk: String,
     store: axel_store::Store,
     publisher: Publisher,
-    panes: HashMap<String, String>,
-    panes_in: mpsc::Receiver<HashMap<String, String>>,
+    panes: HashMap<String, Pane>,
+    panes_in: mpsc::Receiver<HashMap<String, Pane>>,
     clicks: Clicks,
     wanted_mark: PathBuf,
     /// When there was last something to publish, or a starter asked for us.
@@ -743,7 +774,7 @@ fn serve_connected(run: &mut Run, info: &ClientInfo, token: &mut Option<String>)
         run.clicks.answer_ready(&mut control)?;
         let before = run.panes.len();
         for block_id in run.clicks.closed.drain(..) {
-            run.panes.retain(|_, b| *b != block_id);
+            run.panes.retain(|_, pane| *pane != Pane::Stream(block_id.clone()));
         }
         if run.panes.len() != before {
             next_tick = Instant::now();
@@ -1168,8 +1199,47 @@ mod tests {
             ("client:1".into(), reply("t1", "window:a", Some("block:a"))),
             ("client:3".into(), reply("t2", "window:c", None)),
         ]);
-        assert_eq!(panes.get("t1").map(String::as_str), Some("block:a"));
+        assert_eq!(panes.get("t1"), Some(&Pane::Stream("block:a".into())));
         assert!(!panes.contains_key("t2"), "a view without its conversation pane suppresses nothing");
+    }
+
+    #[test]
+    fn a_legacy_view_withdraws_the_entry_and_a_known_pane_wins_over_it() {
+        let legacy = |thread: &str| json!({ "result": { "thread_id": thread, "title": "T", "block_id": "block:c" } });
+        let modern = |thread: &str, window: &str, stream: Option<&str>| json!({ "result": { "thread_id": thread, "window_id": window, "stream_block_id": stream } });
+        let panes = conversation_panes(vec![
+            ("client:1".into(), legacy("old")),
+            ("client:0".into(), legacy("mixed")),
+            ("client:9".into(), modern("mixed", "window:z", Some("block:z"))),
+            ("client:2".into(), legacy("legacy-and-paneless")),
+            ("client:3".into(), modern("legacy-and-paneless", "window:a", None)),
+        ]);
+        assert_eq!(panes.get("old"), Some(&Pane::Legacy), "an old view is a view, not no view");
+        assert_eq!(panes.get("mixed"), Some(&Pane::Stream("block:z".into())), "a known pane is preferred");
+        assert_eq!(panes.get("legacy-and-paneless"), Some(&Pane::Legacy));
+        assert!(conversation_panes(vec![("client:4".into(), json!({ "result": null }))]).is_empty());
+    }
+
+    #[test]
+    fn a_thread_open_in_a_legacy_view_is_withdrawn_and_put_back_when_it_closes() {
+        let store = axel_store::Store::open_memory().unwrap();
+        let owner = axel_identity::Keypair::generate();
+        let atlas = axel_identity::Keypair::generate();
+        store.insert_agent(&axel_store::NewAgent { pubkey: atlas.public().to_base58(), name: "atlas".into(), auth_tag: None, ..Default::default() }).unwrap();
+        let thread = store.create_thread(&owner, "Ship it", "i", None).unwrap();
+        let session = store
+            .start_session(&atlas, &axel_store::NewSession { thread_id: thread.id.clone(), agent_pubkey: atlas.public().to_base58(), environment_id: "env-here".into(), environment_label: "here".into(), ..Default::default() })
+            .unwrap();
+        store.record_status(&atlas, &session.id, &axel_store::StatusReport { state: axel_store::StatusState::Working, ..Default::default() }).unwrap();
+        let owner_pk = owner.public().to_string();
+        let now = chrono::Utc::now().timestamp();
+        let ids = |panes: &HashMap<String, Pane>| wanted(&store, &owner_pk, panes, now).unwrap().into_iter().map(|e| (e.id, e.block_id)).collect::<Vec<_>>();
+        assert_eq!(ids(&HashMap::new()), [(thread.id.clone(), None)]);
+        let open = HashMap::from([(thread.id.clone(), Pane::Legacy)]);
+        assert!(ids(&open).is_empty(), "withdrawn while the old view is open");
+        let modern = HashMap::from([(thread.id.clone(), Pane::Stream("block:s".into()))]);
+        assert_eq!(ids(&modern), [(thread.id.clone(), Some("block:s".into()))]);
+        assert_eq!(ids(&HashMap::new()), [(thread.id.clone(), None)], "put back once it closes");
     }
 
     #[test]
