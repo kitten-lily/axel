@@ -25,6 +25,7 @@ mod items;
 mod local;
 mod native_usage;
 mod log;
+mod model_requests;
 mod declutter;
 mod devices;
 mod owner;
@@ -32,6 +33,9 @@ mod policy;
 mod team;
 mod reads;
 mod schedule;
+mod inspected;
+mod providers;
+mod usage_hours;
 mod remote;
 pub mod pricing;
 pub mod schema;
@@ -75,6 +79,13 @@ pub use types::{
     StatusReport, StatusState, Thread, ThreadFilter, ThreadProject, ThreadState, ThreadSummary,
     ThreadWorkspace, Turn, TurnChanges, TurnMark, FileChange, ChangeStatus, TurnSummary, Usage, UsageDelta, UsageSample, UsageTotals, UsageWindows, NativeUsage, SessionContext, LimitWindow, PlanLimit, WorkspaceKind,
 };
+pub use model_requests::{
+    CONTEXT_PARTS_MAX, ContextBreakdown, ContextKind, ContextPart, MODEL_REQUESTS_LIMIT_MAX, ModelProvider, ModelRequest,
+    ModelRequestFilter, RequestOutcome,
+};
+pub use inspected::INSPECTED_THREADS_MAX;
+pub use providers::Provider;
+pub use usage_hours::{USAGE_HOURS_MAX, UsageHour};
 pub use wire::kind;
 pub use schedule::{
     FinishReason, INTERVAL_SECS_MAX, INTERVAL_SECS_MIN, NEW_THREAD_PROJECTS_MAX, NewThreadSpec, PROMPT_BYTES_MAX,
@@ -264,9 +275,18 @@ impl Store {
             conn.pragma_update(None, "synchronous", "NORMAL")?;
         }
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // One upgrader at a time: the others wait, then find the file
+        // current and neither copy nor migrate it (`guard`).  A database
+        // already current, or new, needs no lock.
+        let version = schema::current_version(&conn)?;
+        let _upgrading = match disk {
+            Some(path) if version > 0 && version < schema::SCHEMA_VERSION => Some(guard::upgrade_lock(path)?),
+            _ => None,
+        };
         if let Some(path) = disk {
             // A failed copy stops the upgrade: better an error today than a
-            // migration that can't be undone.
+            // migration that can't be undone.  It reads the version again,
+            // now that no one else is upgrading.
             guard::backup_before_upgrade(&conn, path)?;
         }
         schema::migrate(&mut conn)?;

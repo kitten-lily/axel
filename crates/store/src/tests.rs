@@ -366,6 +366,32 @@ fn concurrent_opens_upgrade_once() {
 }
 
 #[test]
+fn an_opener_waits_out_another_upgrade_and_copies_no_halfway_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("axel.db");
+    stage_on_disk(&path, 1);
+    // Another process is halfway through upgrading: it copied version 1 and
+    // migrated to 5, and still holds the lock.
+    let lock = crate::guard::upgrade_lock(&path).unwrap();
+    let mut upgrader = Connection::open(&path).unwrap();
+    crate::guard::backup_before_upgrade(&upgrader, &path).unwrap();
+    schema::migrate_to(&mut upgrader, 5).unwrap();
+
+    let opener = {
+        let path = path.clone();
+        std::thread::spawn(move || Store::open(&path).map(|s| s.schema_version().unwrap()))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(!opener.is_finished(), "the opener waits for the upgrade in progress");
+    schema::migrate(&mut upgrader).unwrap();
+    drop(lock);
+
+    assert_eq!(opener.join().unwrap().unwrap(), SCHEMA_VERSION);
+    assert_eq!(backups_in(dir.path()), ["axel.db.v1.bak"], "no copy of version 5, and version 1's is kept");
+    assert_eq!(marker(&schema_backup_path(&path, 1)), "mine");
+}
+
+#[test]
 fn sidecars_of_a_deleted_database_are_set_aside_not_reused() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("axel.db");

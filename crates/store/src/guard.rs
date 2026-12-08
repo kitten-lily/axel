@@ -6,6 +6,10 @@
 //!   a newer database names that copy, and a failed or unwanted upgrade can
 //!   be undone by moving it back.  The newest [`SCHEMA_BACKUPS_KEPT_MAX`]
 //!   copies are kept.
+//! - Only one process upgrades at a time ([`upgrade_lock`]).  Without the
+//!   lock, a process that opened the file while another was halfway through
+//!   would copy that halfway version too, and keeping only the newest copies
+//!   would then delete the one taken before the upgrade began.
 //! - A WAL or shared-memory file left behind when the main file is gone
 //!   belongs to a database that no longer exists here.  SQLite would read it
 //!   as part of the new, empty one, so it is moved aside, never deleted: the
@@ -147,6 +151,50 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     let mut text = path.as_os_str().to_owned();
     text.push(suffix);
     PathBuf::from(text)
+}
+
+/// How long an opener waits for another process's upgrade to finish.  An
+/// upgrade is a copy of the database and some DDL: seconds, even for one of
+/// hundreds of megabytes on a slow disk.  Two minutes means the other
+/// process is stuck, which is reported rather than waited on for ever.
+const UPGRADE_WAIT_MS: u64 = 120_000;
+/// How often a waiting opener tries the lock again.
+const UPGRADE_POLL_MS: u64 = 20;
+
+/// The right to upgrade the database at a path, held until dropped.
+#[must_use = "the lock is released when this is dropped"]
+pub(crate) struct UpgradeLock {
+    _file: std::fs::File,
+}
+
+/// Wait (at most [`UPGRADE_WAIT_MS`]) until no other process is upgrading
+/// the database at `path`, then hold off any other until the lock drops.
+/// The lock is an advisory one on `<name>.upgrade-lock`, an empty file left
+/// beside the database; the OS releases it if the holder dies.
+pub(crate) fn upgrade_lock(path: &Path) -> Result<UpgradeLock, Error> {
+    let lock_path = suffixed(path, ".upgrade-lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|source| io(&lock_path, source))?;
+    let started = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(UpgradeLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(source)) => return Err(io(&lock_path, source)),
+        }
+        if started.elapsed() >= std::time::Duration::from_millis(UPGRADE_WAIT_MS) {
+            return Err(Error::Invalid(format!(
+                "another process has been upgrading {} for over {} seconds",
+                path.display(),
+                UPGRADE_WAIT_MS / 1000
+            )));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(UPGRADE_POLL_MS));
+    }
 }
 
 fn exists(path: &Path) -> Result<bool, Error> {

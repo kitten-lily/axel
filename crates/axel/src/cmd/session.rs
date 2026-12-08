@@ -386,7 +386,30 @@ fn host(session_id: &str, single_turn: bool, timeout_seconds: Option<u64>, hando
     if axel_rex::detect().is_some() {
         super::rex_activity::ensure_running(std::env::var("REX_SERVER").ok().filter(|s| !s.trim().is_empty()).as_deref());
     }
-    let env = harness_env(&thread.id, &session.id, &agent);
+    // The provider and its key, read before `harness_env` scrubs the key's
+    // variable from this process.  Unlike the inspector's switch, an
+    // unreadable provider is an error: guessing would bill one account for
+    // what the owner meant for another.
+    let provider = ctx.store.harness_provider(&agent.harness)?;
+    let nous_key = match provider {
+        axel_store::Provider::Nous => super::provider::nous_key()?,
+        axel_store::Provider::Native => None,
+    };
+    let mut env = harness_env(&thread.id, &session.id, &agent);
+    // After harness_env, which edits our environment while single-threaded:
+    // the proxy's runtime starts threads.
+    let inspected = super::inspector::Session { session_id: &session.id, thread_id: &thread.id, agent_pubkey: &agent.pubkey, harness: &agent.harness };
+    // Off unless the owner asked for it on this thread (`axel inspect on`, or
+    // AXEL_INSPECT=1 for one session); an unreadable switch is off.
+    let switched_on = ctx.store.thread_inspected(&thread.id).unwrap_or(false);
+    let purpose = super::inspector::Purpose { inspected: super::inspector::wanted(switched_on), provider };
+    let mut launch = super::inspector::AdapterLaunch::default();
+    let inspection = super::inspector::start(&inspected, purpose, nous_key, &mut env, &mut launch)?;
+    let (on_turn, notices) = match &inspection {
+        super::inspector::Inspection::On(inspector) => (Some(inspector.turn_hook()), Vec::new()),
+        super::inspector::Inspection::Failed { notice } => (None, vec![notice.clone()]),
+        super::inspector::Inspection::Off => (None, Vec::new()),
+    };
 
     let roster = super::team::roster(&ctx.store, &agent.profile_id)?;
     let meta = session_meta(&agent, &cwd, &roster);
@@ -421,6 +444,12 @@ fn host(session_id: &str, single_turn: bool, timeout_seconds: Option<u64>, hando
         // warns where it cannot.
         effort: agent.effort,
         plan_account,
+        // The inspector proxy stamps each model request with its turn.
+        on_turn,
+        notices,
+        adapter_args: launch.args,
+        reads_plan_limits: launch.reads_plan_limits,
+        background_quiet: None,
     };
     std::fs::create_dir_all(cfg.socket_path.parent().expect("socket_path joins onto the run directory"))?;
     std::fs::create_dir_all(cfg.log_path.parent().expect("log_path joins onto the logs directory"))?;
@@ -429,7 +458,7 @@ fn host(session_id: &str, single_turn: bool, timeout_seconds: Option<u64>, hando
     let local = tokio::task::LocalSet::new();
     let store = ctx.store;
     let mut descendants = None;
-    let outcome = local.block_on(&rt, axel_acp::run_host(cfg, store, signer, std::io::stdout(), async |schema| {
+    let hosted = local.block_on(&rt, axel_acp::run_host(cfg, store, signer, std::io::stdout(), async |schema| {
         let executable = compatible_executable(schema).await?;
         match super::process_control::HostTree::children_of_current() {
             Ok(tree) => {
@@ -441,8 +470,11 @@ fn host(session_id: &str, single_turn: bool, timeout_seconds: Option<u64>, hando
                 None
             }
         }
-    }))?;
-    if let HostOutcome::Restart { executable, handoff } = outcome {
+    }));
+    if let super::inspector::Inspection::On(inspector) = inspection {
+        inspector.stop();
+    }
+    if let HostOutcome::Restart { executable, handoff } = hosted? {
         let tree = descendants.context("missing adapter process snapshot")?;
         let started = std::time::Instant::now();
         while tree.running()? {
@@ -494,7 +526,20 @@ fn harness_env(thread_id: &str, session_id: &str, agent: &axel_store::Agent) -> 
         unsafe { std::env::remove_var(k) };
     }
     // `host` has already taken the launch inputs out of the environment.
+    // The Nous key was read already; no child of this host may inherit it.
+    // SAFETY: single-threaded here, before any runtime starts.
+    unsafe { std::env::remove_var(super::provider::NOUS_KEY_ENV) };
+    // A host started from inside another managed session (an agent summoning
+    // one) inherits that session's inspector URLs: they name a proxy that is
+    // not this session's and dies with the other one.  Only our own goes in.
+    for k in ["AXEL_CODEX_BASE_URL", "ANTHROPIC_BASE_URL"] {
+        if std::env::var(k).is_ok_and(|v| k == "AXEL_CODEX_BASE_URL" || super::inspector::is_proxy_url(&v)) {
+            // SAFETY: single-threaded here, before any runtime starts.
+            unsafe { std::env::remove_var(k) };
+        }
+    }
     let mut env: Vec<(String, String)> = std::env::vars().filter(|(k, _)| k == "PATH" || k == "HOME" || k.starts_with("ANTHROPIC_") || k.starts_with("OPENAI_") || k.starts_with("CODEX_") || k.starts_with("AXEL_")).collect();
+    assert!(env.iter().all(|(k, _)| k != super::provider::NOUS_KEY_ENV), "the Nous key never reaches a harness");
     env.push(("AXEL_THREAD".into(), thread_id.to_string()));
     env.push(("AXEL_SESSION".into(), session_id.to_string()));
     env.push(("AXEL_AGENT".into(), agent.pubkey.clone()));

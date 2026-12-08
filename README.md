@@ -65,14 +65,36 @@ you, reach your other machines, or even scroll. Rex fixes all of that, so Axel i
 program in a pane: threads stream as plain output and scroll like anything else, and status
 shows up in Rex's tabs. [Why Rex →](https://axel.md/docs/why-rex)
 
-### 🤖 Claude Code, Codex, OpenCode, Goose, Cursor and more
+### 🤖 Claude Code, Codex, Antigravity, Hermes and more
 
 Bring the harness you already use, and pick its model in the same word: `claude/opus`,
-`codex`, `goose`, `cursor/sonnet`. Axel drives Claude Code and Codex over the Agent Client
-Protocol with built-in adapters (no Node), and OpenCode, Goose, Cursor, Pi, Oh My Pi, Devin,
-Grok Build, Kimi Code, Amp, Hermes Agent and OpenClaw through their own ACP modes. Any other
+`codex`, `antigravity`, `cursor/sonnet`. Axel drives Claude Code and Codex over the Agent
+Client Protocol with built-in adapters (no Node), and Antigravity, Hermes Agent, OpenCode,
+Goose, Cursor, Pi, Oh My Pi, Devin, Grok Build, Kimi Code, Amp and OpenClaw through their own
+ACP modes. Any other
 harness runs in its own pane. Status comes
 from hooks and the protocol, never from scraping a screen.
+
+### 🔑 One Nous key for Claude Code, Codex and Antigravity
+
+Run your agents on your Nous Portal account instead of each vendor's login. The session's
+local proxy holds the key, so the agent never sees it, and translates Antigravity's Gemini
+calls, streaming. Claude Code and Codex go to Nous's Anthropic and Responses APIs.
+
+```sh
+axel provider key nous                    # stored in the keychain
+axel provider use antigravity nous        # also claude, codex; `native` switches back
+```
+
+### 📊 See where your tokens go
+
+`axel usage` opens a dashboard of your own usage: today, 7 days, 30 days or all time,
+in tokens or estimated cost. It ranks agents, models, threads and days, shows the hours and
+weekdays you work, and says in plain sentences what drives the spend (cache use, context
+against output, cost per turn by model) and what to change. It opens in a Rex pane (on the
+iPhone too) or in your browser, and only reads.
+
+![The usage dashboard](docs/assets/usage-dashboard-desktop.png)
 
 ### 🌐 Your other machines
 
@@ -199,5 +221,8 @@ axel agent new nova codex/gpt-5.5         # Codex
 axel agent new vega pi                    # Pi: npm i -g @earendil-works/pi-coding-agent pi-acp,
                                           #     then pi auth login anthropic (or an API key)
 axel agent new lyra opencode              # OpenCode, Goose, Cursor, Amp… work the same way
+axel agent new grav antigravity           # Antigravity (agy); `axel provider use antigravity nous`
+                                          #     runs it on your Nous key instead of Google
+axel agent new herm hermes                # Hermes Agent, through hermes-acp
 axel agent edit vega cursor               # move an agent to another harness; key and history stay
 ```

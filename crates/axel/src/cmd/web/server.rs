@@ -31,6 +31,9 @@ const CONNECTIONS_MAX: usize = 32;
 const STREAMS_MAX: usize = 8;
 /// How long a slow client gets to send its request.
 const READ_TIMEOUT_SECS: u64 = 10;
+/// How long after the stylesheet is served the page counts as painted: a
+/// layout and a frame, with room for the image beside it.
+pub const PAINT_SETTLE_MS: u64 = 200;
 /// How often the thread is looked at for changes.  Fast enough that a
 /// streaming reply reads as live, cheap enough to do all day (`RFD 0007`).
 const POLL_MS: u64 = 300;
@@ -56,6 +59,10 @@ struct Shared {
     streams: AtomicUsize,
     /// Requests served, for tests and the log.
     served: AtomicU64,
+    /// When the stylesheet was first served (since `opened`), plus one; 0
+    /// until then.  What [`Running::painted`] reads.
+    styled_at_ms: AtomicU64,
+    opened: std::time::Instant,
 }
 
 /// What the routes act on, given to the server by its owner.
@@ -106,6 +113,55 @@ impl Action {
     }
 }
 
+/// What a server serves: one of a thread's panes, or the usage dashboard.
+/// Each is a page, a stylesheet, a script and the route its data comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Site {
+    Thread(super::Pane),
+    Usage,
+    /// The launcher's header: a still page, no data.
+    Header,
+}
+
+impl Site {
+    fn page(self) -> String {
+        match self {
+            Site::Thread(view) => {
+                let page = super::assets::PAGE.replace("{{view}}", view.as_str());
+                assert!(page.contains(&format!("data-view=\"{}\"", view.as_str())), "the page names its view");
+                page
+            }
+            Site::Usage => super::assets::USAGE_PAGE.to_string(),
+            Site::Header => super::assets::HEADER_PAGE.to_string(),
+        }
+    }
+
+    fn css(self) -> &'static str {
+        match self {
+            Site::Thread(_) => super::assets::CSS,
+            Site::Usage => super::assets::USAGE_CSS,
+            Site::Header => super::assets::HEADER_CSS,
+        }
+    }
+
+    fn js(self) -> &'static str {
+        match self {
+            Site::Thread(_) => super::assets::JS,
+            Site::Usage => super::assets::USAGE_JS,
+            Site::Header => "",
+        }
+    }
+
+    /// Where the page reads what it shows.
+    fn data_path(self) -> &'static str {
+        match self {
+            Site::Thread(_) => "/api/thread",
+            Site::Usage => "/api/usage",
+            Site::Header => "/api/header",
+        }
+    }
+}
+
 /// A running server.
 pub struct Running {
     pub port: u16,
@@ -121,6 +177,14 @@ impl Running {
         Ok(format!("http://127.0.0.1:{}/?k={}", self.port, self.guard.mint()?))
     }
 
+    /// Whether the page has had its stylesheet for [`PAINT_SETTLE_MS`]: long
+    /// enough to have painted in its colours, so its frames can be shown.
+    pub fn painted(&self) -> bool {
+        let styled = self.shared.styled_at_ms.load(Ordering::Acquire);
+        let now = u64::try_from(self.shared.opened.elapsed().as_millis()).unwrap_or(u64::MAX);
+        styled > 0 && now.saturating_sub(styled - 1) >= PAINT_SETTLE_MS
+    }
+
     /// Requests served so far.
     pub fn served(&self) -> u64 {
         self.shared.served.load(Ordering::Relaxed)
@@ -129,7 +193,7 @@ impl Running {
     /// Serve the page with `theme` from the next load on (`theme::css`):
     /// Ladybird reloads it when it starts again at another scale.
     pub fn set_theme(&self, theme: &str) {
-        let css = stylesheet(theme);
+        let css = stylesheet(self.rendered.site, theme);
         // A poisoned lock means a request thread panicked while reading:
         // the stylesheet itself is whole, so it is replaced all the same.
         *self.rendered.css.write().unwrap_or_else(std::sync::PoisonError::into_inner) = css;
@@ -138,19 +202,19 @@ impl Running {
 
 /// The page's stylesheet with `theme`'s properties on its root, after its
 /// own: in the stylesheet, as the page's CSP allows no inline style.
-fn stylesheet(theme: &str) -> String {
+fn stylesheet(site: Site, theme: &str) -> String {
     assert!(!theme.contains(['{', '}', '<']), "a theme is CSS properties only");
     if theme.is_empty() {
-        super::assets::CSS.to_string()
+        site.css().to_string()
     } else {
-        format!("{}\n:root {{ {theme} }}\n", super::assets::CSS)
+        format!("{}\n:root {{ {theme} }}\n", site.css())
     }
 }
 
 /// Bind a free port on `127.0.0.1` and serve `backend` from background threads.
 /// `theme` is CSS custom properties (`theme::css`), set on the page's root
 /// after its own: in the stylesheet, as the page's CSP allows no inline style.
-pub fn start(backend: Arc<dyn Backend>, view: super::Pane, theme: &str) -> Result<Running> {
+pub fn start(backend: Arc<dyn Backend>, site: Site, theme: &str) -> Result<Running> {
     let listener = TcpListener::bind("127.0.0.1:0").context("listening on 127.0.0.1")?;
     let port = listener.local_addr()?.port();
     assert!(port > 0, "the OS gave a real port");
@@ -162,12 +226,12 @@ pub fn start(backend: Arc<dyn Backend>, view: super::Pane, theme: &str) -> Resul
         connections: AtomicUsize::new(0),
         streams: AtomicUsize::new(0),
         served: AtomicU64::new(0),
+        styled_at_ms: AtomicU64::new(0),
+        opened: std::time::Instant::now(),
     });
     let poller = (shared.clone(), backend.clone());
     std::thread::spawn(move || poll(&poller.0, poller.1.as_ref()));
-    let page = super::assets::PAGE.replace("{{view}}", view.as_str());
-    assert!(page.contains(&format!("data-view=\"{}\"", view.as_str())), "the page names its view");
-    let rendered = Arc::new(Rendered { page, css: std::sync::RwLock::new(stylesheet(theme)) });
+    let rendered = Arc::new(Rendered { site, page: site.page(), css: std::sync::RwLock::new(stylesheet(site, theme)) });
     let accept = (shared.clone(), backend, guard.clone(), rendered.clone());
     std::thread::spawn(move || serve(listener, port, &accept.0, &accept.1, &accept.2, &accept.3));
     Ok(Running { port, guard, shared, rendered })
@@ -207,6 +271,7 @@ fn poll(shared: &Shared, backend: &dyn Backend) {
 
 /// The page and its stylesheet, as this pane serves them.
 struct Rendered {
+    site: Site,
     page: String,
     css: std::sync::RwLock<String>,
 }
@@ -354,6 +419,9 @@ fn route(stream: &mut TcpStream, request: &Request, port: u16, shared: &Shared, 
     match (request.method, request.path.as_str()) {
         (Method::Get, "/") => respond(stream, 200, "text/html; charset=utf-8", page.page.as_bytes()),
         (Method::Get, "/app.css") => {
+            let since = u64::try_from(shared.opened.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
+            // The first serving counts; one that loses the race changes nothing.
+            let _ = shared.styled_at_ms.compare_exchange(0, since + 1, Ordering::AcqRel, Ordering::Acquire);
             let css = page.css.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
             respond(stream, 200, "text/css; charset=utf-8", css.as_bytes())
         }
@@ -361,8 +429,9 @@ fn route(stream: &mut TcpStream, request: &Request, port: u16, shared: &Shared, 
             Some((_, bytes)) => respond(stream, 200, "font/woff2", bytes),
             None => respond(stream, 404, "text/plain", b"no such font"),
         },
-        (Method::Get, "/app.js") => respond(stream, 200, "text/javascript; charset=utf-8", super::assets::JS.as_bytes()),
-        (Method::Get, "/api/thread") => {
+        (Method::Get, "/app.js") => respond(stream, 200, "text/javascript; charset=utf-8", page.site.js().as_bytes()),
+        (Method::Get, "/axolotl.png") => respond(stream, 200, "image/png", super::assets::AXOLOTL_PNG),
+        (Method::Get, path) if path == page.site.data_path() => {
             let json = shared.snapshot.lock().map(|s| s.json.clone()).unwrap_or_default();
             respond(stream, 200, "application/json", json.as_bytes())
         }
@@ -511,7 +580,7 @@ mod tests {
     #[test]
     fn an_addresss_token_earns_the_cookie_once_and_nothing_works_without_it() {
         let backend = fake();
-        let server = start(backend.clone(), super::super::Pane::Conversation, "").unwrap();
+        let server = start(backend.clone(), Site::Thread(super::super::Pane::Conversation), "").unwrap();
         let port = server.port;
         let url = server.url().unwrap();
         let token = url.rsplit("?k=").next().unwrap().to_string();
@@ -534,17 +603,66 @@ mod tests {
 
     #[test]
     fn the_stylesheet_ends_with_the_panes_colours() {
-        let server = start(fake(), super::super::Pane::Conversation, "--bg:#fafaf0;").unwrap();
+        let server = start(fake(), Site::Thread(super::super::Pane::Conversation), "--bg:#fafaf0;").unwrap();
         let (status, css) = get(server.port, "/app.css", Some(&cookie_of(&server)));
         assert_eq!(status, 200);
         assert!(css.trim_end().ends_with(":root { --bg:#fafaf0; }"), "the theme comes after the page's own palette");
-        let plain = start(fake(), super::super::Pane::Conversation, "").unwrap();
+        let plain = start(fake(), Site::Thread(super::super::Pane::Conversation), "").unwrap();
         assert!(!get(plain.port, "/app.css", Some(&cookie_of(&plain))).1.contains(":root { --bg:#fafaf0"));
     }
 
     #[test]
+    fn the_usage_site_serves_its_own_page_script_data_and_icon_behind_the_cookie() {
+        let server = start(fake(), Site::Usage, "").unwrap();
+        let secret = cookie_of(&server);
+        let (status, page) = get(server.port, "/", Some(&secret));
+        assert_eq!(status, 200);
+        assert!(page.contains("Your usage") && page.contains("/axolotl.png"), "the dashboard's page");
+        let (_, script) = get(server.port, "/app.js", Some(&secret));
+        assert!(script.contains("/api/usage"), "the dashboard's script");
+        let (_, css) = get(server.port, "/app.css", Some(&secret));
+        assert!(css.contains("--dot-high"), "the dashboard's stylesheet");
+        let (status, data) = get(server.port, "/api/usage", Some(&secret));
+        assert_eq!(status, 200);
+        assert!(data.contains("application/json"));
+        assert_eq!(get(server.port, "/api/thread", Some(&secret)).0, 404, "a site serves its own data route only");
+        let (status, icon) = get(server.port, "/axolotl.png", Some(&secret));
+        assert_eq!(status, 200);
+        assert!(icon.contains("Content-Type: image/png"));
+        assert_eq!(get(server.port, "/axolotl.png", None).0, 403, "behind the cookie like the rest");
+        assert_eq!(get(server.port, "/api/usage", None).0, 403);
+    }
+
+    #[test]
+    fn a_page_counts_as_painted_a_moment_after_its_stylesheet() {
+        let server = start(fake(), Site::Header, "").unwrap();
+        let secret = cookie_of(&server);
+        get(server.port, "/", Some(&secret));
+        assert!(!server.painted(), "no stylesheet yet: its frames would be white");
+        get(server.port, "/app.css", Some(&secret));
+        assert!(!server.painted(), "styled, not yet painted");
+        std::thread::sleep(std::time::Duration::from_millis(PAINT_SETTLE_MS + 50));
+        assert!(server.painted());
+    }
+
+    #[test]
+    fn the_header_site_is_a_still_page_with_the_axolotl_behind_the_cookie() {
+        let server = start(fake(), Site::Header, "--bg:#101010;").unwrap();
+        let secret = cookie_of(&server);
+        let (status, page) = get(server.port, "/", Some(&secret));
+        assert_eq!(status, 200);
+        assert!(page.contains("Why not today?") && page.contains("/axolotl.png"));
+        assert!(!page.contains("<script"), "nothing runs on it");
+        let (_, css) = get(server.port, "/app.css", Some(&secret));
+        assert!(css.contains(".mark") && css.trim_end().ends_with(":root { --bg:#101010; }"), "its own styles, then the pane's colours");
+        assert_eq!(get(server.port, "/axolotl.png", Some(&secret)).0, 200);
+        assert_eq!(get(server.port, "/api/thread", Some(&secret)).0, 404);
+        assert_eq!(get(server.port, "/", None).0, 403);
+    }
+
+    #[test]
     fn the_theme_follows_a_restart_and_the_fonts_are_served() {
-        let server = start(fake(), super::super::Pane::Conversation, "").unwrap();
+        let server = start(fake(), Site::Thread(super::super::Pane::Conversation), "").unwrap();
         server.set_theme("--font-size:21.00px;");
         let secret = cookie_of(&server);
         let (_, css) = get(server.port, "/app.css", Some(&secret));
@@ -584,7 +702,7 @@ mod tests {
 
     #[test]
     fn a_page_on_another_host_or_origin_is_refused() {
-        let server = start(fake(), super::super::Pane::Conversation, "").unwrap();
+        let server = start(fake(), Site::Thread(super::super::Pane::Conversation), "").unwrap();
         let (port, secret) = (server.port, cookie_of(&server));
         // DNS rebinding: our port, someone else's name.
         let (status, _) = send(port, &format!("GET /api/thread HTTP/1.1\r\nHost: evil.example:{port}\r\nCookie: {COOKIE}={secret}\r\n\r\n"));
@@ -602,7 +720,7 @@ mod tests {
     #[test]
     fn actions_reach_the_backend_and_its_errors_reach_the_page() {
         let backend = fake();
-        let server = start(backend.clone(), super::super::Pane::Conversation, "").unwrap();
+        let server = start(backend.clone(), Site::Thread(super::super::Pane::Conversation), "").unwrap();
         let (port, secret) = (server.port, cookie_of(&server));
         let origin = format!("Origin: http://127.0.0.1:{port}\r\n");
         let (status, _) = post(port, "/api/send", &secret, &origin, r#"{"text":"hi","steer":false}"#);
@@ -624,7 +742,7 @@ mod tests {
 
     #[test]
     fn a_request_past_the_limits_is_refused() {
-        let server = start(fake(), super::super::Pane::Conversation, "").unwrap();
+        let server = start(fake(), Site::Thread(super::super::Pane::Conversation), "").unwrap();
         let (port, secret) = (server.port, cookie_of(&server));
         let big = format!(
             "POST /api/send HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {COOKIE}={secret}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
@@ -639,7 +757,7 @@ mod tests {
     #[test]
     fn the_event_stream_wakes_when_the_thread_changes() {
         let backend = fake();
-        let server = start(backend.clone(), super::super::Pane::Conversation, "").unwrap();
+        let server = start(backend.clone(), Site::Thread(super::super::Pane::Conversation), "").unwrap();
         let (port, secret) = (server.port, cookie_of(&server));
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream.write_all(format!("GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {COOKIE}={secret}\r\n\r\n").as_bytes()).unwrap();

@@ -150,6 +150,12 @@ fn a_web_pane_for_a_thread_that_doesnt_exist_says_so() {
 /// last row, the way terminal mode does, then waits to be ended.
 const STATUS_LINE_BROWSER: &str = r#"#!/bin/sh
 printf '%s\n' "$@" > "$HOME/browser.argv"
+# Load the page and its stylesheet, as a browser does: until then the pane
+# holds the frames back (no white flash).
+for url; do :; done
+jar="$HOME/browser.cookies"
+curl -s -L -c "$jar" -b "$jar" "$url" > /dev/null
+curl -s -b "$jar" "${url%%\?*}app.css" > /dev/null
 size=$(stty size)
 rows=${size%% *}
 printf '\033[1;1Hframe %s\n' "$size"

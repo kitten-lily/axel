@@ -19,7 +19,16 @@ use crate::cli::ScreenArg;
 /// The launcher is a short strip; the dashboard and inbox need room.
 /// The prompt with the recent threads under it, in the upper part of the
 /// window, not flush with the top.
-const PROMPT_BOUNDS: [f64; 4] = [0.20, 0.10, 0.60, 0.62];
+const PROMPT_BOUNDS: [f64; 4] = [0.20, 0.07, 0.60, 0.69];
+/// The header's share of the launcher as it opens, before its rows are known.
+const HEADER_RATIO: f64 = 0.104;
+/// The rows the header is fitted to once they are: the axolotl (3.6em) and
+/// its question (1.45em) with the gap between come to about five rows of the
+/// pane's text, plus one of air above and below.
+const HEADER_ROWS: u16 = 7;
+/// The header pane's label: one `axel_layers` knows, so `axel` again closes
+/// the launcher with its header on top.
+const HEADER_LABEL: &str = "axel";
 /// Share of that layer the prompt keeps; the recent threads get the rest.
 const PROMPT_RATIO: f64 = 0.15;
 /// The prompt's share while it shows the full launch form.
@@ -55,6 +64,11 @@ const TOKENS_LABEL: &str = "tokens";
 const TOKENS_CELLS: (f64, f64) = (48.0, 9.0);
 /// Its bounds when our pane's size is unknown.
 const TOKENS_FALLBACK: [f64; 4] = [0.66, 0.02, 0.32, 0.24];
+/// The token inspector's label. Not one of the launcher's either.
+const INSPECT_LABEL: &str = "inspector";
+/// The token inspector: most of the window, centred, so the list, the
+/// inspector and the sidebar all have room.
+const INSPECT_BOUNDS: [f64; 4] = [0.05, 0.05, 0.90, 0.90];
 
 /// Harness names the new-agent form cycles through: the builtins installed on
 /// this machine, in order (all of them when none is, so the form still offers some).
@@ -103,19 +117,44 @@ pub fn open_launcher() -> Result<()> {
     // The pane `axel` was typed in: a thread docked from the launcher takes its place.
     env.push((ORIGIN_BLOCK_ENV.into(), rex.env().block.clone()));
 
-    // 1. `prompt`: what are we building. Focused, in front.
-    let prompt_cmd = vec![exe.clone(), "ui".into(), "--screen".into(), "launch".into()];
+    // 1. The header: the axolotl and "Why not today?", on top.
+    let header_cmd = vec![exe.clone(), "web".into(), "header".into()];
     let layer = rex
-        .new_floating_terminal_with_focus(PROMPT_LABEL, PROMPT_BOUNDS, &prompt_cmd, cwd.as_deref(), &env, true)
+        .new_floating_terminal_with_focus(HEADER_LABEL, PROMPT_BOUNDS, &header_cmd, cwd.as_deref(), &env, false)
         .context(t!("opening the prompt pane in Rex"))?;
-    // 2. `threads`: recent threads, split in under the prompt, unfocused.
-    if let Some(prompt) = layer.block_ids.first() {
-        let threads_cmd = vec![exe, "ui".into(), "--screen".into(), "threads".into()];
-        if let Err(e) = rex.split_below(prompt, THREADS_LABEL, &threads_cmd, PROMPT_RATIO, cwd.as_deref(), &env, false) {
-            eprintln!("axel: {}", t!("could not open the threads pane: {error}", error = e));
-        }
+    let header = layer.block_ids.first().context(t!("opening the prompt pane in Rex"))?;
+    // 2. `prompt`: what are we building. Focused, under the header.
+    let prompt_cmd = vec![exe.clone(), "ui".into(), "--screen".into(), "launch".into()];
+    let prompt = rex
+        .split_below(header, PROMPT_LABEL, &prompt_cmd, HEADER_RATIO, cwd.as_deref(), &env, true)
+        .context(t!("opening the prompt pane in Rex"))?;
+    // 3. `threads`: recent threads, split in under the prompt, unfocused.
+    let threads_cmd = vec![exe, "ui".into(), "--screen".into(), "threads".into()];
+    let threads = rex.split_below(&prompt, THREADS_LABEL, &threads_cmd, PROMPT_RATIO, cwd.as_deref(), &env, false);
+    match threads {
+        Ok(threads) => fit_header(&rex, header, &prompt, &threads),
+        Err(e) => eprintln!("axel: {}", t!("could not open the threads pane: {error}", error = e)),
     }
     Ok(())
+}
+
+/// Size the header to [`HEADER_ROWS`] whatever the window's height: a share
+/// of the launcher gives a tall window a header of mostly empty rows.  Best
+/// effort: a size Rex won't report or a resize it refuses leaves the share.
+fn fit_header(rex: &axel_rex::Rex, header: &str, prompt: &str, threads: &str) {
+    let sizes = [header, prompt, threads].map(|block| rex.terminal_size(block).ok().map(|s| f64::from(s.rows)));
+    let [Some(header_rows), Some(prompt_rows), Some(thread_rows)] = sizes else { return };
+    let total = header_rows + prompt_rows + thread_rows;
+    if total <= f64::from(HEADER_ROWS) * 2.0 {
+        return;
+    }
+    // Half a row past the goal, so Rex's rounding lands on it.
+    let ratio = ((f64::from(HEADER_ROWS) + 0.5) / total).clamp(0.02, HEADER_RATIO * 2.0);
+    // A pane Rex won't resize keeps its share; the launcher works either way.
+    let _ = rex.api_call(
+        "session.resize_pane",
+        serde_json::json!({ "direction": "vertical", "before_block_id": header, "after_block_id": prompt, "ratio": ratio }),
+    );
 }
 
 /// The split ratio that gives the prompt pane `want` rows, from both panes'
@@ -132,7 +171,7 @@ fn prompt_ratio(rex: &axel_rex::Rex, prompt: &str, threads: &str, want: u16) -> 
     ((f64::from(want) + 0.5) / total).clamp(PROMPT_RATIO, PROMPT_RATIO_EXPANDED)
 }
 
-/// `axel usage`: the tokens pane in the top-right corner of this Rex window,
+/// `axel usage --pane`: the tokens pane in the top-right corner of this Rex window,
 /// or, when it's open, closed. Outside Rex, the same screen right here.
 pub fn toggle_usage() -> Result<()> {
     let Some(env) = axel_rex::detect() else {
@@ -156,6 +195,64 @@ pub fn toggle_usage() -> Result<()> {
     let cwd = std::env::current_dir().ok();
     rex.new_floating_terminal_with_focus(TOKENS_LABEL, bounds, &cmd, cwd.as_deref(), &passthrough_env(), false)
         .context(t!("opening the usage pane in Rex"))?;
+    Ok(())
+}
+
+/// `axel usage`: the usage dashboard in a large floating pane over
+/// this Rex window (Ladybird draws it there, and on Rex's iPhone app), or,
+/// when it's open, closed.  Outside Rex, in the browser.
+pub fn toggle_usage_web() -> Result<()> {
+    let Some(env) = axel_rex::detect() else {
+        return super::web::usage_browser();
+    };
+    let rex = axel_rex::Rex::new(env);
+    let open = floating_layers(&rex, &[USAGE_WEB_LABEL])?;
+    if !open.is_empty() {
+        for layer in open {
+            rex.close_layer(&layer).ok();
+        }
+        return Ok(());
+    }
+    let exe = std::env::current_exe().context(t!("locating the axel binary"))?.to_string_lossy().into_owned();
+    let cmd = vec![exe, "web".into(), "usage".into()];
+    let cwd = std::env::current_dir().ok();
+    rex.new_floating_terminal_with_focus(USAGE_WEB_LABEL, INSPECT_BOUNDS, &cmd, cwd.as_deref(), &passthrough_env(), true)
+        .context(t!("opening the usage dashboard in Rex"))?;
+    Ok(())
+}
+
+/// The terminal usage screen, here: where the dashboard can't be drawn.
+pub(super) fn run_usage_inline() -> Result<()> {
+    run_inline(Some(ScreenArg::Usage), None)
+}
+
+/// The usage dashboard's floating pane.
+const USAGE_WEB_LABEL: &str = "usage dashboard";
+
+/// `axel inspect`: the token inspector in a large floating pane over this
+/// Rex window, or, when it's open, closed. Outside Rex, the same screen
+/// right here. It starts on `thread`, else `$AXEL_THREAD`, else every thread.
+pub fn toggle_inspect(thread: Option<String>) -> Result<()> {
+    let thread = thread.or_else(|| std::env::var("AXEL_THREAD").ok()).filter(|t| !t.trim().is_empty());
+    let Some(env) = axel_rex::detect() else {
+        return run_inline(Some(ScreenArg::Inspect), thread);
+    };
+    let rex = axel_rex::Rex::new(env);
+    let open = floating_layers(&rex, &[INSPECT_LABEL])?;
+    if !open.is_empty() {
+        for layer in open {
+            rex.close_layer(&layer).ok();
+        }
+        return Ok(());
+    }
+    let exe = std::env::current_exe().context(t!("locating the axel binary"))?.to_string_lossy().into_owned();
+    let mut cmd = vec![exe, "ui".into(), "--screen".into(), "inspect".into()];
+    if let Some(thread) = thread {
+        cmd.extend(["--thread".into(), thread]);
+    }
+    let cwd = std::env::current_dir().ok();
+    rex.new_floating_terminal_with_focus(INSPECT_LABEL, INSPECT_BOUNDS, &cmd, cwd.as_deref(), &passthrough_env(), true)
+        .context(t!("opening the token inspector in Rex"))?;
     Ok(())
 }
 
@@ -216,7 +313,7 @@ pub fn run_inline(screen: Option<ScreenArg>, thread: Option<String>) -> Result<(
     if matches!(initial, Screen::Usage(_)) {
         super::usage::start_reconciliation();
         // A thread's tokens pane comes back with the rest of its window; the
-        // floating corner pane (`axel usage`, no thread) is summoned, not kept.
+        // floating corner pane (`axel usage --pane`, no thread) is summoned, not kept.
         if let Some(t) = &thread {
             super::resume::come_back_as(&["ui", "--screen", "usage", "--thread", t], std::env::current_dir().ok().as_deref());
         }
@@ -265,6 +362,9 @@ pub fn run_inline(screen: Option<ScreenArg>, thread: Option<String>) -> Result<(
     let fit_prompt_ref: Option<&dyn Fn(axel_tui::PromptSize)> = if is_prompt { Some(&fit_prompt) } else { None };
     let start_swarm = |thread: &str, command: &str| super::swarm::from_composer(&ctx, thread, command);
     let open_directory = |thread: &str| super::directory::open(&ctx, thread);
+    // From the usage pane, `i` opens the inspector as its own large pane.
+    let open_inspector = || toggle_inspect(None);
+    let open_inspector_ref: Option<&dyn Fn() -> Result<()>> = if ctx.rex.is_some() { Some(&open_inspector) } else { None };
     let deps = Deps {
         store: &ctx.store,
         keystore: &ctx.keystore,
@@ -278,7 +378,7 @@ pub fn run_inline(screen: Option<ScreenArg>, thread: Option<String>) -> Result<(
         fit_prompt: fit_prompt_ref,
         manage_thread: Some(&manage_thread),
         open_controls: None,
-        start_swarm: Some(&start_swarm), open_terminal: None, open_directory: Some(&open_directory),
+        start_swarm: Some(&start_swarm), open_terminal: None, open_directory: Some(&open_directory), open_inspector: open_inspector_ref,
     };
     let outcome = axel_tui::run(deps, initial)?;
     finish(&ctx, outcome, peer.as_ref())
@@ -297,6 +397,10 @@ fn resolve_initial(ctx: &Ctx, screen: Option<ScreenArg>, thread: Option<String>)
         }
         (Some(ScreenArg::Thread), None) => anyhow::bail!("{}", t!("--screen thread needs --thread ID")),
         (Some(ScreenArg::Usage), Some(id)) => Ok(Screen::Usage(Some(resolve_thread_id(ctx, &id)?))),
+        (Some(ScreenArg::Inspect), thread) => {
+            let thread = thread.or_else(|| std::env::var("AXEL_THREAD").ok()).filter(|t| !t.trim().is_empty());
+            Ok(Screen::Inspect(thread.map(|id| resolve_thread_id(ctx, &id)).transpose()?))
+        }
         (other, _) => initial_screen(other),
     }
 }
@@ -433,6 +537,7 @@ fn initial_screen(screen: Option<ScreenArg>) -> Result<Screen> {
         Some(ScreenArg::Thread) => Screen::Dashboard,
         Some(ScreenArg::Threads) => Screen::Threads,
         Some(ScreenArg::Usage) => Screen::Usage(None),
+        Some(ScreenArg::Inspect) => Screen::Inspect(None),
         None => {
             let ctx = Ctx::open()?;
             let owner_pk = ctx.owner()?.public().to_string();
@@ -1032,7 +1137,7 @@ pub fn run_compose(thread_id: &str, return_dashboard: Option<&str>) -> Result<()
     let open_terminal = |thread_id: &str| open_thread_terminal(&ctx, thread_id);
     let start_swarm = |thread: &str, command: &str| super::swarm::from_composer(&ctx, thread, command);
     let open_directory = |thread: &str| super::directory::open(&ctx, thread);
-    let deps = Deps { store: &ctx.store, keystore: &ctx.keystore, cwd, harnesses: harnesses(), send: &send, summon: &summon, runtime_label: &runtime_label, open_thread: None, focus_peer: None, fit_prompt: None, manage_thread: None, open_controls: Some(&open_controls), start_swarm: Some(&start_swarm), open_terminal: Some(&open_terminal), open_directory: Some(&open_directory) };
+    let deps = Deps { store: &ctx.store, keystore: &ctx.keystore, cwd, harnesses: harnesses(), send: &send, summon: &summon, runtime_label: &runtime_label, open_thread: None, focus_peer: None, fit_prompt: None, manage_thread: None, open_controls: Some(&open_controls), start_swarm: Some(&start_swarm), open_terminal: Some(&open_terminal), open_directory: Some(&open_directory), open_inspector: None };
     let (stream, usage) = ctx.rex.as_ref().map(composer_neighbours).unwrap_or_default();
     if let (Some(rex), Some(stream), Some(usage)) = (&ctx.rex, &stream, &usage) {
         fit_usage_pane(rex, usage, stream);
@@ -1267,7 +1372,7 @@ pub fn run_ask(thread_id: &str, item_id: &str) -> Result<()> {
     let runtime_label = |h: &axel_store::Harness| launch::runtime_label(h);
     let start_swarm = |thread: &str, command: &str| super::swarm::from_composer(&ctx, thread, command);
     let open_directory = |thread: &str| super::directory::open(&ctx, thread);
-    let deps = Deps { store: &ctx.store, keystore: &ctx.keystore, cwd, harnesses: harnesses(), send: &send, summon: &summon, runtime_label: &runtime_label, open_thread: None, focus_peer: None, fit_prompt: None, manage_thread: None, open_controls: None, start_swarm: Some(&start_swarm), open_terminal: None, open_directory: Some(&open_directory) };
+    let deps = Deps { store: &ctx.store, keystore: &ctx.keystore, cwd, harnesses: harnesses(), send: &send, summon: &summon, runtime_label: &runtime_label, open_thread: None, focus_peer: None, fit_prompt: None, manage_thread: None, open_controls: None, start_swarm: Some(&start_swarm), open_terminal: None, open_directory: Some(&open_directory), open_inspector: None };
     let ask = |pick: &axel_rex::prompt::Pick, stop: &dyn Fn() -> bool| rex.ask(pick, stop).map_err(anyhow::Error::from);
     match axel_tui::run_rex_question(&deps, thread_id, item_id, &ask)? {
         axel_tui::RexQuestion::Answered | axel_tui::RexQuestion::Left => Ok(()),
@@ -1387,7 +1492,7 @@ pub fn run_answer(thread_id: &str, item_id: &str) -> Result<()> {
     let runtime_label = |h: &axel_store::Harness| launch::runtime_label(h);
     let start_swarm = |thread: &str, command: &str| super::swarm::from_composer(&ctx, thread, command);
     let open_directory = |thread: &str| super::directory::open(&ctx, thread);
-    let deps = Deps { store: &ctx.store, keystore: &ctx.keystore, cwd, harnesses: harnesses(), send: &send, summon: &summon, runtime_label: &runtime_label, open_thread: None, focus_peer: None, fit_prompt: None, manage_thread: None, open_controls: None, start_swarm: Some(&start_swarm), open_terminal: None, open_directory: Some(&open_directory) };
+    let deps = Deps { store: &ctx.store, keystore: &ctx.keystore, cwd, harnesses: harnesses(), send: &send, summon: &summon, runtime_label: &runtime_label, open_thread: None, focus_peer: None, fit_prompt: None, manage_thread: None, open_controls: None, start_swarm: Some(&start_swarm), open_terminal: None, open_directory: Some(&open_directory), open_inspector: None };
     let res = axel_tui::run_answer(deps, thread_id, item_id);
     close_own_layer(&ctx);
     res
@@ -1609,6 +1714,13 @@ pub(super) fn send_to_session(ctx: &Ctx, session_id: &str, cmd: SendCommand) -> 
     let remote = super::host::host_of(ctx, &session)?.is_some();
     let sock = session.socket_path.clone();
     if !remote && sock.is_none() {
+        // A host that never came up would hold every message for good: end
+        // its session, so the next message starts a fresh one.
+        let local = ctx.store.local_environment()?.id;
+        if super::reconcile::never_started(&session, &local, chrono::Utc::now().timestamp()) {
+            ctx.store.end_session(&ctx.owner()?, &session.id, Some(super::reconcile::NEVER_STARTED))?;
+            return Ok(SendReply::Error { message: t!("this agent's session never started, so it was ended; send again to start a new one").into() });
+        }
         return Ok(SendReply::Error { message: t!("the session host is not ready yet").into() });
     }
     let cmd = match cmd {

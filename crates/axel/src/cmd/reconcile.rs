@@ -1,7 +1,8 @@
 //! Reconcile projections with reality: a live session whose Rex pane no longer
-//! exists, or whose detached host's socket refuses, is ended. Cheap (one
-//! `session.view`, one connect per detached host), called when the UI opens
-//! and when threads or sessions are listed.
+//! exists, or whose detached host's socket refuses, is ended, and so is a
+//! managed one whose host never came up. Cheap (one `session.view`, one
+//! connect per detached host), called when the UI opens and when threads or
+//! sessions are listed.
 
 use std::path::Path;
 
@@ -10,7 +11,28 @@ use axel_store::{HostSchema, Session, SessionFilter, SessionRuntime, SessionStat
 
 use super::Ctx;
 
+/// How long a managed session may stay `starting` without its host's socket.
+/// A host binds it within a second or two of starting; two minutes means it
+/// never will (it exited at once, say an older `axel` refusing a newer
+/// database, which leaves its pane open and can't mark the session itself).
+pub const STARTING_SECS_MAX: i64 = 120;
+
+/// The reason a session that never started is ended with.
+pub const NEVER_STARTED: &str = "its session host never started";
+
+/// Whether `session` is a managed one on this machine whose host never
+/// came up: still `starting`, no socket, for over [`STARTING_SECS_MAX`].
+pub fn never_started(session: &Session, local_environment: &str, now: i64) -> bool {
+    session.state == SessionState::Starting
+        && session.runtime == SessionRuntime::Managed
+        && session.socket_path.is_none()
+        && session.environment_id == local_environment
+        && now.saturating_sub(session.started_at) > STARTING_SECS_MAX
+}
+
 pub fn run(ctx: &Ctx) -> Result<usize> {
+    // First, so the sessions below no longer include them.
+    let mut ended = end_never_started(ctx)?;
     let live = ctx.store.list_sessions(SessionFilter {
         states: Some(vec![SessionState::Starting, SessionState::Running, SessionState::Blocked, SessionState::Idle, SessionState::Paused]),
         ..Default::default()
@@ -18,7 +40,6 @@ pub fn run(ctx: &Ctx) -> Result<usize> {
     // Only this machine's sessions: a remote host's Rex ids and sockets mean nothing here.
     let local = ctx.store.local_environment()?.id;
     let ours: Vec<Session> = live.into_iter().filter(|s| s.environment_id == local).collect();
-    let mut ended = 0;
     let database = ctx.store.schema_version()?;
     let gone_hosts: Vec<&Session> = ours.iter().filter(|s| {
         if !host_is_gone(s, now()) {
@@ -65,6 +86,22 @@ pub fn run(ctx: &Ctx) -> Result<usize> {
         }
     }
     Ok(ended)
+}
+
+/// End this machine's managed sessions whose host never came up.
+fn end_never_started(ctx: &Ctx) -> Result<usize> {
+    let starting = ctx.store.list_sessions(SessionFilter { states: Some(vec![SessionState::Starting]), ..Default::default() })?;
+    let local = ctx.store.local_environment()?.id;
+    let now = now();
+    let stale: Vec<Session> = starting.into_iter().filter(|s| never_started(s, &local, now)).collect();
+    if stale.is_empty() {
+        return Ok(0);
+    }
+    let owner = ctx.owner()?;
+    for s in &stale {
+        ctx.store.end_session(&owner, &s.id, Some(NEVER_STARTED))?;
+    }
+    Ok(stale.len())
 }
 
 fn now() -> i64 {
@@ -193,6 +230,24 @@ mod tests {
             ended_reason: None,
             host_schema: None,
         }
+    }
+
+    #[test]
+    fn only_a_local_managed_session_stuck_starting_without_a_socket_never_started() {
+        let now = 10_000;
+        let old = now - STARTING_SECS_MAX - 1;
+        let with = |state: SessionState, runtime: SessionRuntime, socket: bool, started_at: i64| Session {
+            state,
+            runtime,
+            environment_id: "here".into(),
+            ..session(socket.then_some(Path::new("/tmp/s.sock")), started_at)
+        };
+        assert!(never_started(&with(SessionState::Starting, SessionRuntime::Managed, false, old), "here", now));
+        assert!(!never_started(&with(SessionState::Starting, SessionRuntime::Managed, false, now - 5), "here", now), "still coming up");
+        assert!(!never_started(&with(SessionState::Starting, SessionRuntime::Managed, true, old), "here", now), "its host is listening");
+        assert!(!never_started(&with(SessionState::Starting, SessionRuntime::Pane, false, old), "here", now), "a pane session has no socket");
+        assert!(!never_started(&with(SessionState::Starting, SessionRuntime::Managed, false, old), "mini", now), "another machine's");
+        assert!(!never_started(&with(SessionState::Idle, SessionRuntime::Managed, false, old), "here", now));
     }
 
     /// Wait out a dropped listener: a process another test forks at that

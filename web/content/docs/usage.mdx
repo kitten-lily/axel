@@ -7,10 +7,23 @@ Axel counts every session's tokens and estimates what they cost, per agent and p
 thread, over the last hour, the last day and all time. It also keeps an eye on your
 plan's limits, so you know before an agent stalls.
 
+## The dashboard
+
+```bash
+axel usage          # a large Rex pane (Rex's iPhone app shows it too); again to hide it
+axel web usage --browser   # the same page in your browser
+```
+
+Today, the last 7 or 30 days, or all time, in tokens or estimated cost: the total
+against the period before, a dotted chart of what agents read and write, rankings of
+agents, models, threads and days, the hours and weekdays you work, averages per turn,
+where the tokens go (cache, fresh input, output), and a few sentences on what stands
+out and what would bring the spend down. It only reads, and stays on this machine.
+
 ## The tokens pane
 
 ```bash
-axel usage      # a pane in the top-right corner of the Rex window; again to hide it
+axel usage --pane   # a pane in the top-right corner of the Rex window; again to hide it
 ```
 
 Every thread opens with the same pane beside its composer, so it's there while you

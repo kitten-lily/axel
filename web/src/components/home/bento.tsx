@@ -22,9 +22,11 @@ import "./bento.css";
 //   Agents     4 x 1  Component   two specialists and their skills     -
 //   Hosts      3 x 1  Component   the laptop and the mini              -
 //   Guard      3 x 1  Component   four modes, one chosen               the tick lands
+//   Usage      4 x 1  Hero shot   the usage dashboard, off two edges   -
+//   Nous       2 x 1  Component   three harnesses on one Nous key      -
 //
-// Six columns, so the rows split 4/2, 2/4 and 3/3 and no two rows share a
-// seam. Each picture is its own Stage at 1:1; the ones that move play one
+// Six columns, so the rows split 4/2, 2/4, 3/3 and 4/2 and no two rows that
+// touch share a seam. Each picture is its own Stage at 1:1; the ones that move play one
 // beat, once, as the grid scrolls in.
 
 const STEP = 110;
@@ -238,7 +240,7 @@ function Cost() {
   );
 }
 
-const HARNESSES = ["Claude Code", "Codex", "OpenCode", "Goose", "Cursor", "Any ACP agent"];
+const HARNESSES = ["Claude Code", "Codex", "Antigravity", "Hermes", "OpenCode", "Goose", "Cursor", "Any ACP agent"];
 
 function Harnesses() {
   return (
@@ -412,7 +414,66 @@ function Guard() {
   );
 }
 
-/** The features grid: six tiles of three sizes. */
+function Usage() {
+  return (
+    <Tile
+      area="usage"
+      drift={56}
+      lead="See where your tokens go."
+      picture={
+        <div className="vb-shot" aria-hidden>
+          <img src="/media/usage-dashboard.webp" alt="" width={2416} height={1372} loading="lazy" decoding="async" />
+        </div>
+      }
+    >
+      Agents, models, threads and hours ranked, with what to change to spend less.{" "}
+      <code>axel usage</code>
+    </Tile>
+  );
+}
+
+const ON_NOUS = [
+  { harness: "Claude Code", model: "anthropic/claude-opus-5.5" },
+  { harness: "Codex", model: "openai/gpt-5.5" },
+  { harness: "Antigravity", model: "google/gemini-4-carbon" },
+];
+
+function Nous() {
+  const [picture, width] = usePictureWidth();
+  return (
+    <Tile
+      area="nous"
+      lead="One Nous key, three harnesses."
+      picture={
+        <div ref={picture} className="vb-picture" aria-hidden>
+          {width > 0 && (
+            <Stage width={width} height={248} className="vb-stage">
+              {() => (
+                <div className="vb-panel">
+                  {ON_NOUS.map((row) => (
+                    <Row
+                      key={row.harness}
+                      title={<span className="vb-name">{row.harness}</span>}
+                      subtitle={<span className="vb-model">{row.model}</span>}
+                      pad={10}
+                    >
+                      <Badge tone="accent">nous</Badge>
+                    </Row>
+                  ))}
+                </div>
+              )}
+            </Stage>
+          )}
+        </div>
+      }
+    >
+      Claude Code, Codex and Antigravity bill your Nous Portal account. The key never reaches the
+      agent.
+    </Tile>
+  );
+}
+
+/** The features grid: eight tiles of three sizes. */
 export function Bento() {
   return (
     <div className="vb">
@@ -423,6 +484,8 @@ export function Bento() {
         <Agents />
         <Hosts />
         <Guard />
+        <Usage />
+        <Nous />
       </div>
     </div>
   );

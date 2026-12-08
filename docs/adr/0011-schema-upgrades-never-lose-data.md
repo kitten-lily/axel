@@ -30,6 +30,12 @@ same moment could both run the same migration.
   hash of the migration's SQL (comments and whitespace ignored). A database
   whose recorded migration differs from this build's fails with
   `SchemaDiverged` and is not modified. Rows from before checksums are trusted.
+- **One upgrader at a time.** An opener that finds the database below this
+  build's version takes an advisory lock on `axel.db.upgrade-lock` (waiting
+  at most two minutes) before it copies and migrates; the others wait, then
+  find it current and do neither. Without it, a process that opened the file
+  halfway through another's upgrade copied that halfway version too, and
+  keeping the newest two copies deleted the one from before the upgrade.
 - **One migration per `IMMEDIATE` transaction**, re-reading `user_version`
   under the write lock, so concurrent opens apply each step once.
 - **Never adopt orphaned sidecars.** When the main file is missing, a leftover

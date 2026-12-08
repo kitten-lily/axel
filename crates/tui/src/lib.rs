@@ -24,6 +24,7 @@ pub mod declutter;
 pub mod diff;
 mod glue;
 pub mod inbox;
+pub mod inspect;
 pub mod input;
 pub mod launcher;
 pub mod manage;
@@ -77,6 +78,9 @@ pub enum Screen {
     /// Tokens spent, per agent: the corner pane. On one thread (the one
     /// whose window it sits in), or every thread when `None`.
     Usage(Option<String>),
+    /// The model requests the session proxies recorded: the token inspector.
+    /// Scoped to this thread when there is one.
+    Inspect(Option<String>),
 }
 
 /// A completed launcher form, ready for the CLI to turn into a thread.
@@ -163,6 +167,9 @@ pub struct Deps<'a> {
     pub open_terminal: Option<&'a OpenThreadFn<'a>>,
     /// Open the thread's current worktree or project in the system file manager.
     pub open_directory: Option<&'a OpenThreadFn<'a>>,
+    /// Open the token inspector outside this TUI (from the usage pane: a
+    /// large floating pane). `None`, or an error, opens it here instead.
+    pub open_inspector: Option<&'a dyn Fn() -> anyhow::Result<()>>,
 }
 
 /// Run the TUI until the user launches a thread, focuses one, or quits.

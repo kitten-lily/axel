@@ -12,12 +12,14 @@ mod effort;
 mod gc;
 mod doctor;
 mod hook;
+mod inspector;
 mod host;
 mod inbox;
 mod launch;
 mod log;
 mod manage;
 mod policy;
+mod provider;
 mod process_control;
 mod reconcile;
 mod resume;
@@ -130,8 +132,12 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             inbox::send(&text.join(" "), &to, kind)
         }
         Some(Command::Inbox { agent, json }) => inbox::show(agent.as_deref(), json),
-        Some(Command::Usage { refresh: true }) => usage::refresh(),
-        Some(Command::Usage { refresh: false }) => ui::toggle_usage(),
+        Some(Command::Inspect { switch: Some(switch), thread }) => inspector::switch(&Ctx::open()?, switch, thread.as_deref()),
+        Some(Command::Inspect { switch: None, thread }) => ui::toggle_inspect(thread),
+        Some(Command::Provider { command }) => provider::run(&Ctx::open()?, command),
+        Some(Command::Usage { refresh: true, .. }) => usage::refresh(),
+        Some(Command::Usage { pane: true, .. }) => ui::toggle_usage(),
+        Some(Command::Usage { .. }) => ui::toggle_usage_web(),
         Some(Command::Doctor) => doctor::run(),
         Some(Command::Gc) => gc::run(&Ctx::open()?, false).map(|_| ()),
         Some(Command::Mcp) => mcp::run(),
@@ -164,6 +170,9 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Some(Command::Web { command }) => match command {
             crate::cli::WebCommand::Pane { thread, view } => web::pane(&thread, view),
             crate::cli::WebCommand::Serve { thread, view } => web::serve(&thread, view),
+            crate::cli::WebCommand::Header => web::header_pane(),
+            crate::cli::WebCommand::Usage { browser: false } => web::usage_pane(),
+            crate::cli::WebCommand::Usage { browser: true } => web::usage_browser(),
         },
         Some(Command::Sync { host, follow }) => host::sync_cmd(host.as_deref(), follow),
         Some(Command::Schedule { command }) => schedule::run(command),

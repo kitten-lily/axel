@@ -544,7 +544,7 @@ mod tests {
             send: &|_, _| unreachable!(), summon: &|_, _, _, _, _| unreachable!(),
             runtime_label: &|_| unreachable!(), open_thread: None, focus_peer: None,
             fit_prompt: None, manage_thread: None, open_controls: None, open_terminal: None,
-            start_swarm: None, open_directory: None,
+            start_swarm: None, open_directory: None, open_inspector: None,
         };
         let mut view = ThreadView::new("T1", fixtures::data());
         for (action, exit) in [(ThreadAction::Back, ComposeExit::Back), (ThreadAction::Quit, ComposeExit::Quit)] {

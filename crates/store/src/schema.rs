@@ -19,7 +19,7 @@
 //! - **local-only**: `environments`, `projects`, `agents`, `read_frontiers`,
 //!   `session_context`, `plan_limits`, `plan_accounts`, `turn_marks`, `native_usage_sources`,
 //!   `native_usage`, `model_requests`, `inspected_threads`, `thread_views`,
-//!   `agent_declutter`, `thread_agent_declutter`,
+//!   `agent_declutter`, `thread_agent_declutter`, `harness_providers`,
 //!   plus the `sessions.transcript_offset`, `socket_path` and `host_schema` columns.
 
 use rusqlite::Connection;
@@ -676,6 +676,17 @@ const MIGRATIONS: &[&str] = &[
     // re-projection there can carry it.
     r#"
     -- sessions.host_schema: see post_migrate.
+    "#,
+    // v20: who serves each harness's model calls on this machine (ADR 0018;
+    // upstream's v18, renumbered after this fork's v18 and v19).
+    // Local-only, like the provider key it implies: another machine of the
+    // owner may not hold one.  A harness with no row runs on its own provider.
+    r#"
+    CREATE TABLE IF NOT EXISTS harness_providers (
+        harness        TEXT PRIMARY KEY,
+        provider       TEXT NOT NULL,
+        updated_at_ms  INTEGER NOT NULL
+    );
     "#,
 ];
 

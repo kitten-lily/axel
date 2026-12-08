@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Your usage · Axel</title>
+<link rel="icon" type="image/png" href="/axolotl.png">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div class="page">
+  <header class="top">
+    <div class="brand">
+      <img class="mark" src="/axolotl.png" alt="" width="36" height="36">
+      <div class="brand-text">
+        <h1>Your usage</h1>
+        <p id="subtitle" class="dim">Reading your sessions…</p>
+      </div>
+    </div>
+    <div class="switches">
+      <div id="periods" class="segmented" role="tablist" aria-label="Period">
+        <button type="button" role="tab" data-period="today">Today</button>
+        <button type="button" role="tab" data-period="week">7 days</button>
+        <button type="button" role="tab" data-period="month">30 days</button>
+        <button type="button" role="tab" data-period="all">All</button>
+      </div>
+      <div id="metrics" class="segmented small" role="tablist" aria-label="Measure">
+        <button type="button" role="tab" data-metric="tokens">Tokens</button>
+        <button type="button" role="tab" data-metric="cost">Cost</button>
+      </div>
+    </div>
+  </header>
+
+  <section class="card hero" aria-labelledby="hero-label">
+    <div class="hero-head">
+      <div>
+        <p id="hero-label" class="eyebrow">Today</p>
+        <p class="big"><span id="hero-value">–</span><span id="hero-unit" class="unit"></span></p>
+        <p id="hero-meta" class="dim"></p>
+      </div>
+      <div class="hero-side">
+        <span id="hero-delta" class="delta" hidden></span>
+        <p id="hero-average" class="dim"></p>
+      </div>
+    </div>
+    <div class="chart-wrap">
+      <div class="chart-legend">
+        <span><i class="key sent"></i>Sent <b id="sent-peak" class="dim"></b></span>
+        <span id="scrub" class="scrub dim" aria-live="polite"></span>
+        <span><i class="key received"></i>Written <b id="received-peak" class="dim"></b></span>
+      </div>
+      <div id="flow" class="dots-chart" role="img" aria-label="Tokens over time"></div>
+      <div id="flow-axis" class="axis placed dim"></div>
+    </div>
+  </section>
+
+  <section aria-labelledby="insights-title">
+    <h2 id="insights-title" class="section-title">What stands out</h2>
+    <div id="insights" class="insights"></div>
+  </section>
+
+  <section class="grid-rank" aria-label="Rankings">
+    <div class="stack">
+      <article class="card rank">
+        <h2>Agents</h2>
+        <ol id="agents" class="rows"></ol>
+      </article>
+      <article class="card rank">
+        <h2>Models</h2>
+        <ol id="models" class="rows"></ol>
+      </article>
+    </div>
+    <article class="card rank">
+      <h2>Threads</h2>
+      <ol id="threads" class="rows"></ol>
+    </article>
+  </section>
+
+  <section class="card when" aria-label="When you work">
+    <div>
+      <h2>Your hours</h2>
+      <p id="hours-note" class="dim note"></p>
+      <div id="hours" class="dots-chart hours" role="img" aria-label="Tokens by hour of the day"></div>
+      <div class="axis dim hours-axis"><span>00</span><span>06</span><span>12</span><span>18</span><span>24</span></div>
+    </div>
+    <div>
+      <h2>Week at a glance</h2>
+      <p id="week-note" class="dim note"></p>
+      <div id="week" class="week" role="img" aria-label="Tokens by weekday and hour"></div>
+    </div>
+  </section>
+
+  <section class="grid-2" aria-label="Days and averages">
+    <article class="card">
+      <h2>Biggest days</h2>
+      <ol id="days" class="rows"></ol>
+    </article>
+    <article class="card">
+      <h2>Your averages</h2>
+      <dl id="averages" class="stats"></dl>
+      <h3 class="sub">Where the tokens go</h3>
+      <div id="kinds-bar" class="kinds-bar"></div>
+      <ul id="kinds" class="kinds"></ul>
+    </article>
+  </section>
+
+  <footer class="foot dim">
+    <span>Costs are estimates from public prices. Everything here stays on this machine.</span>
+    <span id="updated"></span>
+  </footer>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

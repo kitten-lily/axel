@@ -95,6 +95,11 @@ fn fixture(mode: RuntimeMode, harness: Harness, initial_prompt: Option<&str>) ->
         reply_with: None,
         plan_account: String::new(),
         effort: None,
+        on_turn: None,
+        notices: Vec::new(),
+        adapter_args: Vec::new(),
+        reads_plan_limits: true,
+        background_quiet: None,
         mcp_servers: Vec::new(),
         session_meta: None,
         model: None,
@@ -367,6 +372,23 @@ fn supervised_session_asks_streams_and_records_turns() {
     assert!(pane.contains("turn 1 done · 1 tools"), "{pane}");
     assert!(pane.contains("thinking"), "{pane}");
     assert!(pane.contains("session ended: stopped"), "{pane}");
+}
+
+#[test]
+fn turns_reach_the_turn_hook_and_notices_reach_the_thread() {
+    let mut f = fixture(RuntimeMode::Autopilot, fake_harness(), Some("go"));
+    let turns: Arc<Mutex<Vec<u32>>> = Arc::default();
+    let seen = turns.clone();
+    f.cfg.on_turn = Some(axel_acp::TurnHook(Arc::new(move |turn| seen.lock().unwrap().push(turn))));
+    f.cfg.notices = vec!["the inspector proxy could not start".into()];
+    let host = spawn_host(&f);
+    wait_until("turn recorded", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 1);
+    assert_eq!(*turns.lock().unwrap(), [1]);
+    let items = f.store.items(&f.session_id, 0, 100).unwrap();
+    let notice = items.iter().find(|i| i.kind == ItemKind::Error).expect("the notice is on the thread");
+    assert_eq!(notice.content["message"], "the inspector proxy could not start");
+    send_ok(&f.cfg.socket_path, Command::Stop);
+    host.join().unwrap().unwrap();
 }
 
 #[test]
@@ -976,6 +998,44 @@ fn each_turn_starts_with_what_the_agent_missed_and_notes_wait_for_it() {
     assert_eq!(log.matches("Harmonic is ahead").count(), 1, "what it already saw isn't repeated: {log}");
     send_ok(&sock, Command::Stop);
     host.join().unwrap().unwrap();
+}
+
+#[test]
+fn work_after_the_turn_shows_as_working_until_it_is_over() {
+    let mut f = fixture(RuntimeMode::Autopilot, fake_harness(), Some("background"));
+    f.cfg.background_quiet = Some(Duration::from_millis(400));
+    let host = spawn_host(&f);
+    let status = || f.store.status(&f.session_id).unwrap();
+    wait_until("the turn ended", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 1);
+    wait_until("working in the background", Duration::from_secs(10), || {
+        status().is_some_and(|st| st.state == axel_store::StatusState::Working && st.msg.as_deref() == Some("working in the background"))
+    });
+    // The sub-agent's tool call runs for 900 ms: the session isn't done meanwhile.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(status().unwrap().state, axel_store::StatusState::Working, "its tool call still runs");
+    wait_until("done once it is over", Duration::from_secs(10), || status().is_some_and(|st| st.state == axel_store::StatusState::Done));
+    assert_eq!(status().unwrap().msg.as_deref(), Some("The logs show two stuck channels."), "what it found, not the turn's first words");
+    assert!(f.pane.text().contains("state=working") && f.pane.text().matches("state=done").count() >= 2, "Rex heard done, working, then done");
+    send_ok(&f.cfg.socket_path, Command::Stop);
+    host.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_failed_turn_tells_rex_and_the_status_why() {
+    use base64::Engine;
+    let f = fixture(RuntimeMode::Autopilot, fake_harness(), Some("spend-cap"));
+    let host = spawn_host(&f);
+    wait_until("the failed turn", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 1);
+    wait_until("error status", Duration::from_secs(10), || {
+        f.store.status(&f.session_id).unwrap().is_some_and(|st| st.state == axel_store::StatusState::Error)
+    });
+    let st = f.store.status(&f.session_id).unwrap().unwrap();
+    assert_eq!(st.title.as_deref(), Some("turn 1 error"));
+    assert_eq!(st.msg.as_deref(), Some("You hit your spend cap set by the owner of your workspace."), "the provider's reason, not just \"error\"");
+    send_ok(&f.cfg.socket_path, Command::Stop);
+    host.join().unwrap().unwrap();
+    let reason = base64::prelude::BASE64_STANDARD.encode("You hit your spend cap set by the owner of your workspace.");
+    assert!(f.pane.text().contains("state=error:app=axel:title=") && f.pane.text().contains(&format!(":msg={reason}")), "Rex hears the reason too");
 }
 
 #[test]
@@ -1628,6 +1688,66 @@ fn a_harness_that_is_not_antigravity_is_never_asked_for_its_usage() {
     assert!(f.store.plan_limits().unwrap().iter().all(|l| !l.harness.as_str().starts_with("agy ")));
 }
 
+/// Run the fake agent's plain turn ("Hello, " then "world.") with `triggers`
+/// installed, and return the turn's first assistant message and the pane.
+fn first_reply_with_store_triggers(triggers: &str) -> (axel_store::ConversationItem, String) {
+    let mut f = fixture(RuntimeMode::Autopilot, fake_harness(), Some("hello"));
+    f.cfg.env.push(("FAKE_AGENT_PERMISSION".into(), "0".into()));
+    f.store.connection().execute_batch(triggers).unwrap();
+    let host = spawn_host(&f);
+    let sock = f.cfg.socket_path.clone();
+    wait_until("turn 1 recorded", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 1);
+    send_ok(&sock, Command::Stop);
+    host.join().unwrap().unwrap();
+    let reply = f
+        .store
+        .items(&f.session_id, 0, 1000)
+        .unwrap()
+        .into_iter()
+        .find(|i| i.kind == ItemKind::AssistantMessage)
+        .expect("an assistant message");
+    (reply, f.pane.text())
+}
+
+#[test]
+fn a_failed_write_of_the_last_chunk_is_repaired_when_the_message_closes() {
+    // The text-only write after the last chunk fails; nothing else streams
+    // into the message, so only the closing write can store its tail.
+    // (`rev` unchanged: not the schema's own trigger that bumps it.)
+    let (reply, pane) = first_reply_with_store_triggers(
+        "CREATE TRIGGER lose_tail BEFORE UPDATE ON conversation_items
+           WHEN NEW.rev = OLD.rev AND NEW.status IS OLD.status AND json_extract(NEW.content_json, '$.text') = 'Hello, world.'
+         BEGIN SELECT RAISE(ABORT, 'write rejected'); END;",
+    );
+    assert!(pane.contains("write rejected"), "{pane}");
+    assert_eq!(reply.status, Some(ItemStatus::Completed), "{reply:?}\n{pane}");
+    assert_eq!(reply.content["text"], "Hello, world.");
+}
+
+#[test]
+fn a_failed_insert_of_the_first_chunk_is_repaired_by_the_next() {
+    let (reply, pane) = first_reply_with_store_triggers(
+        "CREATE TRIGGER lose_head BEFORE INSERT ON conversation_items
+           WHEN NEW.kind = 'assistant_message' AND json_extract(NEW.content_json, '$.text') = 'Hello, '
+         BEGIN SELECT RAISE(ABORT, 'write rejected'); END;",
+    );
+    assert!(pane.contains("write rejected"), "{pane}");
+    assert_eq!(reply.status, Some(ItemStatus::Completed), "{reply:?}\n{pane}");
+    assert_eq!(reply.content["text"], "Hello, world.");
+}
+
+#[test]
+fn a_message_whose_every_insert_failed_is_inserted_when_it_closes() {
+    let (reply, pane) = first_reply_with_store_triggers(
+        "CREATE TRIGGER lose_running BEFORE INSERT ON conversation_items
+           WHEN NEW.kind = 'assistant_message' AND NEW.status = 'running'
+         BEGIN SELECT RAISE(ABORT, 'write rejected'); END;",
+    );
+    assert!(pane.contains("write rejected"), "{pane}");
+    assert_eq!(reply.status, Some(ItemStatus::Completed), "{reply:?}\n{pane}");
+    assert_eq!(reply.content["text"], "Hello, world.");
+}
+
 #[test]
 fn slash_commands_wait_and_keep_unseen_context_for_the_next_prompt() {
     const CHILD_FLAG: &str = "AXEL_TEST_SLASH_CHILD";
@@ -1817,66 +1937,6 @@ fn a_permission_stays_answerable_when_its_status_cannot_be_recorded() {
     assert_eq!(item_of(&f, &perm.id).unwrap().status, Some(ItemStatus::Allowed));
     send_ok(&sock, Command::Stop);
     host.join().unwrap().unwrap();
-}
-
-/// Run the fake agent's plain turn ("Hello, " then "world.") with `triggers`
-/// installed, and return the turn's first assistant message and the pane.
-fn first_reply_with_store_triggers(triggers: &str) -> (axel_store::ConversationItem, String) {
-    let mut f = fixture(RuntimeMode::Autopilot, fake_harness(), Some("hello"));
-    f.cfg.env.push(("FAKE_AGENT_PERMISSION".into(), "0".into()));
-    f.store.connection().execute_batch(triggers).unwrap();
-    let host = spawn_host(&f);
-    let sock = f.cfg.socket_path.clone();
-    wait_until("turn 1 recorded", Duration::from_secs(20), || f.store.turns(&f.thread_id).unwrap().len() == 1);
-    send_ok(&sock, Command::Stop);
-    host.join().unwrap().unwrap();
-    let reply = f
-        .store
-        .items(&f.session_id, 0, 1000)
-        .unwrap()
-        .into_iter()
-        .find(|i| i.kind == ItemKind::AssistantMessage)
-        .expect("an assistant message");
-    (reply, f.pane.text())
-}
-
-#[test]
-fn a_failed_write_of_the_last_chunk_is_repaired_when_the_message_closes() {
-    // The text-only write after the last chunk fails; nothing else streams
-    // into the message, so only the closing write can store its tail.
-    // (`rev` unchanged: not the schema's own trigger that bumps it.)
-    let (reply, pane) = first_reply_with_store_triggers(
-        "CREATE TRIGGER lose_tail BEFORE UPDATE ON conversation_items
-           WHEN NEW.rev = OLD.rev AND NEW.status IS OLD.status AND json_extract(NEW.content_json, '$.text') = 'Hello, world.'
-         BEGIN SELECT RAISE(ABORT, 'write rejected'); END;",
-    );
-    assert!(pane.contains("write rejected"), "{pane}");
-    assert_eq!(reply.status, Some(ItemStatus::Completed), "{reply:?}\n{pane}");
-    assert_eq!(reply.content["text"], "Hello, world.");
-}
-
-#[test]
-fn a_failed_insert_of_the_first_chunk_is_repaired_by_the_next() {
-    let (reply, pane) = first_reply_with_store_triggers(
-        "CREATE TRIGGER lose_head BEFORE INSERT ON conversation_items
-           WHEN NEW.kind = 'assistant_message' AND json_extract(NEW.content_json, '$.text') = 'Hello, '
-         BEGIN SELECT RAISE(ABORT, 'write rejected'); END;",
-    );
-    assert!(pane.contains("write rejected"), "{pane}");
-    assert_eq!(reply.status, Some(ItemStatus::Completed), "{reply:?}\n{pane}");
-    assert_eq!(reply.content["text"], "Hello, world.");
-}
-
-#[test]
-fn a_message_whose_every_insert_failed_is_inserted_when_it_closes() {
-    let (reply, pane) = first_reply_with_store_triggers(
-        "CREATE TRIGGER lose_running BEFORE INSERT ON conversation_items
-           WHEN NEW.kind = 'assistant_message' AND NEW.status = 'running'
-         BEGIN SELECT RAISE(ABORT, 'write rejected'); END;",
-    );
-    assert!(pane.contains("write rejected"), "{pane}");
-    assert_eq!(reply.status, Some(ItemStatus::Completed), "{reply:?}\n{pane}");
-    assert_eq!(reply.content["text"], "Hello, world.");
 }
 
 #[test]

@@ -15,26 +15,27 @@
     display: grid;
     gap: var(--gap);
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: 470px 320px 320px 440px 400px 460px;
-    grid-template-areas: 'threads' 'cost' 'harnesses' 'agents' 'hosts' 'guard';
+    grid-template-rows: 470px 320px 400px 440px 400px 460px 480px 440px;
+    grid-template-areas: 'threads' 'cost' 'harnesses' 'agents' 'hosts' 'guard' 'usage' 'nous';
   }
 
   @container (min-width: 620px) {
     & .vb-grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
-      grid-template-rows: 440px 320px 420px 440px;
-      grid-template-areas: 'threads threads' 'cost harnesses' 'agents agents' 'hosts guard';
+      grid-template-rows: 440px 380px 420px 440px 480px 380px;
+      grid-template-areas: 'threads threads' 'cost harnesses' 'agents agents' 'hosts guard' 'usage usage' 'nous nous';
     }
   }
 
   @container (min-width: 940px) {
     & .vb-grid {
       grid-template-columns: repeat(6, minmax(0, 1fr));
-      grid-template-rows: 440px 420px 440px;
+      grid-template-rows: 440px 420px 440px 480px;
       grid-template-areas:
         'threads threads threads threads cost cost'
         'harnesses harnesses agents agents agents agents'
-        'hosts hosts hosts guard guard guard';
+        'hosts hosts hosts guard guard guard'
+        'usage usage usage usage nous nous';
     }
   }
 
@@ -68,6 +69,35 @@
   }
   & .vb-tile--guard {
     grid-area: guard;
+  }
+  & .vb-tile--usage {
+    grid-area: usage;
+  }
+  & .vb-tile--nous {
+    grid-area: nous;
+  }
+
+  /* The usage dashboard, as it ships: wider than its tile, off the right and
+     bottom edges, its window corner on the copy's left edge. */
+  & .vb-shot {
+    position: relative;
+    margin: 24px 0 0 var(--pad);
+    width: max(720px, 118%);
+    border-radius: 16px 0 0 0;
+    overflow: hidden;
+    background: #0e0e11;
+    box-shadow: 0 24px 60px -20px rgb(11 11 12 / 45%), 0 0 0 1px rgb(11 11 12 / 8%);
+
+    & img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+  }
+  & .vb-copy code {
+    font: 500 0.86em/1 ui-monospace, 'SF Mono', Menlo, monospace;
+    color: var(--ink);
+    white-space: nowrap;
   }
 
   /* The one tile in the axolotl's spectrum */

@@ -1,0 +1,190 @@
+/* The usage dashboard.  Depth comes from surface steps on a dark ground,
+   one accent (Axel's coral), and btop's green-to-gold dots for every chart.
+   A Rex pane appends its own --bg, --text and --font-size after this. */
+
+@font-face { font-family: "Axel Mono"; src: url("/fonts/JetBrainsMono-Regular.woff2") format("woff2"); font-weight: 400; }
+@font-face { font-family: "Axel Mono"; src: url("/fonts/JetBrainsMono-Bold.woff2") format("woff2"); font-weight: 700; }
+
+:root {
+  --bg: #0e0e11;
+  --text: #ececf1;
+  --font-size: 15px;
+  --surface: color-mix(in srgb, var(--text) 4.5%, var(--bg));
+  --surface-2: color-mix(in srgb, var(--text) 8%, var(--bg));
+  --surface-3: color-mix(in srgb, var(--text) 13%, var(--bg));
+  --dim: color-mix(in srgb, var(--text) 56%, var(--bg));
+  --faint: color-mix(in srgb, var(--text) 30%, var(--bg));
+  --accent: #ff7565;
+  --dot-low: #6bb484;
+  --dot-mid: #9dc070;
+  --dot-high: #d3b966;
+  --dot-off: color-mix(in srgb, var(--text) 7%, var(--bg));
+  --up: #6bd49a;
+  --down: #ff8a7a;
+  --radius: 18px;
+  --gap: 16px;
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
+  --mono: "Axel Mono", "SF Mono", Menlo, monospace;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html { background: var(--bg); color: var(--text); font: 400 var(--font-size)/1.45 var(--sans); -webkit-text-size-adjust: 100%; }
+body { margin: 0; }
+h1, h2, h3, p, ol, ul { margin: 0; padding: 0; }
+ol, ul { list-style: none; }
+button { font: inherit; color: inherit; }
+.dim { color: var(--dim); }
+.num { font-variant-numeric: tabular-nums; }
+
+.page {
+  max-width: 1180px; margin: 0 auto;
+  padding: max(20px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) max(28px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+  display: grid; gap: calc(var(--gap) * 1.5);
+  grid-template-columns: minmax(0, 1fr);
+}
+/* A grid item takes its content's width by default: the insights' swipe row
+   would widen the whole page past the screen. */
+.page > * { min-width: 0; }
+
+/* Header */
+.top { display: flex; align-items: center; justify-content: space-between; gap: var(--gap); flex-wrap: wrap; }
+.brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.mark { width: 36px; height: 36px; border-radius: 10px; flex: none; }
+.brand-text { min-width: 0; }
+h1 { font-size: 1.35em; font-weight: 700; letter-spacing: -0.01em; line-height: 1.2; }
+#subtitle { font-size: 0.86em; margin-top: 2px; }
+.switches { display: flex; gap: 10px; flex-wrap: wrap; }
+
+.segmented { display: inline-flex; padding: 3px; gap: 2px; background: var(--surface-2); border-radius: 11px; }
+.segmented button {
+  border: 0; background: transparent; padding: 6px 12px; border-radius: 8px;
+  font-size: 0.86em; font-weight: 600; color: var(--dim); cursor: pointer; line-height: 1.3;
+}
+.segmented button[aria-selected="true"] { background: var(--surface-3); color: var(--text); }
+.segmented.small button { padding: 6px 10px; }
+
+/* Cards */
+.card { background: var(--surface); border-radius: var(--radius); padding: 20px; min-width: 0; }
+.card h2, .section-title { font-size: 0.95em; font-weight: 700; letter-spacing: 0.01em; }
+.section-title { margin: 0 4px 10px; }
+h3.sub { font-size: 0.86em; font-weight: 600; color: var(--dim); margin: 22px 0 10px; }
+.note { font-size: 0.86em; margin: 4px 0 14px; }
+
+/* Hero */
+.hero { padding: 22px 22px 18px; }
+.hero-head { display: flex; justify-content: space-between; align-items: flex-start; gap: var(--gap); flex-wrap: wrap; }
+.eyebrow { font-size: 0.82em; font-weight: 600; color: var(--dim); text-transform: uppercase; letter-spacing: 0.06em; }
+.big { font-size: 3em; font-weight: 700; letter-spacing: -0.03em; line-height: 1.1; margin: 6px 0 6px; font-variant-numeric: tabular-nums; }
+.big .unit { font-size: 0.42em; font-weight: 600; color: var(--dim); letter-spacing: 0; margin-left: 8px; }
+#hero-meta { font-size: 0.92em; }
+.hero-side { text-align: right; display: grid; gap: 8px; justify-items: end; }
+#hero-average { font-size: 0.86em; }
+.delta { font-size: 0.86em; font-weight: 700; padding: 4px 10px; border-radius: 999px; background: var(--surface-2); font-variant-numeric: tabular-nums; }
+.delta.up { color: var(--down); }
+.delta.down { color: var(--up); }
+
+.chart-wrap { margin-top: 18px; }
+.chart-legend { display: flex; justify-content: space-between; gap: 10px; font-size: 0.8em; color: var(--dim); margin-bottom: 8px; }
+.chart-legend span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.chart-legend b { font-weight: 500; }
+.key { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.key.sent { background: var(--dot-mid); }
+.key.received { background: var(--dot-high); }
+.scrub { font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; }
+.dots-chart { width: 100%; position: relative; touch-action: pan-y; }
+.dots-chart svg { display: block; width: 100%; }
+.dots-chart .hair { stroke: var(--text); stroke-opacity: 0.35; stroke-width: 1; }
+.axis { display: flex; justify-content: space-between; font-size: 0.76em; margin-top: 8px; font-variant-numeric: tabular-nums; }
+.axis.placed { display: block; position: relative; height: 1.4em; }
+.axis.placed span { position: absolute; top: 0; white-space: nowrap; }
+
+/* Insights */
+.insights { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: var(--gap); }
+.insight { background: var(--surface); border-radius: var(--radius); padding: 18px 18px 16px; display: grid; gap: 6px; align-content: start; }
+.insight .kicker { font-size: 0.76em; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--accent); }
+.insight .headline { font-size: 1.08em; font-weight: 650; line-height: 1.3; }
+.insight .body { font-size: 0.88em; color: var(--dim); line-height: 1.45; }
+
+/* Rankings */
+.grid-rank { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: var(--gap); align-items: start; }
+.stack { display: grid; gap: var(--gap); min-width: 0; }
+.grid-2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--gap); align-items: start; }
+.when { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 28px; }
+.rank h2 { margin-bottom: 12px; }
+.rows { display: grid; gap: 4px; }
+.row { display: grid; grid-template-columns: 26px minmax(0, 1fr) auto; column-gap: 10px; align-items: center; padding: 8px 4px; border-radius: 10px; }
+.row .avatar { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; font-size: 0.74em; font-weight: 700; color: #0e0e11; }
+.row .rank-no { width: 26px; text-align: center; font-size: 0.8em; font-weight: 700; color: var(--faint); font-variant-numeric: tabular-nums; }
+.row .who { min-width: 0; display: grid; gap: 3px; }
+.row .name { font-weight: 600; font-size: 0.92em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row .meta { font-size: 0.76em; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row .value { font-weight: 650; font-size: 0.9em; font-variant-numeric: tabular-nums; text-align: right; }
+.row .value small { display: block; font-weight: 500; font-size: 0.82em; color: var(--dim); }
+.row .bar {
+  grid-column: 2 / 4; margin-top: 7px; height: 6px;
+  background-image: radial-gradient(circle, var(--dot-off) 1.1px, transparent 1.4px);
+  background-size: 6px 6px;
+}
+.row .bar .fill {
+  height: 100%; min-width: 6px;
+  background-image: radial-gradient(circle, var(--dot) 2px, transparent 2.3px);
+  background-size: 6px 6px;
+}
+.fill.low { --dot: var(--dot-low); }
+.fill.mid { --dot: var(--dot-mid); }
+.fill.high { --dot: var(--dot-high); }
+.row.others .name { color: var(--dim); font-weight: 500; }
+.empty { color: var(--dim); font-size: 0.88em; padding: 8px 4px; }
+
+/* Hours and week */
+.week { display: grid; grid-template-columns: 28px minmax(0, 1fr); row-gap: 5px; column-gap: 8px; align-items: center; }
+.week .day { font-size: 0.74em; color: var(--dim); }
+.week svg { display: block; width: 100%; }
+
+/* Averages */
+.stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 14px 0 0; }
+.stats div { background: var(--surface-2); border-radius: 12px; padding: 12px 14px; display: grid; gap: 2px; }
+.stats dt { font-size: 0.76em; color: var(--dim); }
+.stats dd { margin: 0; font-size: 1.25em; font-weight: 700; letter-spacing: -0.01em; font-variant-numeric: tabular-nums; }
+
+/* Kinds */
+.kinds-bar { display: flex; height: 10px; border-radius: 999px; overflow: hidden; background: var(--surface-2); gap: 2px; }
+.kinds-bar span { display: block; height: 100%; min-width: 2px; }
+.kinds { display: grid; gap: 9px; margin-top: 14px; }
+.kinds li { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; gap: 8px; align-items: center; font-size: 0.84em; }
+.kinds .swatch { width: 10px; height: 10px; border-radius: 3px; }
+.kinds .pct { color: var(--dim); font-variant-numeric: tabular-nums; }
+.k-input { background: #6aa8ff; }
+.k-cache-read { background: var(--dot-low); }
+.k-cache-write { background: var(--dot-mid); }
+.k-output { background: var(--dot-high); }
+.k-reasoning { background: var(--accent); }
+
+.foot { display: flex; justify-content: space-between; gap: var(--gap); flex-wrap: wrap; font-size: 0.78em; padding: 0 4px; }
+
+/* Phones: one column, the hero first, nothing cut. */
+@media (max-width: 860px) {
+  .grid-rank, .grid-2, .when { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 520px) {
+  :root { --gap: 12px; --radius: 16px; }
+  .page { gap: 20px; }
+  .top { align-items: flex-start; }
+  .switches { width: 100%; }
+  #periods { flex: 1; }
+  #periods button { flex: 1; padding: 7px 4px; white-space: nowrap; }
+  .big { font-size: 2.5em; }
+  .hero { padding: 18px 16px 14px; }
+  .hero-side { text-align: left; justify-items: start; }
+  .card { padding: 16px; }
+  .scrub { display: none; }
+  /* Insights swipe sideways, as cards do on a phone, instead of stacking. */
+  .insights {
+    display: flex; overflow-x: auto; scroll-snap-type: x mandatory; gap: 10px;
+    margin: 0 calc(-1 * max(20px, env(safe-area-inset-left))); padding: 0 max(20px, env(safe-area-inset-left));
+    scrollbar-width: none;
+  }
+  .insights::-webkit-scrollbar { display: none; }
+  .insight { flex: 0 0 82%; scroll-snap-align: center; }
+}

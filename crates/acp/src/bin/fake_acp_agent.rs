@@ -200,6 +200,30 @@ fn prompt(
         respond(id, json!({ "stopReason": "end_turn" }));
         return;
     }
+    // A turn that ends while work it started goes on: a sub-agent's tool
+    // call and its report arrive after the response, as Claude Code's do.
+    if text == "background" {
+        update(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Started a sub-agent." } }));
+        respond(id, json!({ "stopReason": "end_turn" }));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        update(json!({ "sessionUpdate": "tool_call", "toolCallId": "toolu_bg", "title": "Search the logs", "kind": "search", "status": "in_progress" }));
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "toolu_bg", "status": "completed" }));
+        // Streamed a few words at a time, as agents do.
+        for words in ["The logs ", "show two ", "stuck channels.\nDetails follow."] {
+            update(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": words } }));
+        }
+        return;
+    }
+    // A provider refusing the turn, as Codex relays a workspace's spend cap.
+    if text == "spend-cap" {
+        send(json!({ "jsonrpc": "2.0", "id": id, "error": {
+            "code": -32603,
+            "message": "Internal error: You hit your spend cap set by the owner of your workspace.",
+            "data": { "details": "You hit your spend cap set by the owner of your workspace." },
+        } }));
+        return;
+    }
     if text == "spend-mixed" {
         let usage = json!({ "usage": { "inputTokens": 10, "outputTokens": 50 }, "_meta": { "axel": { "costUsd": 0.5 } } });
         send(json!({ "jsonrpc": "2.0", "method": "_axel/usage", "params": usage }));

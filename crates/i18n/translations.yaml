@@ -761,6 +761,186 @@
 "plan limits":
   zh-Hans: "套餐限额"
 
+# The token inspector (inspect.rs, view/inspect_view.rs).
+"done":
+  zh-Hans: "完成"
+"inspect":
+  zh-Hans: "查看"
+"search":
+  zh-Hans: "搜索"
+"group by turn":
+  zh-Hans: "按轮次分组"
+"fold":
+  zh-Hans: "折叠"
+"help":
+  zh-Hans: "帮助"
+"each tool":
+  zh-Hans: "每个工具"
+"back to the list":
+  zh-Hans: "返回列表"
+"time":
+  zh-Hans: "时间"
+"model":
+  zh-Hans: "模型"
+"endpoint":
+  zh-Hans: "端点"
+"in":
+  zh-Hans: "输入"
+"cached":
+  zh-Hans: "缓存"
+"out":
+  zh-Hans: "输出"
+"took":
+  zh-Hans: "耗时"
+"{n} requests":
+  zh-Hans: "{n} 个请求"
+"live":
+  zh-Hans: "进行中"
+"thread {title}":
+  zh-Hans: "话题 {title}"
+"agent {name}":
+  zh-Hans: "智能体 {name}"
+"all threads":
+  zh-Hans: "全部话题"
+"token inspector":
+  zh-Hans: "token 检查器"
+"context":
+  zh-Hans: "上下文"
+"{n} flagged":
+  zh-Hans: "{n} 项异常"
+"no requests match “{query}”":
+  zh-Hans: "没有请求匹配“{query}”"
+"no turn":
+  zh-Hans: "无轮次"
+"turn {n}":
+  zh-Hans: "第 {n} 轮"
+"in flight":
+  zh-Hans: "进行中"
+"ok":
+  zh-Hans: "成功"
+"error":
+  zh-Hans: "错误"
+"select a request to inspect it":
+  zh-Hans: "选择一个请求以查看详情"
+"inference":
+  zh-Hans: "推理"
+"streamed":
+  zh-Hans: "流式"
+"not streamed":
+  zh-Hans: "非流式"
+"status":
+  zh-Hans: "状态"
+"started":
+  zh-Hans: "开始于"
+"first token":
+  zh-Hans: "首个 token"
+"{input} in · {output} out":
+  zh-Hans: "输入 {input} · 输出 {output}"
+"{read} read · {written} written":
+  zh-Hans: "读取 {read} · 写入 {written}"
+"{pct}% hit":
+  zh-Hans: "命中 {pct}%"
+"cache":
+  zh-Hans: "缓存"
+"reasoning":
+  zh-Hans: "推理过程"
+"throughput":
+  zh-Hans: "吞吐"
+"{n} tokens/s":
+  zh-Hans: "{n} token/秒"
+"{sent} sent · {received} received":
+  zh-Hans: "发送 {sent} · 接收 {received}"
+"first token {time}":
+  zh-Hans: "首个 token {time}"
+"counted when the response ends":
+  zh-Hans: "响应结束后统计"
+"the provider reported no usage":
+  zh-Hans: "服务商未报告用量"
+"{input} in · {cached} cached · {written} written · {output} out":
+  zh-Hans: "输入 {input} · 缓存 {cached} · 写入 {written} · 输出 {output}"
+"context per request, oldest first":
+  zh-Hans: "每个请求的上下文，从早到晚"
+"{n} earlier":
+  zh-Hans: "更早的 {n} 个"
+"no breakdown was recorded for this request":
+  zh-Hans: "此请求没有记录构成明细"
+"{n} messages":
+  zh-Hans: "{n} 条消息"
+"{n} tools":
+  zh-Hans: "{n} 个工具"
+"estimated by size, scaled to the billed tokens":
+  zh-Hans: "按大小估算，并换算到计费 token"
+"estimated by size: about 4 bytes a token":
+  zh-Hans: "按大小估算：约 4 字节一个 token"
+"largest: {part}":
+  zh-Hans: "最大：{part}"
+"{pct}% of this request":
+  zh-Hans: "占此请求的 {pct}%"
+"the cache was rebuilt: {n} tokens written, not read":
+  zh-Hans: "缓存已重建：写入 {n} token，而非读取"
+"system prompt":
+  zh-Hans: "系统提示词"
+"tool definitions":
+  zh-Hans: "工具定义"
+"user text":
+  zh-Hans: "用户文本"
+"assistant text":
+  zh-Hans: "助手文本"
+"tool results":
+  zh-Hans: "工具结果"
+"images":
+  zh-Hans: "图片"
+"other":
+  zh-Hans: "其他"
+"tool results from {tool}":
+  zh-Hans: "{tool} 的工具结果"
+"by agent":
+  zh-Hans: "按智能体"
+"by model":
+  zh-Hans: "按模型"
+"cache hit":
+  zh-Hans: "缓存命中"
+"anomalies":
+  zh-Hans: "异常"
+"nothing unusual":
+  zh-Hans: "没有异常"
+"see the red dots in the list":
+  zh-Hans: "见列表中的红点"
+"cache rebuilt, {n} written":
+  zh-Hans: "缓存已重建，写入 {n}"
+"context {from} → {to} over {n} requests":
+  zh-Hans: "上下文 {from} → {to}，共 {n} 个请求"
+"Token inspector":
+  zh-Hans: "Token 检查器"
+"Every request your agents send to their model: what it cost, and what filled its context.":
+  zh-Hans: "智能体发给模型的每个请求：花了多少，上下文里装了什么。"
+"Nothing was recorded here in the last 24 hours.":
+  zh-Hans: "最近 24 小时内这里没有记录。"
+"then start a managed session.":
+  zh-Hans: "然后启动一个托管会话。"
+"recording off":
+  zh-Hans: "记录已关闭"
+"shows every thread":
+  zh-Hans: "显示全部话题"
+"inspect the request":
+  zh-Hans: "查看该请求"
+"back to the list, then quit":
+  zh-Hans: "返回列表，再按退出"
+"filter: thread, agent, all":
+  zh-Hans: "筛选：话题、智能体、全部"
+"search model, agent and endpoint":
+  zh-Hans: "搜索模型、智能体和端点"
+"fold or unfold a turn":
+  zh-Hans: "折叠或展开一轮"
+"each tool's definition":
+  zh-Hans: "每个工具的定义"
+"page":
+  zh-Hans: "翻页"
+"close this help":
+  zh-Hans: "关闭帮助"
+"keys":
+  zh-Hans: "按键"
+
 # --- axel ---
 # cmd/mod.rs
 "opening ~/.axel/axel.db":
@@ -1538,6 +1718,9 @@
   zh-Hans: "此话题中的所有智能体已恢复自身设置"
 "declutter  {level}":
   zh-Hans: "精简  {level}"
+# cmd/ui.rs: axel inspect
+"opening the token inspector in Rex":
+  zh-Hans: "在 Rex 中打开 token 检查器"
 
 # --- acp ---
 # The session host's pane lines.
@@ -1681,6 +1864,8 @@
 # Desktop notifications and the pane's program status.
 "{who} hit an error":
   zh-Hans: "{who} 遇到错误"
+"{who} hit an error: {reason}":
+  zh-Hans: "{who} 出错：{reason}"
 "{who} stopped":
   zh-Hans: "{who} 已停止"
 "{who} finished":
@@ -2149,3 +2334,114 @@
   zh-Hans: "Hermes 窗格需要终端才能使用首条提示启动交互式对话。"
 "Hermes session history can only be resumed with the same agent and harness; starting fresh on the same thread":
   zh-Hans: "只有使用相同的智能体和运行框架才能恢复 Hermes 会话历史，将在同一线程中启动新会话。"
+
+# The token inspector's proxy, started by the session host (ADR 0017).
+"the token inspector could not start, so this session talks to its provider directly: {error}":
+  zh-Hans: "token 检查器无法启动，因此本会话直接连接其提供方：{error}"
+"the token inspector is behind; some requests go unrecorded":
+  zh-Hans: "token 检查器跟不上，部分请求未被记录"
+"the token inspector could not record a request: {error}":
+  zh-Hans: "token 检查器无法记录一个请求：{error}"
+"the inspector's writer stopped with an error":
+  zh-Hans: "检查器的写入线程因错误而停止"
+"{n} inspector request record(s) pruned":
+  zh-Hans: "已清理 {n} 条检查器请求记录"
+"Open it with `axel inspect`; turn it off with `axel inspect off`.":
+  zh-Hans: "用 `axel inspect` 打开；用 `axel inspect off` 关闭。"
+"This thread's new managed sessions are recorded as they work.":
+  zh-Hans: "这个话题的新托管会话在工作时会被记录。"
+"Inspected threads' new managed sessions are recorded as they work.":
+  zh-Hans: "已开启检查的话题，其新托管会话在工作时会被记录。"
+"Recording is off for this thread: nothing goes through the inspector until you ask.":
+  zh-Hans: "这个话题的记录已关闭：在你开启之前，不会有任何请求经过检查器。"
+"Recording is off for every thread: nothing goes through the inspector until you ask.":
+  zh-Hans: "所有话题的记录均已关闭：在你开启之前，不会有任何请求经过检查器。"
+"Press":
+  zh-Hans: "按"
+"or run":
+  zh-Hans: "或运行"
+"Inside a thread, run":
+  zh-Hans: "在话题中运行"
+"record this thread, or stop":
+  zh-Hans: "记录这个话题，或停止记录"
+"which thread? Pass --thread <id>; inside a thread, its own is used.":
+  zh-Hans: "哪个话题？请传入 --thread <id>；在话题中运行时会使用当前话题。"
+"The token inspector is on for {thread}. Its new managed sessions send their model requests through a local proxy on 127.0.0.1, which records their size, tokens and timing, never their prompts or credentials. Sessions already running are unchanged.":
+  zh-Hans: "Token 检查器已为 {thread} 开启。它的新托管会话会通过 127.0.0.1 上的本地代理发送模型请求，代理只记录请求的大小、token 和耗时，从不记录提示词或凭据。已在运行的会话不受影响。"
+"The token inspector is off for {thread}. Its new managed sessions talk to their provider directly; sessions already running keep their proxy until they end.":
+  zh-Hans: "Token 检查器已为 {thread} 关闭。它的新托管会话会直接连接服务商；已在运行的会话会保留代理，直到结束。"
+"The token inspector is on for {thread}: its new managed sessions are recorded.":
+  zh-Hans: "Token 检查器已为 {thread} 开启：它的新托管会话会被记录。"
+"The token inspector is off for {thread}. Turn it on with `axel inspect on`.":
+  zh-Hans: "Token 检查器已为 {thread} 关闭。用 `axel inspect on` 开启。"
+"The token inspector is off for every thread. Turn it on for one with `axel inspect on --thread <id>`.":
+  zh-Hans: "所有话题的 Token 检查器均已关闭。用 `axel inspect on --thread <id>` 为某个话题开启。"
+"The token inspector is on for {n} threads:":
+  zh-Hans: "Token 检查器已为 {n} 个话题开启："
+"The token inspector is on for 1 thread:":
+  zh-Hans: "Token 检查器已为 1 个话题开启："
+
+# --- providers (ADR 0018) ---  provider 提供方 · key 密钥 · keychain 钥匙串
+"{harness} runs on {provider} from its next session":
+  zh-Hans: "{harness} 从下一个会话起使用 {provider}"
+"{name} does not hold a usable key":
+  zh-Hans: "{name} 中没有可用的密钥"
+"{provider} does not serve {harness}":
+  zh-Hans: "{provider} 不支持 {harness}"
+"could not open the keychain":
+  zh-Hans: "无法打开钥匙串"
+"could not read the Nous key from the keychain":
+  zh-Hans: "无法从钥匙串读取 Nous 密钥"
+"could not remove the Nous key":
+  zh-Hans: "无法移除 Nous 密钥"
+"could not store the Nous key in the keychain":
+  zh-Hans: "无法把 Nous 密钥存入钥匙串"
+"no Nous key on this machine yet: axel provider key nous":
+  zh-Hans: "这台机器上还没有 Nous 密钥：axel provider key nous"
+"Nous key removed":
+  zh-Hans: "已移除 Nous 密钥"
+"Nous key stored in the keychain":
+  zh-Hans: "Nous 密钥已存入钥匙串"
+"Nous key: not set (axel provider key nous)":
+  zh-Hans: "Nous 密钥：未设置（axel provider key nous）"
+"Nous key: set":
+  zh-Hans: "Nous 密钥：已设置"
+"Nous key: unreadable ({error})":
+  zh-Hans: "Nous 密钥：无法读取（{error}）"
+"Nous key":
+  zh-Hans: "Nous 密钥"
+"only Nous takes a key":
+  zh-Hans: "只有 Nous 需要密钥"
+"the key on stdin is longer than {max} bytes":
+  zh-Hans: "标准输入中的密钥超过 {max} 字节"
+"the keychain's Nous key is not usable; set it again with `axel provider key nous`":
+  zh-Hans: "钥匙串中的 Nous 密钥不可用；请用 `axel provider key nous` 重新设置"
+"the session proxy for Nous could not start":
+  zh-Hans: "Nous 的会话代理无法启动"
+"this harness runs on Nous but this machine has no Nous key: axel provider key nous":
+  zh-Hans: "此工具使用 Nous，但这台机器上没有 Nous 密钥：axel provider key nous"
+"unknown provider {provider}: native or nous":
+  zh-Hans: "未知的提供方 {provider}：native 或 nous"
+
+# --- usage dashboard ---  dashboard 仪表板
+"could not open a browser ({error}); open the address above":
+  zh-Hans: "无法打开浏览器（{error}）；请打开上面的地址"
+"opening the usage dashboard in Rex":
+  zh-Hans: "正在 Rex 中打开用量仪表板"
+"the usage dashboard only reads":
+  zh-Hans: "用量仪表板只读"
+"usage dashboard: {url} (Ctrl-C to stop)":
+  zh-Hans: "用量仪表板：{url}（按 Ctrl-C 停止）"
+
+"this agent's session never started, so it was ended; send again to start a new one":
+  zh-Hans: "这个智能体的会话从未启动，已将其结束；再次发送即可启动新的会话"
+"Why not today?":
+  zh-Hans: "为什么不是今天？"
+"the header only shows":
+  zh-Hans: "页头只用于展示"
+"working in the background":
+  zh-Hans: "正在后台工作"
+"· working in the background after turn {turn}":
+  zh-Hans: "· 第 {turn} 轮结束后仍在后台工作"
+"· background work after turn {turn} finished":
+  zh-Hans: "· 第 {turn} 轮之后的后台工作已完成"

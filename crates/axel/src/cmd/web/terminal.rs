@@ -113,11 +113,15 @@ impl PaneSize {
 /// one page load (`guard.rs`).  Without a terminal there is no status line
 /// to hide or size to follow: Ladybird runs as it is, at the ratio of a
 /// pane of unknown size.
+/// `painted` says when the page has its colours: until then Ladybird's frames
+/// (a blank white page, then one without its stylesheet) are held back, so the
+/// pane never flashes white as it opens.
 pub fn run(
     browser: &Path,
     flags: &[&str],
     ratio_for: impl Fn(&PaneSize) -> f64,
     mut on_start: impl FnMut(&PaneSize, f64, &Colors) -> Result<String>,
+    painted: &dyn Fn() -> bool,
 ) -> Result<ExitStatus> {
     let stdin = std::io::stdin().as_raw_fd();
     // SAFETY: isatty only reads the descriptor's type.
@@ -153,7 +157,7 @@ pub fn run(
         *typing_to.lock().map_err(|_| anyhow::anyhow!("the input thread panicked"))? = Some(File::from(master.try_clone()?));
         let mut output = File::from(master);
         let fd = output.as_raw_fd();
-        let ended = match pump(&mut child, &mut output, fd, &mut size, &hung_up, |s| ratio_for(s) != ratio) {
+        let ended = match pump(&mut child, &mut output, fd, &mut size, &hung_up, |s| ratio_for(s) != ratio, painted) {
             Ok(ended) => ended,
             Err(e) => {
                 end(&mut child);
@@ -177,6 +181,41 @@ pub fn run(
     Ok(status)
 }
 
+/// The longest Ladybird's first frames are held back for a page that never
+/// says it is painted: past this the pane shows whatever it has, as before.
+const HOLD_MS_MAX: u64 = 3_000;
+/// The most bytes held back.  A frame of a large pane is a few MiB of
+/// base64; past this they go out rather than pile up.
+const HOLD_BYTES_MAX: usize = 64 * 1024 * 1024;
+/// How often a held pane looks at whether the page is painted.
+const HOLD_TICK_MS: i32 = 30;
+
+/// Ladybird's output held until the page is painted, then let through in one
+/// write, so the pane's first visible frame is the page in its colours.
+struct Hold {
+    held: Option<Vec<u8>>,
+    started: Instant,
+}
+
+impl Hold {
+    fn new() -> Hold {
+        Hold { held: Some(Vec::new()), started: Instant::now() }
+    }
+
+    fn is_holding(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// What to write now of `bytes`: nothing while holding, everything held
+    /// once the page is `painted` (or the hold ran out), then as it comes.
+    fn pass(&mut self, bytes: &[u8], painted: bool) -> Vec<u8> {
+        let Some(held) = self.held.as_mut() else { return bytes.to_vec() };
+        held.extend_from_slice(bytes);
+        let is_over = painted || held.len() > HOLD_BYTES_MAX || self.started.elapsed() >= Duration::from_millis(HOLD_MS_MAX);
+        if is_over { self.held.take().expect("holding") } else { Vec::new() }
+    }
+}
+
 /// Why [`pump`] returned.
 enum Ended {
     Exited(ExitStatus),
@@ -194,6 +233,7 @@ fn pump(
     size: &mut PaneSize,
     hung_up: &AtomicBool,
     wants_new_ratio: impl Fn(&PaneSize) -> bool,
+    painted: &dyn Fn() -> bool,
 ) -> Result<Ended> {
     assert!(size.rows > 0 && size.cols > 0, "a pane has cells");
     let stdin = std::io::stdin().as_raw_fd();
@@ -201,6 +241,7 @@ fn pump(
     let mut chunk = vec![0_u8; CHUNK_BYTES];
     let mut shown = Vec::with_capacity(CHUNK_BYTES);
     let mut stdout = std::io::stdout().lock();
+    let mut hold = Hold::new();
     // Until Ladybird exits, the pane hangs up, or the ratio must change:
     // a Ladybird's life, one tick at a time.
     loop {
@@ -210,19 +251,28 @@ fn pump(
         if let Some(status) = child.try_wait()? {
             return Ok(Ended::Exited(status));
         }
-        if readable(master, TICK_MS)? {
+        let tick = if hold.is_holding() { HOLD_TICK_MS } else { TICK_MS };
+        if readable(master, tick)? {
             match output.read(&mut chunk) {
                 Ok(0) => return Ok(Ended::Exited(child.wait()?)),
                 Ok(n) => {
                     shown.clear();
                     filter.feed(&chunk[..n], &mut shown);
+                    let out = hold.pass(&shown, painted());
                     // A pane that can't be written to is gone.
-                    if stdout.write_all(&shown).and_then(|()| stdout.flush()).is_err() {
+                    if !out.is_empty() && stdout.write_all(&out).and_then(|()| stdout.flush()).is_err() {
                         return Ok(Ended::HungUp);
                     }
                 }
                 // EIO: every writer of the pty is gone, so Ladybird is.
                 Err(_) => return Ok(Ended::Exited(child.wait()?)),
+            }
+        }
+        if hold.is_holding() {
+            let out = hold.pass(&[], painted());
+            // A pane that can't be written to is gone.
+            if !out.is_empty() && stdout.write_all(&out).and_then(|()| stdout.flush()).is_err() {
+                return Ok(Ended::HungUp);
             }
         }
         let Some(now) = pane_size(stdin) else { continue };
@@ -578,6 +628,25 @@ fn readable(fd: RawFd, timeout_ms: i32) -> std::io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn frames_are_held_until_the_page_is_painted_then_go_out_together() {
+        let mut hold = Hold::new();
+        assert!(hold.pass(b"white frame", false).is_empty());
+        assert!(hold.pass(b" unstyled frame", false).is_empty());
+        assert_eq!(hold.pass(b" dark frame", true), b"white frame unstyled frame dark frame", "one write, in order");
+        assert!(!hold.is_holding());
+        assert_eq!(hold.pass(b"next", false), b"next", "then as it comes");
+    }
+
+    #[test]
+    fn a_hold_ends_by_itself_at_its_limits() {
+        let mut hold = Hold::new();
+        let big = vec![b'x'; HOLD_BYTES_MAX + 1];
+        assert_eq!(hold.pass(&big, false).len(), HOLD_BYTES_MAX + 1, "too much to hold");
+        let mut late = Hold { held: Some(Vec::new()), started: Instant::now() - Duration::from_millis(HOLD_MS_MAX) };
+        assert_eq!(late.pass(b"frame", false), b"frame", "a page that never paints is shown anyway");
+    }
+
     use super::*;
 
     fn filtered(status_row: u16, chunks: &[&[u8]]) -> Vec<u8> {

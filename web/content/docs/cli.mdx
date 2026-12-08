@@ -88,6 +88,7 @@ Thread and session ids accept any unique prefix.
 | `axel mcp` | The MCP server, on stdio. |
 | `axel hook claude\|codex` | The hook sink; installed for you at launch. |
 | `axel setup` | Check this machine and create an agent, interactively. Runs by itself the first time. |
-| `axel usage` | The tokens pane in the top-right corner of the Rex window: what each agent spent (last hour, 24 hours, all time), its context fill, and how much of your plan limits is used. Run it again to hide it. See [Tokens and cost](/docs/usage). |
+| `axel usage` | Your usage dashboard: today, 7 days, 30 days or all time, in tokens or cost; agents, models, threads and days ranked; your hours and week; what drives the spend. A large Rex pane (again to hide it), or the browser outside Rex. See [Tokens and cost](/docs/usage). |
+| `axel usage --pane` | The tokens pane in the top-right corner of the Rex window: what each agent spent (last hour, 24 hours, all time), its context fill, and how much of your plan limits is used. Run it again to hide it. |
 | `axel gc` | Prune old turn checkpoints: archived threads after a week; on live threads, after a month, all but each session's latest 20 turns. Runs by itself after `axel thread archive`. |
 | `axel doctor` | Check Rex, the keychain and the database. |

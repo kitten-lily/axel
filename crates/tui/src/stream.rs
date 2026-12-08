@@ -300,6 +300,10 @@ pub struct AgentRecord {
     pub kind: Option<axel_rex::osc::Kind>,
     pub message: Option<String>,
     pub progress: Option<u8>,
+    /// An error another agent has moved past: it reported since, so the
+    /// thread is no longer stuck on it.  It stays this agent's own state; it
+    /// no longer makes the thread's.
+    pub superseded: bool,
 }
 
 /// A record per agent with a live session on the thread, from its status,
@@ -307,10 +311,11 @@ pub struct AgentRecord {
 pub fn agent_records(d: &crate::model::ThreadData) -> Vec<AgentRecord> {
     use crate::model::{ItemKind, ItemStatus, StatusState};
     use axel_rex::osc::{Kind, State};
-    let mut out: Vec<AgentRecord> = Vec::new();
+    // Each record with when its status was last reported (0 when never).
+    let mut out: Vec<(AgentRecord, i64)> = Vec::new();
     for s in &d.live_sessions {
         let id = s.agent_name.to_lowercase();
-        if out.iter().any(|r| r.id == id) {
+        if out.iter().any(|(r, _)| r.id == id) {
             continue;
         }
         let status = d.agents.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(&s.agent_name)).map(|(_, _, st)| *st).unwrap_or(StatusState::Idle);
@@ -346,9 +351,27 @@ pub fn agent_records(d: &crate::model::ThreadData) -> Vec<AgentRecord> {
             axel_store::BlockedKind::Permission => Kind::Permission,
             axel_store::BlockedKind::Auth => Kind::Auth,
         }).or(kind);
-        out.push(AgentRecord { id, state, kind, message, progress: stored.and_then(|row| row.progress) });
+        let updated_at = stored.map_or(0, |row| row.updated_at);
+        out.push((AgentRecord { id, state, kind, message, progress: stored.and_then(|row| row.progress), superseded: false }, updated_at));
     }
-    out
+    mark_superseded(out)
+}
+
+/// Mark each error that another agent reported after: the owner has moved on
+/// from it (another agent took over the work), so it no longer makes the
+/// thread's state.
+fn mark_superseded(records: Vec<(AgentRecord, i64)>) -> Vec<AgentRecord> {
+    use axel_rex::osc::State;
+    let latest_other = |id: &str| records.iter().filter(|(r, _)| r.id != id && r.state != State::Error).map(|(_, at)| *at).max();
+    let marked: Vec<AgentRecord> = records
+        .iter()
+        .map(|(record, at)| {
+            let superseded = record.state == State::Error && latest_other(&record.id).is_some_and(|other| other > *at);
+            AgentRecord { superseded, ..record.clone() }
+        })
+        .collect();
+    debug_assert!(marked.iter().all(|r| !r.superseded || r.state == State::Error), "only an error is superseded");
+    marked
 }
 
 /// Prefer the actionable question or current tool over a generic turn label.
@@ -408,7 +431,8 @@ pub fn thread_activity(agents: &[AgentRecord]) -> ThreadActivity {
         State::Done => 1,
         _ => 0,
     };
-    let top = agents.iter().max_by_key(|r| rank(r.state));
+    // An error another agent has moved past doesn't make the thread failed.
+    let top = agents.iter().filter(|r| !r.superseded).max_by_key(|r| rank(r.state));
     let state = top.map_or(State::Idle, |r| r.state);
     let kind = top.and_then(|r| r.kind);
     let detail = top.and_then(|record| record.message.as_ref().map(|message| format!("{}: {message}", record.id)))
@@ -1014,7 +1038,7 @@ mod tests {
     #[test]
     fn the_bell_rings_when_an_agent_finishes_or_waits_for_you() {
         use axel_rex::osc::State;
-        let rec = |id: &str, state| AgentRecord { id: id.into(), state, kind: None, message: None, progress: None };
+        let rec = |id: &str, state| AgentRecord { id: id.into(), state, kind: None, message: None, progress: None, superseded: false };
         let working = [rec("atlas", State::Working), rec("orion", State::Idle)];
         assert!(chime(&working, &[rec("atlas", State::Done), rec("orion", State::Idle)]), "atlas finished");
         assert!(chime(&working, &[rec("atlas", State::Blocked), rec("orion", State::Idle)]), "atlas waits for you");
@@ -1028,7 +1052,7 @@ mod tests {
         use axel_rex::osc::{Kind, State};
         use base64::Engine;
         let b64 = |s: &str| base64::prelude::BASE64_STANDARD.encode(s);
-        let rec = |id: &str, state, kind| AgentRecord { id: id.into(), state, kind, message: None, progress: None };
+        let rec = |id: &str, state, kind| AgentRecord { id: id.into(), state, kind, message: None, progress: None, superseded: false };
         let root = root_report("Fix the install", &[rec("atlas", State::Idle, None), rec("orion", State::Working, None)]);
         assert!(root.starts_with("\x1b]7501;state=working:app=axel"), "no id: the root record: {root}");
         assert!(root.contains(&format!(":title={}", b64("Fix the install"))) && root.contains(&format!(":msg={}", b64("atlas idle · orion working"))), "{root}");
@@ -1038,9 +1062,29 @@ mod tests {
     }
 
     #[test]
+    fn an_error_another_agent_moved_past_no_longer_fails_the_thread() {
+        use axel_rex::osc::State;
+        let rec = |id: &str, state| AgentRecord { id: id.into(), state, kind: None, message: None, progress: None, superseded: false };
+        // astra failed at 100; opus took over and finished at 200.
+        let moved_on = mark_superseded(vec![(rec("astra", State::Error), 100), (rec("opus", State::Done), 200)]);
+        assert!(moved_on[0].superseded && !moved_on[1].superseded);
+        assert_eq!(moved_on[0].state, State::Error, "astra's own record still says it failed");
+        assert!(root_report("t", &moved_on).starts_with("\x1b]7501;state=done:app=axel"), "the thread is done, not failed");
+        // An error after the others' last word is still the thread's.
+        let latest = mark_superseded(vec![(rec("astra", State::Error), 300), (rec("opus", State::Done), 200)]);
+        assert!(!latest[0].superseded);
+        assert!(root_report("t", &latest).starts_with("\x1b]7501;state=error"));
+        // Alone, an error is the thread's whatever its age.
+        assert!(!mark_superseded(vec![(rec("astra", State::Error), 100)])[0].superseded);
+        // Two errors don't supersede each other.
+        let both = mark_superseded(vec![(rec("astra", State::Error), 100), (rec("opus", State::Error), 200)]);
+        assert!(both.iter().all(|r| !r.superseded));
+    }
+
+    #[test]
     fn the_terminal_title_spins_only_while_an_agent_works() {
         use axel_rex::osc::{Kind, State};
-        let rec = |id: &str, state, kind| AgentRecord { id: id.into(), state, kind, message: None, progress: None };
+        let rec = |id: &str, state, kind| AgentRecord { id: id.into(), state, kind, message: None, progress: None, superseded: false };
         let working = [rec("atlas", State::Idle, None), rec("orion", State::Working, None)];
         assert_eq!(terminal_title("Fix the install", &working, 0), "\x1b]2;⠋ Fix the install\x1b\\");
         assert_eq!(terminal_title("Fix the install", &working, 1), "\x1b]2;⠙ Fix the install\x1b\\", "a frame a tick");

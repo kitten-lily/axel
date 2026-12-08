@@ -126,12 +126,37 @@ pub enum Command {
     /// The built-in Codex ACP agent (what managed Codex sessions run).
     #[command(name = "codex-acp", hide = true)]
     CodexAcp,
-    /// Show the tokens each agent spent, in the top-right corner of this
-    /// Rex window (again to hide it); outside Rex, right here.
+    /// Inspect each request agents send to their model, in a large Rex
+    /// pane (again to hide it); outside Rex, right here.
+    Inspect {
+        /// `on` or `off` records a thread's new managed sessions or stops
+        /// (off until you turn it on); `status` says which.
+        #[command(subcommand)]
+        switch: Option<InspectSwitch>,
+        /// The thread (default: $AXEL_THREAD; the pane: else every thread).
+        #[arg(long, global = true)]
+        thread: Option<String>,
+    },
+    /// Who serves each harness's model calls on this machine: its own
+    /// provider, or Nous Portal on your Nous key.
+    Provider {
+        #[command(subcommand)]
+        command: Option<ProviderCommand>,
+    },
+    /// Your usage dashboard: rankings of agents, models, threads and days,
+    /// peak hours and what drives the spend, in a large Rex pane (again to
+    /// hide it); outside Rex, in your browser.
     Usage {
-        /// Reconcile native logs and print 24-hour estimates instead of opening the pane.
-        #[arg(long)]
+        /// Reconcile native logs and print 24-hour estimates instead of opening the dashboard.
+        #[arg(long, conflicts_with = "pane")]
         refresh: bool,
+        /// The small tokens pane in the top-right corner instead: each agent's
+        /// spend, context fill and plan limits (again to hide it).
+        #[arg(long)]
+        pane: bool,
+        /// What `axel usage` does now; kept so older scripts still work.
+        #[arg(long, hide = true, conflicts_with_all = ["refresh", "pane"])]
+        web: bool,
     },
     /// Check Rex, keystore and database health.
     Doctor,
@@ -315,6 +340,15 @@ pub enum WebCommand {
         thread: String,
         #[arg(long, default_value = "messages", value_name = "messages|composer|activity|controls", value_parser = crate::cmd::display::parse_pane)]
         view: crate::cmd::display::Pane,
+    },
+    /// This pane shows the launcher's header: the axolotl and "Why not today?".
+    #[command(hide = true)]
+    Header,
+    /// This pane shows the usage dashboard (what `axel usage` opens in Rex).
+    Usage {
+        /// Serve it and open it in your browser instead, until interrupted.
+        #[arg(long)]
+        browser: bool,
     },
 }
 
@@ -763,6 +797,41 @@ pub enum ScreenArg {
     Threads,
     /// Tokens spent per agent (the corner pane).
     Usage,
+    /// Each model request and what filled its context (the token inspector).
+    Inspect,
+}
+
+/// `axel provider`'s commands.
+#[derive(Clone, Debug, Subcommand, PartialEq, Eq)]
+pub enum ProviderCommand {
+    /// Each harness's provider, and whether the Nous key is set.
+    Status,
+    /// Run a harness on a provider from its next session: `native` (its own) or `nous`.
+    Use {
+        /// claude, codex or antigravity.
+        harness: String,
+        /// native or nous.
+        provider: String,
+    },
+    /// Store a provider's key in the keychain (typed without echo, or one line of stdin).
+    Key {
+        /// nous.
+        provider: String,
+        /// Remove the stored key instead.
+        #[arg(long)]
+        remove: bool,
+    },
+}
+
+/// The token inspector's switch.
+#[derive(Copy, Clone, Debug, Subcommand, PartialEq, Eq)]
+pub enum InspectSwitch {
+    /// Route the thread's new managed sessions through the local proxy and record their requests.
+    On,
+    /// Let the thread's new managed sessions talk to their provider directly again.
+    Off,
+    /// Say whether the thread is inspected (with no thread: which threads are).
+    Status,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum, PartialEq, Eq)]

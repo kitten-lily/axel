@@ -5,6 +5,18 @@ pub const PAGE: &str = include_str!("assets/page.html");
 pub const CSS: &str = include_str!("assets/app.css");
 pub const JS: &str = include_str!("assets/app.js");
 
+/// The usage dashboard: a page of its own, sharing the server and fonts.
+pub const USAGE_PAGE: &str = include_str!("assets/usage.html");
+pub const USAGE_CSS: &str = include_str!("assets/usage.css");
+pub const USAGE_JS: &str = include_str!("assets/usage.js");
+
+/// The launcher's header: the axolotl and "Why not today?".  No script.
+pub const HEADER_PAGE: &str = include_str!("assets/header.html");
+pub const HEADER_CSS: &str = include_str!("assets/header.css");
+
+/// Axel's axolotl, 160 px square, for the dashboard's header and favicon.
+pub const AXOLOTL_PNG: &[u8] = include_bytes!("assets/axolotl.png");
+
 /// JetBrains Mono 2.304 (SIL OFL 1.1, `assets/fonts/OFL.txt`), the font
 /// Rex's terminal draws with by default (Ghostty's built-in one), which
 /// Ladybird can only use from here: it isn't installed as a system font.
