@@ -1522,7 +1522,7 @@ impl Publisher {
 //   (wait 0) and answers {"target": {session_id, window_id, block_id?}}: an open composer's window and
 //   block, a pending tab's window, or the new tab's window. Publication sends its requests without
 //   blocking the connection: while one waits (up to 5 s) for its answer, clicks that arrive start
-//   their worker at once and ready answers go out (client.reply, not waited on). So neither a slow
+//   their worker at once and ready answers go out (client.reply, abandoned at once: not waited on). So neither a slow
 //   Rex Rune nor a slow click holds the other up.
 pub trait Wire { fn client_id(&self) -> Option<String>; fn send_request(..) -> Result<String, Error>; fn next_message(&mut self, wait: Duration) -> Result<Option<Incoming>, Error>; fn abandon(&mut self, id: &str); }   // impl for Control
 // axel-rex control

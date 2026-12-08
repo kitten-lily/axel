@@ -388,9 +388,12 @@ impl Clicks {
     }
 }
 
-/// Answer a click; its own answer isn't waited for.
+/// Answer a click. Rex's acknowledgement isn't waited for, so nothing stays
+/// awaited for it.
 fn reply(wire: &mut dyn Wire, call_id: &str, result: Value) -> Result<(), axel_rex::Error> {
-    wire.send_request("client.reply", json!({ "call_id": call_id, "result": result })).map(drop)
+    let id = wire.send_request("client.reply", json!({ "call_id": call_id, "result": result }))?;
+    wire.abandon(&id);
+    Ok(())
 }
 
 /// [`Transport`] over the publisher's connection. While a request waits for
@@ -1183,9 +1186,12 @@ mod tests {
         assert_eq!(replies.len(), 2, "{order:?}");
         assert_eq!(replies.iter().find(|(_, p)| p["call_id"] == "c1").unwrap().1["result"], target);
         assert_eq!(replies.iter().find(|(_, p)| p["call_id"] == "c2").unwrap().1["result"], Value::Null, "not shown");
-        // Every stalled put was given up on, so no answer stays awaited.
-        let puts: Vec<String> = wire.sent.iter().enumerate().filter(|(_, (m, _))| m == "client.perform").map(|(i, _)| (i + 1).to_string()).collect();
-        assert_eq!(wire.abandoned, puts);
+        // Every stalled put and both replies were given up on, so no answer stays awaited.
+        let unanswered: Vec<String> = wire.sent.iter().enumerate().filter(|(_, (m, _))| m == "client.perform" || m == "client.reply").map(|(i, _)| (i + 1).to_string()).collect();
+        let mut abandoned = wire.abandoned.clone();
+        abandoned.sort_by_key(|id| id.parse::<usize>().unwrap());
+        assert_eq!(abandoned, unanswered);
+        assert_eq!(unanswered.len(), 5 + 2);
         // Both answered during the first stalled put, before the second Rex Rune's.
         let second_put = order.iter().enumerate().filter(|(_, m)| *m == "client.perform").nth(1).unwrap().0;
         assert!(order.iter().position(|m| m == "reply c1").unwrap() < second_put, "{order:?}");
