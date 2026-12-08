@@ -7,7 +7,7 @@ use rusqlite::{OptionalExtension, Row, ToSql, params, params_from_iter};
 
 use crate::log::{EVENT_COLS, row_envelope};
 use crate::wire::{self, ParticipantAction, kind, tag};
-use crate::{TurnMark,
+use crate::{TurnMark, StatusState,
     Error, Harness, INBOX_SCOPE, Participant, ParticipantRole, Session, SessionFilter, Status, Store, Thread,
     ThreadFilter, ThreadProject, ThreadSummary, ThreadWorkspace, Turn, TurnSummary, Usage,
     UsageSample, UsageTotals, UsageWindows, SessionContext, LimitWindow, PlanLimit,
@@ -549,6 +549,34 @@ impl Store {
              WHERE s.state <> 'ended' ORDER BY st.updated_at DESC, st.session_id"
         ))?;
         let rows = st.query_map([], row_status)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// When `thread_id` last finished: the `updated_at` of its newest `done`
+    /// status, over every session (ended ones too). `None` when it has none,
+    /// or when a working, blocked or failed status came after it.
+    pub fn thread_done_at(&self, thread_id: &str) -> Result<Option<i64>, Error> {
+        let at: Option<i64> = self.conn.query_row(
+            "SELECT MAX(updated_at) FROM status WHERE thread_id = ?1 AND state = ?2
+               AND updated_at >= COALESCE((SELECT MAX(updated_at) FROM status
+                   WHERE thread_id = ?1 AND state IN ('working', 'blocked', 'error')), 0)",
+            params![thread_id, StatusState::Done.as_str()],
+            |r| r.get(0),
+        )?;
+        Ok(at)
+    }
+
+    /// Threads that may show in Rex's Activity list: open or done ones (not
+    /// archived or deleted) with a session that hasn't ended, or a status
+    /// updated at or after `done_since`.
+    pub fn activity_candidates(&self, done_since: i64) -> Result<Vec<String>, Error> {
+        let mut st = self.conn.prepare(
+            "SELECT t.id FROM threads t WHERE t.state IN ('open', 'done') AND (
+                 EXISTS (SELECT 1 FROM sessions s WHERE s.thread_id = t.id AND s.state <> 'ended')
+                 OR EXISTS (SELECT 1 FROM status st WHERE st.thread_id = t.id AND st.updated_at >= ?1))
+             ORDER BY t.id",
+        )?;
+        let rows = st.query_map([done_since], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 

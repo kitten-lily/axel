@@ -1398,8 +1398,8 @@ oversized image is a status line.
 ### Thread activation (issue #21)
 
 Opening a thread from Rex brings its open view to the front instead of
-opening a second tab. The Activity feed that will call this is not built yet:
-it waits on kitten-lily/rex-rune#11.
+opening a second tab. Rex Rune's Activity reaches it through the publisher
+below (Thread Activity).
 
 ```rust
 // axel.lua (MODULE_VERSION 3): rex.action axel_open_thread, args { thread_id: String }?
@@ -1411,11 +1411,18 @@ pub enum Activation { Focused, Opened }
 pub trait Views {
     fn scope(&self) -> (String, String);                 // (REX_SERVER or "", REX_SESSION): lock and record are per scope and thread
     fn composers(&self) -> Result<Vec<String>>;          // client.list: connected clients labelled axel:<window> attached to this session
-    fn thread_of(&self, client: &str) -> Option<String>; // client.perform axel.describe -> result.thread_id; no answer is None
+    fn describe(&self, client: &str) -> Option<Described>; // client.perform axel.describe; no answer is None
     fn focus(&self, client: &str) -> Result<()>;         // client.perform axel.focus
     fn open(&self, thread_id: &str) -> Result<String>;   // what `axel thread split` does; the new tab's window id
     fn focus_window(&self, window_id: &str) -> Result<bool>; // window forward, its `compose` block focused; false when not in this session
+    fn has_window(&self, window_id: &str) -> Result<bool>;   // the window is open in this session (nothing is focused)
 }
+pub struct Described { pub thread_id: String, pub window_id: Option<String>, pub block_id: Option<String> /* the composer's */ }
+pub enum Located { View { client: String, described: Described }, Pending { window_id: String }, Opened { window_id: String } }
+pub fn locate(views: &dyn Views, lock_dir: &Path, thread_id: &str, wait: Duration) -> Result<Located>;
+//   focus_or_open without the focusing: the same lock, record and wait. The publisher passes
+//   wait = 0 and answers with the window at once; the <key>.window record keeps later clicks and a
+//   concurrent `axel thread focus` on that one tab while its composer registers.
 pub fn lock_dir() -> PathBuf;                            // `activate/` beside the database
 pub fn focus_or_open(views: &dyn Views, lock_dir: &Path, thread_id: &str, wait: Duration) -> Result<Activation>;
 //   Holds an exclusive lock on lock_dir/<key>.lock, key = FNV-1a 64 hex of (server, session, thread) (File::lock; a crash lets go). Focuses the first
@@ -1424,9 +1431,114 @@ pub fn focus_or_open(views: &dyn Views, lock_dir: &Path, thread_id: &str, wait: 
 //   answered yet. Else opens a tab, writes its window id to <key>.window, and keeps the lock until
 //   a composer names the thread or `wait` (10 s from the CLI) passes. So concurrent activations open
 //   one tab however slow the composer is. Outside Rex the CLI opens the thread as `split` does there.
-// composer actions (rex_link): axel.describe -> { thread_id, title, block_id } (block_id: the
-//   composer's own block); axel.focus focuses the composer's window, then its block. Terminal and
+// composer actions (rex_link): axel.describe -> { thread_id, title, block_id, window_id?, stream_block_id? }
+//   (block_id: the composer's own block; window_id: its tab now; stream_block_id: the conversation
+//   pane that writes the thread's OSC 7501 records, only while it is open in the composer's tab); axel.focus focuses the composer's window, then its block. Terminal and
 //   web composers (`axel web pane THREAD --view composer`) both register; one client per process.
+// axel (bin) activate, for the publisher
+pub fn composer_clients(listed: &Value, session: Option<&str>) -> Vec<String>;   // connected composers; None: every session
+pub fn is_composer_label(label: &str) -> bool;   // "axel:" prefix, not LABEL
+pub fn described(reply: &Value) -> Option<Described>;
+// axel (bin) ui
+pub fn open_split_window_in(rex: &Rex, thread_id: &str) -> Result<String>;   // `split` in rex's session (replaces open_split_window)
+pub fn has_window(rex: &Rex, window_id: &str) -> Result<bool>;
+// axel-tui exports: AgentRecord, agent_records, ThreadActivity, thread_activity
 // axel-rex control: with no server address, macOS uses ~/Library/Application Support/rex/server.sock;
 //   elsewhere $XDG_RUNTIME_DIR/rex/server.sock, or /run/user/<uid>/rex/server.sock without it (as `rex` does).
 ```
+
+### Thread Activity (issue #21)
+
+Threads whose agents work, wait or failed, and threads that finished in the
+last ten minutes, show in Rex Rune's Activity list even with no tab open.
+Clicking one brings the thread's tab forward or opens one. It follows Rex
+Rune's provider contract (kitten-lily/rex-rune df2e419e,
+`docs/activity-providers.md`); there is no public feed of Axel's own.
+
+```rust
+// axel-tui stream: one record builder for the pane and the publisher
+pub struct ThreadActivity { pub state: osc::State, pub kind: Option<osc::Kind>, pub detail: Option<String> }
+pub fn thread_activity(agents: &[AgentRecord]) -> ThreadActivity;   // most urgent agent (blocked, error, working,
+//   done, idle); detail "<agent>: <message>", else each agent's state; root_report encodes this
+// axel-store
+pub fn thread_done_at(&self, thread_id: &str) -> Result<Option<i64>, Error>;
+//   updated_at (seconds) of the thread's newest `done` status over every session, ended ones
+//   included; None without one, or when a working, blocked or error status is newer. Ending a
+//   session doesn't touch it, and renewing or restarting the publisher can't move it.
+pub fn activity_candidates(&self, done_since: i64) -> Result<Vec<String>, Error>;
+//   Open or done threads (not archived or deleted) with a session that isn't ended, or with a status
+//   updated at or after done_since: the threads worth building a record for.
+// axel (bin) rex_activity
+pub const LABEL: &str = "axel:activity";  PROVIDER: &str = "axel";
+pub const DONE_FOR: i64 = 600 /* s */;  ENTRIES_MAX: usize = 64;  TTL_S: u64 = 180;
+pub struct Entry { pub id /* thread id */, pub title, pub state: osc::State, pub detail: Option<String>, pub block_id: Option<String> }
+pub fn qualify(activity: &ThreadActivity, has_live_sessions: bool, done_at: Option<i64>, now: i64) -> Option<osc::State>;
+//   working, blocked, error: shown; done (now, or every session ended): shown while now - done_at
+//   < DONE_FOR; idle, expired done, archived or deleted: not shown (withdrawn). An empty title is
+//   sent as the id's first characters (Rex Rune requires one); title ≤ 80 and detail ≤ 200 chars.
+pub fn select(entries: Vec<Entry>) -> Vec<Entry>;  // blocked, error, working, done, then thread id; the first 64
+pub trait Transport {                               // the publisher's own rex.control.v1 client
+    fn client_id(&self) -> Option<String>;
+    fn runes(&mut self) -> Result<Vec<String>>;     // client.list + client.inspect offering client.activity.put
+    fn perform(&mut self, rune: &str, action: &str, args: Value) -> Result<(), PerformError>;   // client.perform, timeout_ms 2000
+}
+pub enum PerformError { NotFound, Refused, Other(String) }   // by Rex error code: not_found, refused, anything else
+//   Each Rex Rune stops at its first failure in a tick, so a slow one costs one timeout per tick.
+pub struct Publisher { .. }   // what each Rex Rune holds, as acknowledged puts only
+impl Publisher {
+    pub fn tick(&mut self, t: &mut dyn Transport, wanted: &[Entry], refresh: bool);
+    //   Withdraws first (displaced or gone), then puts what changed. A put that failed, was refused or
+    //   timed out isn't recorded, so the next tick tries it again. On refresh (every 60 s, and the first
+    //   tick) it finds Rex Runes again and marks every entry due for renewal on each (ttl_s 180); an
+    //   entry stays due until that Rex Rune acknowledges it, so a renewal cut short by a failure carries
+    //   on at the next tick, not the next refresh. NotFound drops
+    //   a Rex Rune; Refused (Activity from programs is off) waits for the next refresh. A changed
+    //   client_id (a reconnect without the retained identity) forgets everything and puts it all again;
+    //   the old identity's entries stay until their lease ends.
+    pub fn withdraw_all(&mut self, t: &mut dyn Transport);   // {provider: "axel"} to each, on a clean exit
+}
+// cli (hidden): `axel rex activity --server unix://…`
+//   One per (Axel database, local Rex socket): an flock on $AXEL_HOME/rex-activity/<key>.lock,
+//   key = FNV-1a 64 hex of (Store::default_path(), socket path). A second instance exits at once.
+//   Started detached and best effort (errors ignored) by `axel session host` before harness_env strips
+//   REX_*, and by the dashboard, with the server they run under: `ensure_running(server)` touches
+//   <key>.wanted, then spawns. After 5 minutes with nothing to publish it withdraws, lets go of the
+//   lock, and runs on if <key>.wanted changed meanwhile and it gets the lock back; so a host starting
+//   while it exits is never left without a publisher. Only unix:// servers (this machine).
+//   Client label `axel:activity` (composer lookups skip it); session.attach_all and its reconnect
+//   token, so a drop resumes the same client ID; declares client.activity.activate with args
+//   {provider, id} (strict schema). Every 2 s it reads the store and puts what changed; every 60 s it
+//   renews everything. Entries: provider "axel", id = thread id, title, state, detail, activatable,
+//   ttl_s 180, block_id = stream_block_id of the first composer of the thread by (window_id,
+//   client_id) that names one, looked up every 5 s on a second connection.
+//   enum Pane { Stream(block_id), Legacy }: a composer whose describe has no stream_block_id key
+//   (an older Axel) is a Legacy view. With only Legacy views open (no known pane), the thread's entry
+//   is withdrawn, since that view may list its own row, and put again once they close. A current
+//   composer with stream_block_id null (no pane in its tab, or a web pane) hides nothing. One block per entry is all the contract
+//   takes: other open views of the thread still list their own pane rows beside the entry's
+//   suppressing view. A web conversation pane writes no OSC 7501, so there the entry stays listed.
+//   Clicks: a provider other than "axel" or a thread not in the current set answers null (and
+//   withdraws that id). Otherwise a worker thread runs activate::locate in the clicked session_id
+//   (wait 0) and answers {"target": {session_id, window_id, block_id?}}: an open composer's window and
+//   block, a pending tab's window, or the new tab's window. Publication sends its requests without
+//   blocking the connection: while one waits (up to 5 s) for its answer, clicks that arrive start
+//   their worker at once and ready answers go out (client.reply, abandoned at once: not waited on). So neither a slow
+//   Rex Rune nor a slow click holds the other up.
+pub trait Wire { fn client_id(&self) -> Option<String>; fn send_request(..) -> Result<String, Error>; fn next_message(&mut self, wait: Duration) -> Result<Option<Incoming>, Error>; fn abandon(&mut self, id: &str); }   // impl for Control
+// axel-rex control
+pub struct ActionSpec { pub name: &'static str, pub title: String, pub description: String, pub args: Option<Value> }   // args: a JSON schema Rex checks before the request arrives
+impl Control {
+    pub fn client_id(&self) -> Option<&str>;        // welcome.client.client_id
+    pub fn send_request(&mut self, method: &str, payload: Value) -> Result<String, Error>;   // the request id; no wait
+    pub fn next_message(&mut self, wait: Duration) -> Result<Option<Incoming>, Error>;   // queued events first
+    pub fn abandon(&mut self, id: &str);   // stop awaiting a sent request; its late answer is dropped
+}
+pub enum Incoming { Event(Event), Response { id: String, outcome: Result<Value, Error> } }
+//   Only awaited requests are kept, so abandoned ones pile nothing up. An answer nobody awaits (abandoned,
+//   or one arriving during call()) is dropped. WireTransport abandons every request that timed out or failed.
+pub fn socket_path(server: Option<&str>) -> Result<PathBuf, Error>;   // now public: the lock key's endpoint
+```
+
+Turn on **Settings → Remote Hosts → Activity from programs** for this
+machine in Rex Rune; `axel rex setup` says so. Until then Rex Rune refuses
+the puts, and the publisher tries again each minute.

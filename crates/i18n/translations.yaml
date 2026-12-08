@@ -1771,6 +1771,12 @@
   zh-Hans: "已安装 {file}；智能体的问题现在会出现在每个 Rex 应用中"
 "{file} is up to date":
   zh-Hans: "{file} 已是最新"
+"To list threads in Rex Rune's Activity, turn on Settings → Remote Hosts → Activity from programs for this machine.":
+  zh-Hans: "要在 Rex Rune 的活动列表中显示话题，请为本机打开 设置 → Remote Hosts → Activity from programs。"
+"Axel: Open a thread from Activity":
+  zh-Hans: "Axel：从活动中打开话题"
+"Show the thread's tab, opening one when none is open.":
+  zh-Hans: "显示话题的标签页，没有打开的就新开一个。"
 "Rex questions":
   zh-Hans: "Rex 提问"
 "on every Rex app, Mac and iPhone":

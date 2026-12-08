@@ -3683,3 +3683,43 @@ fn attachment_uses_carry_item_turn_session_and_thread_state() {
     let uses = s.attachment_uses(dir).unwrap();
     assert!(uses.iter().all(|u| u.session_ended && u.thread_state == Some(ThreadState::Archived)), "{uses:?}");
 }
+
+#[test]
+fn activity_keeps_a_finished_threads_clock_after_its_sessions_end() {
+    let s = store();
+    let owner = Keypair::generate();
+    let atlas = Keypair::generate();
+    s.insert_agent(&agent_spec("atlas", &atlas, Some(&owner))).unwrap();
+    let t = s.create_thread(&owner, "t", "i", None).unwrap();
+    let quiet = s.create_thread(&owner, "quiet", "i", None).unwrap();
+    let report = |session: &str, state: StatusState| {
+        s.record_status(&atlas, session, &StatusReport { state, ..Default::default() }).unwrap();
+        s.status(session).unwrap().unwrap().updated_at
+    };
+    assert_eq!(s.activity_candidates(0).unwrap(), Vec::<String>::new());
+
+    let first = s.start_session(&atlas, &new_session(&t.id, &atlas, "mac")).unwrap();
+    assert_eq!(s.activity_candidates(i64::MAX).unwrap(), std::slice::from_ref(&t.id), "a live session counts");
+    report(&first.id, StatusState::Working);
+    assert_eq!(s.thread_done_at(&t.id).unwrap(), None);
+    let done = report(&first.id, StatusState::Done);
+    assert_eq!(s.thread_done_at(&t.id).unwrap(), Some(done));
+
+    // Ended, the thread keeps its clock and stays a candidate while it is recent.
+    s.end_session(&atlas, &first.id, Some("completed")).unwrap();
+    assert_eq!(s.thread_done_at(&t.id).unwrap(), Some(done), "ending doesn't restart it");
+    assert_eq!(s.activity_candidates(done).unwrap(), std::slice::from_ref(&t.id));
+    assert!(s.activity_candidates(done + 1).unwrap().is_empty());
+    assert!(!s.activity_candidates(0).unwrap().contains(&quiet.id));
+
+    // New work after it: no longer finished, then finished again.
+    let second = s.start_session(&atlas, &new_session(&t.id, &atlas, "mac")).unwrap();
+    report(&second.id, StatusState::Working);
+    assert_eq!(s.thread_done_at(&t.id).unwrap(), None);
+    let again = report(&second.id, StatusState::Done);
+    assert_eq!(s.thread_done_at(&t.id).unwrap(), Some(again));
+
+    // Archived, it never shows.
+    s.update_thread(&owner, &t.id, None, Some(ThreadState::Archived)).unwrap();
+    assert!(s.activity_candidates(0).unwrap().is_empty());
+}

@@ -68,7 +68,7 @@ impl ThreadAction {
             ThreadAction::AgentLog => (t!("Axel: Agent log"), t!("Show or hide the agent's session pane.")),
             ThreadAction::Focus => (t!("Axel: Focus the composer"), t!("Put the cursor in this thread's composer.")),
         };
-        ActionSpec { name: self.name(), title: title.to_string(), description: description.to_string() }
+        ActionSpec { name: self.name(), title: title.to_string(), description: description.to_string(), args: None }
     }
 }
 
@@ -157,7 +157,10 @@ fn perform(ctx: &Ctx, thread_id: &str, env: &axel_rex::RexEnv, request: &Perform
     match action {
         ThreadAction::Describe => {
             let thread = ctx.store.get_thread(thread_id)?.context(t!("the thread is gone"))?;
-            Ok(json!({ "thread_id": thread.id, "title": thread.title, "block_id": env.block }))
+            // Where it is now: Rex Rune's Activity points at the tab, and hides
+            // the publisher's row while the conversation pane lists its own.
+            let (window, stream) = super::ui::composer_whereabouts(rex);
+            Ok(json!({ "thread_id": thread.id, "title": thread.title, "block_id": env.block, "window_id": window, "stream_block_id": stream }))
         }
         ThreadAction::Stop => {
             let working: Vec<_> = live_sessions(ctx, thread_id)?

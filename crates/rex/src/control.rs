@@ -53,6 +53,9 @@ pub struct ActionSpec {
     pub name: &'static str,
     pub title: String,
     pub description: String,
+    /// A JSON schema for the action's arguments, which Rex checks before a
+    /// request reaches this client; `None` takes no arguments.
+    pub args: Option<Value>,
 }
 
 /// An event Axel acts on; the rest arrive as [`Event::Other`].
@@ -78,6 +81,14 @@ pub struct PerformRequest {
     pub requester: String,
 }
 
+/// What [`Control::next_message`] read: an event, or the answer to a
+/// request sent with [`Control::send_request`].
+#[derive(Debug)]
+pub enum Incoming {
+    Event(Event),
+    Response { id: String, outcome: Result<Value, Error> },
+}
+
 /// One open control connection.
 pub struct Control {
     socket: WebSocket<UnixStream>,
@@ -85,6 +96,9 @@ pub struct Control {
     events: VecDeque<Value>,
     events_dropped: u64,
     reconnect_token: Option<String>,
+    client_id: Option<String>,
+    /// Requests sent without waiting and still awaited.
+    sent: Sent,
 }
 
 impl Control {
@@ -100,7 +114,7 @@ impl Control {
         request.headers_mut().insert("Sec-WebSocket-Protocol", protocol);
         let (socket, _) = tungstenite::client(request, stream).map_err(|e| connection(format!("handshake: {e}")))?;
         socket.get_ref().set_read_timeout(Some(READ_POLL)).map_err(|e| connection(e.to_string()))?;
-        let mut control = Control { socket, request_id_next: 1, events: VecDeque::new(), events_dropped: 0, reconnect_token: None };
+        let mut control = Control { socket, request_id_next: 1, events: VecDeque::new(), events_dropped: 0, reconnect_token: None, client_id: None, sent: Sent::default() };
         control.hello(info, reconnect_token)?;
         Ok(control)
     }
@@ -108,6 +122,12 @@ impl Control {
     /// The token that continues this client after its connection drops.
     pub fn reconnect_token(&self) -> Option<&str> {
         self.reconnect_token.as_deref()
+    }
+
+    /// The id Rex gave this client: the same after a resumed connection,
+    /// a new one when Rex didn't take the reconnect token.
+    pub fn client_id(&self) -> Option<&str> {
+        self.client_id.as_deref()
     }
 
     /// How many events were dropped because nobody read them in time.
@@ -140,6 +160,7 @@ impl Control {
             return Err(connection(format!("Rex speaks API revision {revision}; Axel needs {API_MIN_REVISION} or later")));
         }
         self.reconnect_token = welcome.pointer("/client/reconnect_token").and_then(Value::as_str).map(String::from);
+        self.client_id = welcome.pointer("/client/client_id").and_then(Value::as_str).map(String::from);
         Ok(())
     }
 
@@ -152,12 +173,47 @@ impl Control {
         self.send(json!({"type": "request", "id": id, "method": method, "payload": payload}).to_string())?;
         let deadline = Instant::now() + CALL_TIMEOUT;
         let response = self.read_until(deadline, |m| m["type"] == "response" && m["id"] == id.as_str())?;
-        if let Some(error) = response.get("error").filter(|e| !e.is_null()) {
-            let message = error["message"].as_str().unwrap_or("unknown error");
-            let code = error["code"].as_str().unwrap_or("internal");
-            return Err(Error::Rex { method: method.to_string(), stderr: format!("{code}: {message}") });
+        response_outcome(method, &response)
+    }
+
+    /// Send a request without waiting for its answer, which comes back from
+    /// [`Control::next_message`] under the returned id.
+    pub fn send_request(&mut self, method: &str, payload: Value) -> Result<String, Error> {
+        assert!(payload.is_object(), "{method}: a payload is a JSON object");
+        let id = self.request_id_next.to_string();
+        self.request_id_next += 1;
+        self.send(json!({"type": "request", "id": id, "method": method, "payload": payload}).to_string())?;
+        self.sent.track(&id, method);
+        Ok(id)
+    }
+
+    /// The next event, or answer to a [`Control::send_request`], waiting up
+    /// to `wait` for one.
+    pub fn next_message(&mut self, wait: Duration) -> Result<Option<Incoming>, Error> {
+        if let Some(message) = self.events.pop_front() {
+            return Ok(Some(Incoming::Event(parse_event(&message))));
         }
-        Ok(response.get("payload").cloned().unwrap_or(Value::Null))
+        let deadline = Instant::now() + wait;
+        loop {
+            match self.read_until(deadline, |m| m["type"] == "event" || m["type"] == "response") {
+                Ok(message) if message["type"] == "event" => return Ok(Some(Incoming::Event(parse_event(&message)))),
+                Ok(message) => {
+                    let id = message["id"].as_str().unwrap_or_default().to_string();
+                    // An answer nobody awaits (abandoned, or another call's) is dropped.
+                    if let Some(method) = self.sent.answered(&id) {
+                        return Ok(Some(Incoming::Response { outcome: response_outcome(&method, &message), id }));
+                    }
+                }
+                Err(Error::Timeout) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Stop awaiting a [`Control::send_request`]: its answer, if it ever
+    /// comes, is dropped.
+    pub fn abandon(&mut self, id: &str) {
+        self.sent.abandon(id);
     }
 
     /// Offer `actions` to other clients, replacing any offered before.
@@ -166,7 +222,11 @@ impl Control {
             .iter()
             .map(|a| {
                 assert!(a.name.contains('.'), "client action {} must contain a dot", a.name);
-                json!({"name": a.name, "kind": "client", "title": a.title, "description": a.description, "category": "Axel"})
+                let mut action = json!({"name": a.name, "kind": "client", "title": a.title, "description": a.description, "category": "Axel"});
+                if let Some(args) = &a.args {
+                    action["args"] = args.clone();
+                }
+                action
             })
             .collect();
         self.call("client.keymap", json!({"actions": declared, "server_actions": "none"})).map(|_| ())
@@ -201,6 +261,12 @@ impl Control {
             if matches(&message) {
                 return Ok(message);
             }
+            if message["type"] == "response"
+                && let Some(id) = message["id"].as_str()
+            {
+                // A sent request's answer nobody waited for: forget it.
+                self.sent.abandon(id);
+            }
             if message["type"] == "event" {
                 if self.events.len() == EVENTS_QUEUED_MAX {
                     self.events.pop_front();
@@ -229,6 +295,39 @@ impl Control {
     fn send(&mut self, text: String) -> Result<(), Error> {
         self.socket.send(Message::text(text)).map_err(|e| connection(format!("send: {e}")))
     }
+}
+
+/// Requests sent with [`Control::send_request`] and still awaited, by id:
+/// their method, for errors.
+#[derive(Debug, Default)]
+struct Sent(std::collections::HashMap<String, String>);
+
+impl Sent {
+    fn track(&mut self, id: &str, method: &str) {
+        self.0.insert(id.to_string(), method.to_string());
+    }
+    /// The method of an awaited request that was answered; `None` when it
+    /// wasn't awaited, so the answer is dropped.
+    fn answered(&mut self, id: &str) -> Option<String> {
+        self.0.remove(id)
+    }
+    fn abandon(&mut self, id: &str) {
+        self.0.remove(id);
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// A response's payload, or its error as `{code}: {message}`.
+fn response_outcome(method: &str, response: &Value) -> Result<Value, Error> {
+    if let Some(error) = response.get("error").filter(|e| !e.is_null()) {
+        let message = error["message"].as_str().unwrap_or("unknown error");
+        let code = error["code"].as_str().unwrap_or("internal");
+        return Err(Error::Rex { method: method.to_string(), stderr: format!("{code}: {message}") });
+    }
+    Ok(response.get("payload").cloned().unwrap_or(Value::Null))
 }
 
 fn connection(message: String) -> Error {
@@ -267,7 +366,7 @@ pub fn parse_event(message: &Value) -> Event {
 
 /// The socket a server address names. Only Unix sockets: Axel runs on the
 /// machine its Rex server runs on.
-fn socket_path(server: Option<&str>) -> Result<PathBuf, Error> {
+pub fn socket_path(server: Option<&str>) -> Result<PathBuf, Error> {
     match server {
         Some(address) => {
             let path = address
@@ -340,6 +439,21 @@ mod tests {
             assert_eq!(default_socket(Some("/home/me".into()), None, 1000).unwrap(), PathBuf::from("/run/user/1000/rex/server.sock"));
             assert_eq!(default_socket(None, Some("".into()), 1000).unwrap(), PathBuf::from("/run/user/1000/rex/server.sock"));
         }
+    }
+
+    #[test]
+    fn abandoned_requests_leave_nothing_awaited_and_late_answers_are_dropped() {
+        let mut sent = Sent::default();
+        for n in 0..1_000 {
+            let id = n.to_string();
+            sent.track(&id, "client.perform");
+            sent.abandon(&id); // Its wait timed out.
+        }
+        assert_eq!(sent.len(), 0, "repeated unanswered requests pile nothing up");
+        assert_eq!(sent.answered("7"), None, "a late answer is ignored");
+        sent.track("1001", "client.reply");
+        assert_eq!(sent.answered("1001").as_deref(), Some("client.reply"));
+        assert_eq!(sent.len(), 0);
     }
 
     #[test]

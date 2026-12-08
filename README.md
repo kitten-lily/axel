@@ -130,6 +130,10 @@ You'll need [Rex](https://www.superlogical.com/rex) and a harness:
 [OpenCode](https://opencode.ai), [Goose](https://goose-docs.ai), [Cursor](https://cursor.com/cli) or
 [another](https://axel.md/docs/installation#harnesses). Details in the [installation guide](https://axel.md/docs/installation).
 
+In Rex Rune, turn on **Settings → Remote Hosts → Activity from programs** for this
+machine: threads whose agents work, wait for you or just finished then show in its
+Activity list even with their tab closed, and a click opens or brings back the tab.
+
 ### Experimental web panes with Ladybird
 
 Web panes are opt-in. Install a [Ladybird build](https://ladybird.org/) with
