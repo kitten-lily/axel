@@ -48,7 +48,7 @@ pub enum PromptSize {
     /// The full launch form, which takes most of the layer.
     Form,
 }
-pub use stream::{RedirectInputFn, StreamInput, activity_text, run_stream};
+pub use stream::{AgentRecord, RedirectInputFn, StreamInput, ThreadActivity, activity_text, agent_records, run_stream, thread_activity};
 pub use thread::{SendCommand, SendReply};
 pub use util::{relative_time, slugify};
 

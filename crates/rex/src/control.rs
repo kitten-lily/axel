@@ -53,6 +53,9 @@ pub struct ActionSpec {
     pub name: &'static str,
     pub title: String,
     pub description: String,
+    /// A JSON schema for the action's arguments, which Rex checks before a
+    /// request reaches this client; `None` takes no arguments.
+    pub args: Option<Value>,
 }
 
 /// An event Axel acts on; the rest arrive as [`Event::Other`].
@@ -85,6 +88,7 @@ pub struct Control {
     events: VecDeque<Value>,
     events_dropped: u64,
     reconnect_token: Option<String>,
+    client_id: Option<String>,
 }
 
 impl Control {
@@ -100,7 +104,7 @@ impl Control {
         request.headers_mut().insert("Sec-WebSocket-Protocol", protocol);
         let (socket, _) = tungstenite::client(request, stream).map_err(|e| connection(format!("handshake: {e}")))?;
         socket.get_ref().set_read_timeout(Some(READ_POLL)).map_err(|e| connection(e.to_string()))?;
-        let mut control = Control { socket, request_id_next: 1, events: VecDeque::new(), events_dropped: 0, reconnect_token: None };
+        let mut control = Control { socket, request_id_next: 1, events: VecDeque::new(), events_dropped: 0, reconnect_token: None, client_id: None };
         control.hello(info, reconnect_token)?;
         Ok(control)
     }
@@ -108,6 +112,12 @@ impl Control {
     /// The token that continues this client after its connection drops.
     pub fn reconnect_token(&self) -> Option<&str> {
         self.reconnect_token.as_deref()
+    }
+
+    /// The id Rex gave this client: the same after a resumed connection,
+    /// a new one when Rex didn't take the reconnect token.
+    pub fn client_id(&self) -> Option<&str> {
+        self.client_id.as_deref()
     }
 
     /// How many events were dropped because nobody read them in time.
@@ -140,6 +150,7 @@ impl Control {
             return Err(connection(format!("Rex speaks API revision {revision}; Axel needs {API_MIN_REVISION} or later")));
         }
         self.reconnect_token = welcome.pointer("/client/reconnect_token").and_then(Value::as_str).map(String::from);
+        self.client_id = welcome.pointer("/client/client_id").and_then(Value::as_str).map(String::from);
         Ok(())
     }
 
@@ -166,7 +177,11 @@ impl Control {
             .iter()
             .map(|a| {
                 assert!(a.name.contains('.'), "client action {} must contain a dot", a.name);
-                json!({"name": a.name, "kind": "client", "title": a.title, "description": a.description, "category": "Axel"})
+                let mut action = json!({"name": a.name, "kind": "client", "title": a.title, "description": a.description, "category": "Axel"});
+                if let Some(args) = &a.args {
+                    action["args"] = args.clone();
+                }
+                action
             })
             .collect();
         self.call("client.keymap", json!({"actions": declared, "server_actions": "none"})).map(|_| ())
@@ -267,7 +282,7 @@ pub fn parse_event(message: &Value) -> Event {
 
 /// The socket a server address names. Only Unix sockets: Axel runs on the
 /// machine its Rex server runs on.
-fn socket_path(server: Option<&str>) -> Result<PathBuf, Error> {
+pub fn socket_path(server: Option<&str>) -> Result<PathBuf, Error> {
     match server {
         Some(address) => {
             let path = address

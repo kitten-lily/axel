@@ -877,6 +877,14 @@ pub enum RexCommand {
         #[arg(long)]
         remove: bool,
     },
+    /// Publish threads to Rex Rune's Activity list (issue #21); session
+    /// hosts and the dashboard start it.
+    #[command(hide = true)]
+    Activity {
+        /// The Rex server (`unix://…`); without it, this account's own.
+        #[arg(long)]
+        server: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]

@@ -387,10 +387,20 @@ pub fn chime(before: &[AgentRecord], now: &[AgentRecord]) -> bool {
     })
 }
 
-/// The pane's root record: the most urgent agent state (blocked, error,
-/// working, done, then idle), the thread's title, and each agent's state.
-pub fn root_report(title: &str, agents: &[AgentRecord]) -> String {
-    use axel_rex::osc::{Report, State, encode};
+/// The thread as a whole: what the pane's root record shows, and what the
+/// Activity publisher puts for a thread with no pane open (issue #21).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadActivity {
+    pub state: axel_rex::osc::State,
+    pub kind: Option<axel_rex::osc::Kind>,
+    /// The most urgent agent's message, else each agent's state.
+    pub detail: Option<String>,
+}
+
+/// The most urgent agent state (blocked, error, working, done, then idle),
+/// with that agent's kind and message.
+pub fn thread_activity(agents: &[AgentRecord]) -> ThreadActivity {
+    use axel_rex::osc::State;
     let rank = |s: State| match s {
         State::Blocked => 4,
         State::Error => 3,
@@ -401,9 +411,16 @@ pub fn root_report(title: &str, agents: &[AgentRecord]) -> String {
     let top = agents.iter().max_by_key(|r| rank(r.state));
     let state = top.map_or(State::Idle, |r| r.state);
     let kind = top.and_then(|r| r.kind);
-    let msg = top.and_then(|record| record.message.as_ref().map(|message| format!("{}: {message}", record.id)))
+    let detail = top.and_then(|record| record.message.as_ref().map(|message| format!("{}: {message}", record.id)))
         .unwrap_or_else(|| agents.iter().map(|r| format!("{} {}", r.id, r.state.as_str())).collect::<Vec<_>>().join(" · "));
-    encode(&Report { state, id: None, kind, progress: None, app: Some("axel"), title: Some(title), msg: (!msg.is_empty()).then_some(msg.as_str()) })
+    ThreadActivity { state, kind, detail: (!detail.is_empty()).then_some(detail) }
+}
+
+/// The pane's root record: [`thread_activity`] under the thread's title.
+pub fn root_report(title: &str, agents: &[AgentRecord]) -> String {
+    use axel_rex::osc::{Report, encode};
+    let activity = thread_activity(agents);
+    encode(&Report { state: activity.state, id: None, kind: activity.kind, progress: None, app: Some("axel"), title: Some(title), msg: activity.detail.as_deref() })
 }
 
 /// The pane's terminal title (OSC 2): the thread's title, behind a spinner

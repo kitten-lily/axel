@@ -207,6 +207,10 @@ pub fn run_inline(screen: Option<ScreenArg>, thread: Option<String>) -> Result<(
     super::reconcile::run(&ctx).ok();
     // Remote hosts still working for us (e.g. after a reboot) resume syncing.
     super::host::resume_followers(&ctx);
+    // Threads show in Rex Rune's Activity while this Rex runs (issue #21).
+    if let Some(rex) = &ctx.rex {
+        super::rex_activity::ensure_running(rex.env().server.as_deref());
+    }
 
     let initial = resolve_initial(&ctx, screen, thread.clone())?;
     if matches!(initial, Screen::Usage(_)) {
@@ -498,6 +502,30 @@ pub fn window_of_block(rex: &axel_rex::Rex, block_id: &str) -> Result<Option<Str
     Ok(locate_block(rex, block_id)?.map(|(w, _)| w))
 }
 
+/// Where this composer is: its tab, and the conversation pane it serves
+/// when that is open in the same tab (the pane whose OSC 7501 records Rex
+/// Rune lists). Read from the layout each time, so a closed or moved pane
+/// isn't named.
+pub(super) fn composer_whereabouts(rex: &axel_rex::Rex) -> (Option<String>, Option<String>) {
+    let Ok(view) = rex.view() else { return (None, None) };
+    let window = window_in_view(&view, &rex.env().block);
+    let stream = window.as_ref().and_then(|w| stream_block(rex).filter(|s| window_in_view(&view, s).as_ref() == Some(w)));
+    (window, stream)
+}
+
+/// The window of `block_id` in a `session.view`.
+fn window_in_view(view: &serde_json::Value, block_id: &str) -> Option<String> {
+    view.get("windows")?.as_array()?.iter().find_map(|window| {
+        let layers = window.get("layers")?.as_array()?;
+        let blocks = layers.iter().filter_map(|l| l.get("blocks")?.as_array()).flatten();
+        blocks
+            .into_iter()
+            .any(|b| b.get("block_id").and_then(|i| i.as_str()) == Some(block_id))
+            .then(|| window.get("window_id").and_then(|i| i.as_str()).map(String::from))
+            .flatten()
+    })
+}
+
 /// (window_id, floating layer_id if any) for a block.
 fn locate_block(rex: &axel_rex::Rex, block_id: &str) -> Result<Option<(String, Option<String>)>> {
     let view = rex.view()?;
@@ -528,11 +556,18 @@ pub fn open_split(thread_id: &str) -> Result<()> {
     open_split_tab(&ctx, thread_id, None).map(drop)
 }
 
-/// Open `thread_id` in a new tab of this Rex session, as `axel thread split`
-/// does there; the tab's window id.
-pub fn open_split_window(thread_id: &str) -> Result<String> {
-    let ctx = Ctx::open()?;
-    open_split_tab(&ctx, thread_id, None)
+/// Open `thread_id` in a new tab of `rex`'s session, which need not be the
+/// one this process runs in (an Activity click names its own); the tab's
+/// window id.
+pub fn open_split_window_in(rex: &axel_rex::Rex, thread_id: &str) -> Result<String> {
+    let store = axel_store::Store::open_default().context(t!("opening ~/.axel/axel.db"))?;
+    open_split_tab_in(&store, rex, thread_id, None)
+}
+
+/// Whether `rex`'s session has `window_id` open.
+pub fn has_window(rex: &axel_rex::Rex, window_id: &str) -> Result<bool> {
+    let view = rex.view()?;
+    Ok(view.get("windows").and_then(|w| w.as_array()).into_iter().flatten().any(|w| w.get("window_id").and_then(|i| i.as_str()) == Some(window_id)))
 }
 
 /// Bring `window_id` to the front with its composer focused; false when this
@@ -868,7 +903,11 @@ fn find_split(node: &serde_json::Value, want: &dyn Fn(&str, &str) -> bool) -> Op
 /// A new Rex tab with the stream above and the composer below; the composer gets focus.
 fn open_split_tab(ctx: &Ctx, thread_id: &str, return_dashboard: Option<&str>) -> Result<String> {
     let rex = ctx.rex.as_ref().context(t!("not inside Rex"))?;
-    let thread = ctx.store.get_thread(thread_id)?.with_context(|| t!("no thread {id}", id = thread_id))?;
+    open_split_tab_in(&ctx.store, rex, thread_id, return_dashboard)
+}
+
+fn open_split_tab_in(store: &axel_store::Store, rex: &axel_rex::Rex, thread_id: &str, return_dashboard: Option<&str>) -> Result<String> {
+    let thread = store.get_thread(thread_id)?.with_context(|| t!("no thread {id}", id = thread_id))?;
     let display = Display::chosen();
     let ThreadPaneCommands { stream, compose, usage } = thread_panes(display, &thread.id, return_dashboard);
     let label = axel_tui::util::ellipsize(&thread.title, 40);
@@ -1297,6 +1336,9 @@ pub fn rex_setup(remove: bool) -> Result<()> {
         (true, false) => println!("{}", t!("nothing to remove in {dir}", dir = dir.display())),
         (false, true) => println!("{}", t!("installed {file}; agents' questions now reach every Rex app", file = file.display())),
         (false, false) => println!("{}", t!("{file} is up to date", file = file.display())),
+    }
+    if !remove {
+        println!("{}", t!("To list threads in Rex Rune's Activity, turn on Settings → Remote Hosts → Activity from programs for this machine."));
     }
     Ok(())
 }

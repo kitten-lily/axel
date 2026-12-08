@@ -381,6 +381,11 @@ fn host(session_id: &str, single_turn: bool, timeout_seconds: Option<u64>, hando
     // Agents signed in to different Claude subscriptions keep separate limits.
     let plan_account = if agent.harness == axel_store::Harness::Claude { ClaudeProfile::plan_account(profile.as_ref()) } else { String::new() };
     let rex_env: Vec<_> = REX_HOST_ENV.iter().filter_map(|&key| std::env::var_os(key).map(|value| (key, value))).collect();
+    // Its thread shows in Rex Rune's Activity, tab open or not (issue #21).
+    // Before harness_env takes REX_* away; never a reason to fail the launch.
+    if axel_rex::detect().is_some() {
+        super::rex_activity::ensure_running(std::env::var("REX_SERVER").ok().filter(|s| !s.trim().is_empty()).as_deref());
+    }
     let env = harness_env(&thread.id, &session.id, &agent);
 
     let roster = super::team::roster(&ctx.store, &agent.profile_id)?;
