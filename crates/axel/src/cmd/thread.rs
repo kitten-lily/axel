@@ -13,8 +13,13 @@ use axel_store::SessionRuntime;
 pub fn run(cmd: ThreadCommand) -> Result<()> {
     let ctx = Ctx::open()?;
     match cmd {
-        ThreadCommand::New { title, agent, projects, scratch, worktree, no_launch, runtime, host, here } => {
-            new_thread(&ctx, NewThread { title: title.join(" "), agent, projects, scratch, worktree, no_launch, runtime, host, here })
+        ThreadCommand::New { title, agent, projects, scratch, worktree, no_launch, runtime, host, here, open } => {
+            let thread = new_thread(&ctx, NewThread { title: title.join(" "), agent, projects, scratch, worktree, no_launch, runtime, host, here })?;
+            if open {
+                drop(ctx);
+                super::activate::run(&thread)?;
+            }
+            Ok(())
         }
         ThreadCommand::Spawn { thread, agent, prompt, runtime, host, here } => spawn(&ctx, &thread, &agent, prompt, runtime, host.as_deref(), here),
         ThreadCommand::Split { thread } => {
@@ -124,7 +129,8 @@ struct NewThread {
     here: bool,
 }
 
-fn new_thread(ctx: &Ctx, args: NewThread) -> Result<()> {
+/// Record the thread and start its first session; gives back its id.
+fn new_thread(ctx: &Ctx, args: NewThread) -> Result<String> {
     let NewThread { title, agent, projects, scratch, worktree, no_launch, runtime, host, here } = args;
     if title.trim().is_empty() {
         bail!("{}", t!("give the thread a title: what are we building?"));
@@ -134,19 +140,24 @@ fn new_thread(ctx: &Ctx, args: NewThread) -> Result<()> {
         let (workspace, branch) = workspace_args(worktree);
         let t = record_thread_with_workspace(ctx, &title, &projects, workspace, branch.as_deref())?;
         println!("{}", t.id);
-        return Ok(());
+        return Ok(t.id);
     }
     let agent = agent.context(t!("choose an agent to start with --agent"))?;
     let a = ctx.store.agent_by_name(&agent)?.with_context(|| t!("no agent named {name}", name = format!("{agent:?}")))?;
     if let super::host::Placement::Host(h) = super::host::placement(ctx, &a.pubkey, host.as_deref())? {
         let (thread, session) = super::host::new_thread_remote(ctx, &h.label, &title, &projects, &a.name, &[], worktree.as_deref())?;
         println!("{}", t!("thread {thread}\nsession {session} on {host}\nopen the thread: axel thread open {short}", thread = thread, session = session, host = h.label, short = short_id(&thread, THREAD_ID_SHORT_CHARS)));
-        return Ok(());
+        return Ok(thread);
     }
     let (workspace, branch) = workspace_args(worktree);
     let req = LaunchRequest { title, projects, agent_pubkey: a.pubkey, workspace, branch, thread_id: None, attachments: vec![] };
     let opts = launch::LaunchOptions { mode_cap: None, target: target(here), runtime: runtime.map(rt), prompt: None, attachments: vec![], skills: vec![], work_dir: None, resume: None };
-    report(ctx, launch::launch(ctx, req, opts)?, here)
+    let launched = launch::launch(ctx, req, opts)?;
+    let thread = match &launched {
+        launch::Launched::RexWindow { thread_id, .. } | launch::Launched::Managed { thread_id, .. } | launch::Launched::Inline { thread_id, .. } => thread_id.clone(),
+    };
+    report(ctx, launched, here)?;
+    Ok(thread)
 }
 
 fn spawn(ctx: &Ctx, thread: &str, agent: &str, prompt: Option<String>, runtime: Option<RuntimeArg>, host: Option<&str>, here: bool) -> Result<()> {

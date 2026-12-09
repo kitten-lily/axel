@@ -610,6 +610,10 @@ pub enum ThreadCommand {
         /// Rex: in this pane instead of a detached one).
         #[arg(long)]
         here: bool,
+        /// Then bring the thread's view to the front, as `axel thread focus`
+        /// does (in Rex).
+        #[arg(long, conflicts_with_all = ["here", "no_launch"])]
+        open: bool,
     },
     /// Spin up another agent onto an existing thread.
     Spawn {

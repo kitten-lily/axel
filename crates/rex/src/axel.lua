@@ -10,7 +10,7 @@
 -- "Axel". Some run the axel CLI; the ones about an open thread ask that
 -- thread's composer, a Rex client labelled axel:<window>, with client.perform.
 
-local MODULE_VERSION = 3
+local MODULE_VERSION = 4
 -- Filled in by `axel rex setup`: the axel that installed this, and the PATH
 -- it ran with, so the commands Rex runs find the agents' CLIs.
 local AXEL = [==[@AXEL@]==]
@@ -183,8 +183,9 @@ rex.action {
     if text == nil or text:match("^%s*$") then
       return
     end
-    -- In the directory of the terminal the palette opened over, if it has one.
-    local args = { "thread", "new", "--agent", name }
+    -- In the directory of the terminal the palette opened over, if it has one;
+    -- then open the thread, as axel_open_thread does.
+    local args = { "thread", "new", "--open", "--agent", name }
     local here = ctx.block_id and rex.block.call("com.superlogical.terminal", "pwd", { block_id = ctx.block_id })
     if here and here.pwd and here.pwd ~= "" then
       args[#args + 1] = "--project"

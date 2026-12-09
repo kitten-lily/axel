@@ -107,6 +107,7 @@ axel thread new "intent" --agent atlas [--project P]... [--worktree [BRANCH]] [-
 axel thread spawn THREAD --agent nova [--env studio]                         # another session on the thread
 axel thread resume THREAD [--env studio]                                     # new session continuing the last one (--resume)
 # new, spawn, resume: --here hosts a managed session in this process (or pane); see *Session host*
+# new --open: then bring the thread's view to the front, as `axel thread focus` (Rex's "Axel: New thread" passes it)
 axel thread attach THREAD --project P [--worktree BRANCH]
 axel thread ls | show THREAD | done THREAD | archive THREAD
 ```

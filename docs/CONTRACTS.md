@@ -1039,6 +1039,10 @@ it in the calling pane (`Target::ThisPane`); without it the host goes to a
 detached Rex terminal, as before. Pane runtimes and `axel session resume`
 keep their foreground behaviour. `Launched` is unchanged.
 
+`axel thread new --open` (not with `--here` or `--no-launch`) then activates
+the new thread as `axel thread focus` does (`activate::run`). `axel.lua`'s
+"Axel: New thread" passes it, so the thread opens like "Axel: Open a thread".
+
 ```rust
 // cmd/launch.rs
 /// Launch inputs a child never inherits from its caller; a spec that wants
